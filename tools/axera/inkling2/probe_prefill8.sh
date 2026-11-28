@@ -87,7 +87,18 @@ while kill -0 \$pid 2>/dev/null; do
         echo "job_probe9_${mode}: ${WATCHDOG} s watchdog -> SIGTERM exact pid \$pid" >&2
         kill -TERM \$pid
         killed=1
-        sleep 5
+        # One SIGTERM only.  Give it 60 s to unwind; never SIGKILL.  If it is
+        # still alive, record that fact and stop the round (exit 124).
+        n=0
+        while kill -0 \$pid 2>/dev/null && [ \$n -lt 60 ]; do
+            sleep 1
+            n=\$((n + 1))
+        done
+        if kill -0 \$pid 2>/dev/null; then
+            echo "job_probe9_${mode}: child \$pid still alive 60 s after SIGTERM; STOP the round" >&2
+            echo "job_probe9_${mode}: do not rerun; save /proc/ax_proc/npu/top_detail and dmesg" >&2
+            exit 124
+        fi
         break
     fi
     sleep 1
