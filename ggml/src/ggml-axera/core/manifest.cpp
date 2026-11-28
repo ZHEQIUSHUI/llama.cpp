@@ -396,7 +396,11 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
             const auto & bufs = o ? out : in;
             for (size_t i = 0; i < bufs.size(); ++i) {
                 const AX_ENGINE_IOMETA_T & mt = o ? info->pOutputs[i] : info->pInputs[i];
-                if (mt.nSize > (2u << 20)) {
+                static const size_t hash_max = [] {
+                    const char * e = getenv("GGML_AXERA_CALL_HASH_MAX");
+                    return e ? (size_t) strtoull(e, nullptr, 10) : (size_t) (2u << 20);
+                }();
+                if (mt.nSize > hash_max) {
                     continue;
                 }
                 AX_SYS_MinvalidateCache(bufs[i].phyAddr, bufs[i].pVirAddr, mt.nSize);

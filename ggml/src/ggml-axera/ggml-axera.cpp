@@ -499,9 +499,7 @@ static bool ggml_backend_axera_kq_mask_unused() {
 static bool ggml_backend_axera_host_visible_output() {
     // this adapter writes the logits in host-visible CMM: llama.cpp reads them in place instead of copying 1 MiB
     const axera::manifest * m = axera::kernels();
-    if (m && (m->model == "qwen35_moe_sgl" || m->model == "qwen35_whole" || m->model == "qwen38_27b")) {
-        return true;
-    }
+    if (m && axera::model_caps_of(*m).host_visible_output) return true;
     // the combined head published every output row's argmax: the sampler takes those rows and never reads the logits
     return axera::argmax_published() > 0;
 }

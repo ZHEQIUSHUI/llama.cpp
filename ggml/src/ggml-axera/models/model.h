@@ -46,10 +46,12 @@ std::shared_ptr<model> make_model(const manifest & m);
 //   causal_cells   every sequence it runs fills its cells in order from cell 0 (core/seqstate): a token sees exactly
 //                  the cells up to its own, so llama.cpp need not fill the KQ mask (n_kv x n_ubatch values per batch,
 //                  and that much scheduler memory). GGML_AXERA_KQ_MASK_CHECK=1 keeps the mask and compares every row.
+//   host_visible_output  the adapter writes logits into host-visible CMM, so llama.cpp reads them in place
 struct model_caps {
     bool owns_kv_cache = false;
     bool sched_io_only = false;
     bool causal_cells  = false;
+    bool host_visible_output = false;
 };
 model_caps model_caps_of(const manifest & m);
 // GGML_AXERA_KQ_MASK_CHECK=1: llama.cpp fills the KQ mask also for a causal_cells adapter, and every row taken from it
@@ -63,6 +65,7 @@ bool scheduler_llm_graph(const ggml_cgraph * g);
 
 std::shared_ptr<model> make_qwen35_fused(const manifest & m);  // Qwen3.5 2B / 4B on the upstream fused kernels
 std::shared_ptr<model> make_qwen38_27b(const manifest & m);  // Qwen3.8-27B: the whole-model prefill kernel
+std::shared_ptr<model> make_qwen4exp(const manifest & m);     // Qwen3.8-Flash-Next: whole-model decode1 + prefill256
 std::shared_ptr<model> make_qwen35_whole(const manifest & m);  // Qwen3.5 dense (and MiniCPM-OCR's text decoder)
 std::shared_ptr<model> make_qwen35_moe_sgl(const manifest & m);  // Qwen3.5/3.6-35B-A3B with the sgl NVFP4 kernels
 std::shared_ptr<model> make_moe_gqa(const manifest & m);  // the 48-layer GQA MoE models (hy_mt2, q3vl30): one prefill page and one decode row
