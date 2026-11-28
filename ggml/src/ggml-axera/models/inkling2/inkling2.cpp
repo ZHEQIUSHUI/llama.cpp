@@ -22,6 +22,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace axera {
@@ -321,13 +322,27 @@ void inkling2::fill_weights(const std::map<std::string, ggml_tensor *> & t) {
         for (const std::string & m : miss) GGML_LOG_ERROR("%s: graph lacks %s\n", tag.c_str(), m.c_str());
         GGML_ABORT("axera inkling2: %zu weight tensors are not in the graph\n", miss.size());
     }
-    for (const auto & [name, bytes] : pk->desc->packs) {
+    // Packs are normally shared by both kernels, but a candidate decode kernel may add
+    // its own bank (e.g. misc_bf16 next to the prefill kernel's misc).  Fill the union;
+    // a shared member appears once in each list, so deduplicate by identity.
+    std::map<std::string, size_t> allpacks;
+    for (const kernel_desc * kd : {pk->desc, dk->desc}) {
+        for (const auto & [name, bytes] : kd->packs) {
+            auto it = allpacks.emplace(name, bytes).first;
+            it->second = std::max(it->second, bytes);
+        }
+    }
+    for (const auto & [name, bytes] : allpacks) {
         iobank & b = wbank.at(name);
         GGML_ASSERT(b.c->size >= bytes);
         memset(b.c->vir, 0, b.c->size);
-        for (const pack_member & m : pk->desc->members) {
-            if (m.pack != name) continue;
-            fill_one(m.param, m.bytes, (uint8_t *) b.c->vir + m.offset, t);
+        std::set<std::tuple<std::string, std::string, size_t, size_t>> done;
+        for (const kernel_desc * kd : {pk->desc, dk->desc}) {
+            for (const pack_member & m : kd->members) {
+                if (m.pack != name) continue;
+                if (!done.emplace(m.pack, m.param, m.offset, m.bytes).second) continue;
+                fill_one(m.param, m.bytes, (uint8_t *) b.c->vir + m.offset, t);
+            }
         }
         b.c->flush();
         if (const char * hf = std::getenv("INKLING2_PACK_HASH")) {  // compare against the Python pack builder
@@ -351,14 +366,25 @@ void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
     GGML_ASSERT(lg && lg->shape.size() == 2);
     VOCAB = (int) lg->shape[1];
 
-    // Every non-runtime input is a pack, shared by both kernels (prefill and decode see the same layout).
-    for (const auto & [name, bytes] : pk->desc->packs) {
-        size_t want = bytes;
-        if (dk->desc->packs.count(name)) want = std::max(want, dk->desc->packs.at(name));
-        wbank[name] = {axera_cmm_alloc_bank(want)};
+    // Every non-runtime input is a pack.  Both kernels normally see the same layout, but a
+    // candidate decode kernel may add a bank of its own; allocate the union, taking the
+    // larger size for a shared name.
+    {
+        std::map<std::string, size_t> allpacks;
+        for (const kernel_desc * kd : {pk->desc, dk->desc}) {
+            for (const auto & [name, bytes] : kd->packs) {
+                auto it = allpacks.emplace(name, bytes).first;
+                it->second = std::max(it->second, bytes);
+            }
+        }
+        for (const auto & [name, bytes] : allpacks) {
+            wbank[name] = {axera_cmm_alloc_bank(bytes)};
+        }
     }
-    for (const auto & [name, bytes] : dk->desc->packs) {
-        GGML_ASSERT(wbank.count(name) && wbank.at(name).c->size >= bytes);
+    for (const kernel_desc * kd : {pk->desc, dk->desc}) {
+        for (const auto & [name, bytes] : kd->packs) {
+            GGML_ASSERT(wbank.count(name) && wbank.at(name).c->size >= bytes);
+        }
     }
     for (const io_desc & d : pk->desc->in) {
         if (!is_runtime_in(d.name)) GGML_ASSERT(pk->desc->packs.count(d.name));
