@@ -15,9 +15,11 @@
 #   --chunks 1, so exactly one prefill call runs and the backend prints the
 #   pre/post hash of every IO.  A hang still leaves the "pre" lines visible.
 #
-# The prompt file is exactly 8 Chinese tokens under the official tokenizer.  The
-# GGUF has add_bos_token=False and no BOS id, so this is exactly one 8-row
-# prefill page with no padding.  No zero/random input is ever submitted.
+# The prompt file has 22 Chinese tokens under the official tokenizer, so it
+# passes llama-perplexity's tokens >= 2*n_ctx guard; --chunks 1 with -c 8 then
+# evaluates exactly the first 8 tokens in one llama_decode, i.e. one 8-row
+# prefill page.  The GGUF has add_bos_token=False and no BOS id, so no extra
+# row/padding is inserted.  No zero/random input is ever submitted.
 #
 # Discipline:
 #   * all NPU work goes through the board lock wrapper ($LOCKRUN) as a child of `inkling`;
