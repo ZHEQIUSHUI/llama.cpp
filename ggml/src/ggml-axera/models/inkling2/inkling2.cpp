@@ -249,6 +249,14 @@ void inkling2::fill_one(const std::string & name, size_t bytes, uint8_t * dst,
         ggml_fp32_to_bf16_row(f, (ggml_bf16_t *) dst, ggml_nelements(w));
         return;
     }
+    if ((key == "rel_linear" || key == "rel_proj" || key == "sink_proj" || key == "msg_down" ||
+         key == "msg_forget" || key == "msg_gain") &&
+        w->type == GGML_TYPE_F32 && (size_t) ggml_nelements(w) * 2 == bytes) {
+        // These matrices are consumed only through a BF16 matmul.  New manifests place them in the
+        // bf16 misc bank; the old all-F32 misc bank still falls through to the copy below.
+        ggml_fp32_to_bf16_row((const float *) w->data, (ggml_bf16_t *) dst, ggml_nelements(w));
+        return;
+    }
     if (key == "k_conv" || key == "v_conv" || key == "attn_conv" || key == "mlp_conv" ||
         key == "k_conv_static" || key == "v_conv_static") {
         // GGUF [taps, channels] -> the kernel's [channels, taps] transposed view
