@@ -1,6 +1,7 @@
 // Axera NPU backend core: the kernel directory's manifest.json and its kernels
 
 #include "manifest.h"
+#include <ax_engine_advanced_api.h>
 
 #include <atomic>
 #include <thread>
@@ -442,7 +443,10 @@ inplace_checked:
     }
     if (!done) {
         axera_timer trun("kernel: RunSync");
-        const int   ret = AX_ENGINE_RunSync(handle, &io);
+        // GGML_AXERA_RUN_TIMEOUT_MS: per-call task timeout (RunSyncEx) instead of the runtime default (30 s);
+        // tells a slow first call from a hang when a new kernel is brought up
+        static const long run_to = getenv("GGML_AXERA_RUN_TIMEOUT_MS") ? atol(getenv("GGML_AXERA_RUN_TIMEOUT_MS")) : 0;
+        const int   ret = run_to > 0 ? AX_ENGINE_RunSyncEx(handle, &io, (AX_U32) run_to) : AX_ENGINE_RunSync(handle, &io);
         trun.stop();
         if (ret != 0) {
             npu_fail(*this, in, out, ret, "RunSync", what);
