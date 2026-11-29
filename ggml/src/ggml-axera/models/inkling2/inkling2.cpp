@@ -558,16 +558,13 @@ void inkling2::commit(bool pre, int n) {
         ob.c->invalidate(ob.c->vir, ob.c->size);  // NPU writes are only visible to the CPU after an invalidate
         auto * src = (const ggml_bf16_t *) ob.c->vir;
         auto * dst = (ggml_bf16_t *) bank->vir;
+        // only the n new cells of every slot change: copy and flush those rows, not the whole bank
+        // (a full-bank flush is ~400 MB of cache maintenance per decode token)
         for (int s = 0; s < nslot; ++s) {
-            for (int t = 0; t < n; ++t) {
-                for (int h = 0; h < NKV; ++h) {
-                    memcpy(dst + ((size_t) s * C + n_past + t) * KVCH + h * HD,
-                           src + ((size_t) s * n + t) * KVCH + h * HD,
-                           HD * sizeof(ggml_bf16_t));
-                }
-            }
+            ggml_bf16_t * row0 = dst + ((size_t) s * C + n_past) * KVCH;
+            memcpy(row0, src + (size_t) s * n * KVCH, (size_t) n * KVCH * sizeof(ggml_bf16_t));
+            bank->flush(row0, (size_t) n * KVCH * sizeof(ggml_bf16_t));
         }
-        bank->flush(bank->vir, bank->size);
     };
     copy_kv(kvk_l, "new_keys_l", 40, true);
     copy_kv(kvv_l, "new_values_l", 40, false);
@@ -670,6 +667,7 @@ bool inkling2::run_prefill(const uint16_t * x, const int32_t * pos, int n) {
 }
 
 bool inkling2::run_decode_row(const uint16_t * x, int32_t pos) {
+    axera_timer tm_row("ink decode row");
     memcpy(din["x"].c->vir, x, (size_t) H * sizeof(ggml_bf16_t));
     din["x"].c->flush(din["x"].c->vir, (size_t) H * sizeof(ggml_bf16_t));
     memcpy(din["pos"].c->vir, &pos, sizeof(int32_t));
@@ -677,8 +675,10 @@ bool inkling2::run_decode_row(const uint16_t * x, int32_t pos) {
 
     std::vector<int32_t> rl, rg;
     std::vector<float>   ml, mg;
+    axera_timer tm_mask("ink decode masks");
     build_mask_decode(rl, ml, pos, false);
     build_mask_decode(rg, mg, pos, true);
+    tm_mask.stop();
     // CMM allocations are padded to AXERA_ALIGNMENT: compare with the kernel's declared bytes, not the bank size
     auto desc_bytes = [&](const char * n) {
         const io_desc * d = find_io(dk->desc->in, n);
@@ -701,10 +701,13 @@ bool inkling2::run_decode_row(const uint16_t * x, int32_t pos) {
         }
         dst4->flush(dst4->vir, dst4->size);
     };
-    sync4(kc4, kc, 1024 * sizeof(float));
-    sync4(vc4, vc, 1024 * sizeof(float));
-    sync4(pca4, pca, (size_t) H * sizeof(float));
-    sync4(pmc4, pmc, (size_t) H * sizeof(float));
+    {
+        axera_timer tm_sync("ink sync4");
+        sync4(kc4, kc, 1024 * sizeof(float));
+        sync4(vc4, vc, 1024 * sizeof(float));
+        sync4(pca4, pca, (size_t) H * sizeof(float));
+        sync4(pmc4, pmc, (size_t) H * sizeof(float));
+    }
     std::vector<std::string> inn, outn;
     collect_names(dk->desc->in, inn);
     collect_names(dk->desc->out, outn);
@@ -737,7 +740,7 @@ bool inkling2::run_decode_row(const uint16_t * x, int32_t pos) {
             }
         }
     }
-    commit(false, 1);
+    { axera_timer tm_c("ink commit"); commit(false, 1); }
     if (const char * dp = std::getenv("INKLING2_DUMP_LOGITS")) {
         auto & lg = dout.at("logits");
         lg.c->invalidate(lg.c->vir, (size_t) VOCAB * sizeof(float));
@@ -830,7 +833,9 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
     const ggml_tensor * k_idxs = names.find("attn_inp_k_idxs");
     const ggml_tensor * kqm    = names.find("attn_inp_kq_mask");
     GGML_ASSERT(k_idxs && k_idxs->type == GGML_TYPE_I64 && k_idxs->ne[0] == T && kqm);
+    axera_timer tm_kv("ink kv_view");
     const kv_view kv(k_idxs, kqm, C, WP);
+    tm_kv.stop();
     const int64_t c0 = kv.cell_of(0);
     if (n_past + T > C) {
         // the kernels keep C = 2048 cells; a longer context needs a bigger build (the adapter cannot see a shift)
@@ -852,6 +857,7 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
         GGML_ASSERT(pbuf[(size_t) i * 4] == (int32_t) (c0 + i));
     }
 
+    axera_timer tm_pre("ink pre-rows");
     std::vector<ggml_bf16_t> xb((size_t) T * H);
     axera_host_pool().run(T, [&](int64_t r) {
         ggml_fp32_to_bf16_row((const float *) ((const char *) x0->data + (size_t) r * x0->nb[1]),
@@ -861,6 +867,7 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
     // A batch runs as WP-row prefills; the rows that do not fill a chunk (and a 1-row batch) replay through the
     // decode kernel one row at a time.  Every chunk publishes its own logits rows, so a perplexity batch gets all of
     // them and a one-token generation batch gets the last one.
+    tm_pre.stop();
     int c = 0;
     for (; T - c >= WP; c += WP) {
         if (!run_prefill((const uint16_t *) (xb.data() + (size_t) c * H),
@@ -875,6 +882,7 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
             return GGML_STATUS_FAILED;
         }
         const bool wanted = n_out > 0 && i >= T - n_out;
+        axera_timer tm_lg("ink logits out");
         if (wanted) {
             const float * src = (const float *) dout.at("logits").c->vir;
             dout.at("logits").c->invalidate(dout.at("logits").c->vir, (size_t) VOCAB * sizeof(float));

@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-memory-hybrid-iswa.h"
 
 #include <cmath>
 
@@ -46,6 +47,21 @@ public:
         if (swa) {
             mctx->get_swa()->set_input_pos_dist(swa, ubatch, extent);
         }
+    }
+
+    // the distance tables are filled from the live cache in set_input, so the graph can be reused whenever
+    // their shapes match the new ubatch (the KQ masks of the same graph check the same n_kv)
+    bool can_reuse(const llm_graph_params & params) override {
+        const auto * hctx = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
+        mctx = hctx->get_attn();
+        bool res = true;
+        if (base) {
+            res &= base->ne[0] == (int64_t) mctx->get_base()->get_n_kv() && base->ne[1] == params.ubatch.n_tokens;
+        }
+        if (swa) {
+            res &= swa->ne[0] == (int64_t) mctx->get_swa()->get_n_kv() && swa->ne[1] == params.ubatch.n_tokens;
+        }
+        return res;
     }
 
     ggml_tensor * base = nullptr; // I32 [n_kv_base, n_tokens]
