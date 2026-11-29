@@ -34,10 +34,13 @@ constexpr int NKV   = 8;
 constexpr int HD    = 128;
 constexpr int C     = 2048;  // KV history the kernels take
 int WP = 8;                  // prefill rows per kernel call; set at init from the prefill manifest (x rows)
+int CL = 1024;               // local (sliding-window) KV ring cells; set at init from the manifest (keys_l)
 constexpr int LAYERS = 24;
 constexpr int SLOTS = 48;
 constexpr int KVCH  = NKV * HD;
 constexpr int KW    = 4;     // short-convolution kernel size
+constexpr size_t CONV_K_BYTES = (size_t) SLOTS * (KW - 1) * 1024 * sizeof(float);  // [48][3][1024] f32
+constexpr size_t CONV_H_BYTES = (size_t) SLOTS * (KW - 1) * H * sizeof(float);     // [48][3][2304] f32
 
 constexpr int FULL_SET[4] = {5, 11, 17, 23};
 constexpr int MODULES[SLOTS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
@@ -56,9 +59,10 @@ bool is_full(int u) {
     return false;
 }
 
-const char * RUNTIME_IN[14] = {"x", "pos", "rel_idx_l", "rel_idx_g", "mask_l", "mask_g",
+// "scratch": the prefill kernel's private DDR working set (block states, saved hidden); host-allocated, never read
+const char * RUNTIME_IN[15] = {"x", "pos", "rel_idx_l", "rel_idx_g", "mask_l", "mask_g",
                                "keys_l", "values_l", "keys_g", "values_g",
-                               "kconv", "vconv", "paconv", "pmconv"};
+                               "kconv", "vconv", "paconv", "pmconv", "scratch"};
 bool is_runtime_in(const std::string & n) {
     for (const char * s : RUNTIME_IN) {
         if (n == s) return true;
@@ -96,7 +100,6 @@ class inkling2 final : public model {
 
     axera_cmm kvk_l, kvv_l, kvk_g, kvv_g;   // [slot][cell][8][128] bf16 (token-major)
     axera_cmm kc, vc, pca, pmc;             // prefill tails [48][3][1024] / [48][3][H] f32
-    axera_cmm kc4, vc4, pca4, pmc4;         // decode tails [48][4][1024] / [48][4][H] f32
     int64_t   n_past = 0;
     std::vector<int32_t> pbuf;
     bool      reset = true;
@@ -116,6 +119,7 @@ class inkling2 final : public model {
                             bool full);
     void build_mask_decode(std::vector<int32_t> & ridx, std::vector<float> & mask, int32_t pos, bool full);
     void publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T, int first_row);
+    int batch_rows = 0;  // rows of the batch being computed (publish_logits maps chunk rows into it)
 };
 
 static const io_desc * find_io(const std::vector<io_desc> & v, const std::string & n) {
@@ -368,6 +372,11 @@ void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
     const io_desc * xin = find_io(pk->desc->in, "x");
     GGML_ASSERT(xin && xin->shape.size() == 2 && xin->shape[0] >= 1);
     WP = (int) xin->shape[0];
+    // Local layers only see the last 1024 positions: their KV is a ring of CL cells (position p -> cell p % CL).
+    const io_desc * klin = find_io(dk->desc->in, "keys_l");
+    GGML_ASSERT(klin && klin->shape.size() == 4);
+    CL = (int) klin->shape[1];
+    GGML_ASSERT(CL == 1024 || CL == C);
 
     // Every non-runtime input is a pack.  Both kernels normally see the same layout, but a
     // candidate decode kernel may add a bank of its own; allocate the union, taking the
@@ -415,20 +424,21 @@ void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
 
     // the KV history is shared by both kernels: [slots][cells][heads][HD] bf16.  Token-major keeps each
     // history row contiguous on AX8860; head-major history loads are mis-lowered on the board.
-    kvk_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * C * sizeof(ggml_bf16_t));
-    kvv_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * C * sizeof(ggml_bf16_t));
+    kvk_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t));
+    kvv_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t));
     kvk_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * C * sizeof(ggml_bf16_t));
     kvv_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * C * sizeof(ggml_bf16_t));
     kc  = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * 1024 * sizeof(float));
     vc  = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * 1024 * sizeof(float));
     pca = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * H * sizeof(float));
     pmc = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * H * sizeof(float));
-    kc4  = axera_cmm_alloc_bank((size_t) SLOTS * KW * 1024 * sizeof(float));
-    vc4  = axera_cmm_alloc_bank((size_t) SLOTS * KW * 1024 * sizeof(float));
-    pca4 = axera_cmm_alloc_bank((size_t) SLOTS * KW * H * sizeof(float));
-    pmc4 = axera_cmm_alloc_bank((size_t) SLOTS * KW * H * sizeof(float));
+    // both kernels take and return the 3-row short-conv history; the decode manifest must agree
+    for (const char * nm : {"kconv", "paconv"}) {
+        const io_desc * d = find_io(dk->desc->in, nm);
+        GGML_ASSERT(d && d->shape.size() == 3 && d->shape[1] == KW - 1);
+    }
     const io_desc * kl = find_io(pk->desc->in, "keys_l");
-    GGML_ASSERT(kl && (size_t) 40 * KVCH * C * sizeof(ggml_bf16_t) == kl->bytes);
+    GGML_ASSERT(kl && (size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t) == kl->bytes);
 
     n_past = 0;
     reset  = true;
@@ -448,10 +458,6 @@ void inkling2::clear_state() {
     memset(vc->vir, 0, vc->size);
     memset(pca->vir, 0, pca->size);
     memset(pmc->vir, 0, pmc->size);
-    memset(kc4->vir, 0, kc4->size);
-    memset(vc4->vir, 0, vc4->size);
-    memset(pca4->vir, 0, pca4->size);
-    memset(pmc4->vir, 0, pmc4->size);
     kvk_l->flush(kvk_l->vir, kvk_l->size);
     kvv_l->flush(kvv_l->vir, kvv_l->size);
     kvk_g->flush(kvk_g->vir, kvk_g->size);
@@ -460,10 +466,6 @@ void inkling2::clear_state() {
     vc->flush(vc->vir, vc->size);
     pca->flush(pca->vir, pca->size);
     pmc->flush(pmc->vir, pmc->size);
-    kc4->flush(kc4->vir, kc4->size);
-    vc4->flush(vc4->vir, vc4->size);
-    pca4->flush(pca4->vir, pca4->size);
-    pmc4->flush(pmc4->vir, pmc4->size);
     n_past = 0;
 }
 
@@ -481,10 +483,10 @@ void inkling2::run_call(const kernel & k, std::map<std::string, iobank> & in, st
         if (n == "keys_g") { iv.push_back(axera_io(kvk_g, d->bytes)); continue; }
         if (n == "values_g") { iv.push_back(axera_io(kvv_g, d->bytes)); continue; }
         const bool pre = &k == pk;
-        if (n == "kconv") { iv.push_back(axera_io(pre ? kc : kc4, d->bytes)); continue; }
-        if (n == "vconv") { iv.push_back(axera_io(pre ? vc : vc4, d->bytes)); continue; }
-        if (n == "paconv") { iv.push_back(axera_io(pre ? pca : pca4, d->bytes)); continue; }
-        if (n == "pmconv") { iv.push_back(axera_io(pre ? pmc : pmc4, d->bytes)); continue; }
+        if (n == "kconv") { iv.push_back(axera_io(kc, d->bytes)); continue; }
+        if (n == "vconv") { iv.push_back(axera_io(vc, d->bytes)); continue; }
+        if (n == "paconv") { iv.push_back(axera_io(pca, d->bytes)); continue; }
+        if (n == "pmconv") { iv.push_back(axera_io(pmc, d->bytes)); continue; }
         auto it = in.find(n);
         if (it != in.end()) {
             iv.push_back(axera_io(it->second.c, (size_t) it->second.c->size));
@@ -509,9 +511,19 @@ static void collect_names(const std::vector<io_desc> & v, std::vector<std::strin
     for (const io_desc & d : v) n.push_back(d.name);
 }
 
+// The position held by history cell j before a call at `base` (-1: empty). Global layers keep position j in
+// cell j; local layers keep a ring of CL cells, cell j holding the newest position p < base with p % CL == j.
+static int64_t cell_pos(int64_t j, int64_t base, bool full, int cl) {
+    if (full || cl == C) return j < base ? j : -1;
+    if (base <= j) return -1;
+    return j + (int64_t) cl * ((base - 1 - j) / cl);
+}
+
 void inkling2::build_mask_prefill(std::vector<int32_t> & ridx, std::vector<float> & mask, const int32_t * pos, int n,
                                   bool full) {
-    const int W = C + n;
+    (void) pos;
+    const int Cc = full ? C : CL;
+    const int W = Cc + n;
     const char * ne = std::getenv("INKLING2_MASK_NEG");
     const float neg = ne ? (float) atof(ne) : -INFINITY;
     ridx.assign((size_t) n * W, 1024);
@@ -521,54 +533,63 @@ void inkling2::build_mask_prefill(std::vector<int32_t> & ridx, std::vector<float
         const int64_t pt = base + i;
         int32_t * ri = ridx.data() + (size_t) i * W;
         float *   mk = mask.data() + (size_t) i * W;
-        for (int64_t j = 0; j < base; ++j) {
-            const int64_t dist = pt - j;
+        for (int64_t j = 0; j < Cc; ++j) {
+            const int64_t pj = cell_pos(j, base, full, CL);
+            if (pj < 0) continue;
+            const int64_t dist = pt - pj;
             if (dist < 0 || (!full && dist >= 1024)) continue;
             ri[j] = (int32_t) std::min<int64_t>(dist, 1024);
             mk[j] = 0.0f;
         }
         for (int t = 0; t <= i; ++t) {
-            const int64_t dist = i - t;
-            ri[C + t] = (int32_t) dist;
-            mk[C + t] = 0.0f;
+            ri[Cc + t] = (int32_t) (i - t);
+            mk[Cc + t] = 0.0f;
         }
     }
 }
 
 void inkling2::build_mask_decode(std::vector<int32_t> & ridx, std::vector<float> & mask, int32_t pos, bool full) {
-    const int W = C + 1;
+    const int Cc = full ? C : CL;
+    const int W = Cc + 1;
     const char * ne = std::getenv("INKLING2_MASK_NEG");
     const float neg = ne ? (float) atof(ne) : -INFINITY;
     ridx.assign(W, 1024);
     mask.assign(W, neg);
-    for (int64_t j = 0; j < n_past; ++j) {
-        const int64_t dist = pos - j;
+    for (int64_t j = 0; j < Cc; ++j) {
+        const int64_t pj = cell_pos(j, n_past, full, CL);
+        if (pj < 0) continue;
+        const int64_t dist = pos - pj;
         if (dist < 0 || (!full && dist >= 1024)) continue;
         ridx[j] = (int32_t) std::min<int64_t>(dist, 1024);
         mask[j] = 0.0f;
     }
-    ridx[C] = 0;
-    mask[C] = 0.0f;
+    ridx[Cc] = 0;
+    mask[Cc] = 0.0f;
 }
 
 void inkling2::commit(bool pre, int n) {
-    auto copy_kv = [&](axera_cmm & bank, const std::string & name, int nslot, bool is_key) {
-        (void) is_key;
+    auto copy_kv = [&](axera_cmm & bank, const std::string & name, int nslot, bool local) {
         iobank & ob = (pre ? pout : dout).at(name);
         ob.c->invalidate(ob.c->vir, ob.c->size);  // NPU writes are only visible to the CPU after an invalidate
         auto * src = (const ggml_bf16_t *) ob.c->vir;
         auto * dst = (ggml_bf16_t *) bank->vir;
         // only the n new cells of every slot change: copy and flush those rows, not the whole bank
         // (a full-bank flush is ~400 MB of cache maintenance per decode token)
+        const int cells = local ? CL : C;
         for (int s = 0; s < nslot; ++s) {
-            ggml_bf16_t * row0 = dst + ((size_t) s * C + n_past) * KVCH;
-            memcpy(row0, src + (size_t) s * n * KVCH, (size_t) n * KVCH * sizeof(ggml_bf16_t));
-            bank->flush(row0, (size_t) n * KVCH * sizeof(ggml_bf16_t));
+            for (int t = 0; t < n;) {  // contiguous runs of cells (a local ring may wrap once)
+                const int64_t cell = local ? (n_past + t) % cells : n_past + t;
+                const int     run  = (int) std::min<int64_t>(n - t, cells - cell);
+                ggml_bf16_t * row0 = dst + ((size_t) s * cells + cell) * KVCH;
+                memcpy(row0, src + ((size_t) s * n + t) * KVCH, (size_t) run * KVCH * sizeof(ggml_bf16_t));
+                bank->flush(row0, (size_t) run * KVCH * sizeof(ggml_bf16_t));
+                t += run;
+            }
         }
     };
     copy_kv(kvk_l, "new_keys_l", 40, true);
-    copy_kv(kvv_l, "new_values_l", 40, false);
-    copy_kv(kvk_g, "new_keys_g", 8, true);
+    copy_kv(kvv_l, "new_values_l", 40, true);
+    copy_kv(kvk_g, "new_keys_g", 8, false);
     copy_kv(kvv_g, "new_values_g", 8, false);
     if (const char * kf = std::getenv("INKLING2_KV_HASH")) {
         FILE * f = (n_past == 0 && !pre) ? fopen(kf, "a") : nullptr;
@@ -597,35 +618,20 @@ void inkling2::commit(bool pre, int n) {
         }
     }
 
-    if (pre) {
-        // the prefill kernel's tails are the 3-row history itself
-        auto move_state = [&](axera_cmm & dst, const std::string & name) {
-            iobank & src = pout.at(name);
-            GGML_ASSERT(src.c->size == dst->size);
-            src.c->invalidate(src.c->vir, src.c->size);
-            memcpy(dst->vir, src.c->vir, dst->size);
-            dst->flush(dst->vir, dst->size);
+    // Both kernels return the new 3-row history in their output bank: swap it in as the current state (the old
+    // state bank becomes the next output bank). The NPU wrote it, so nothing goes through the CPU cache.
+    {
+        auto & outs = pre ? pout : dout;
+        auto swap_state = [&](axera_cmm & cur, const char * name) {
+            iobank & o = outs.at(name);
+            const size_t need = find_io((pre ? pk : dk)->desc->out, name)->bytes;
+            GGML_ASSERT(o.c->size >= need && cur->size >= need);
+            std::swap(cur, o.c);
         };
-        move_state(kc, "new_kconv");
-        move_state(vc, "new_vconv");
-        move_state(pca, "new_paconv");
-        move_state(pmc, "new_pmconv");
-    } else {
-        // the decode tail is [4][C] with row 0 stale; rows 1..3 are the history
-        auto move_state = [&](axera_cmm & dst3, axera_cmm & src4, const std::string & name, size_t row_b) {
-            iobank & src = dout.at(name);
-            GGML_ASSERT(src.c->size == src4->size);
-            src.c->invalidate(src.c->vir, src.c->size);
-            for (int s = 0; s < SLOTS; ++s) {
-                memcpy((uint8_t *) dst3->vir + (size_t) s * 3 * row_b,
-                       (const uint8_t *) src.c->vir + (size_t) s * 4 * row_b + row_b, 3 * row_b);
-            }
-            dst3->flush(dst3->vir, dst3->size);
-        };
-        move_state(kc, kc4, "new_kconv", 1024 * sizeof(float));
-        move_state(vc, vc4, "new_vconv", 1024 * sizeof(float));
-        move_state(pca, pca4, "new_paconv", (size_t) H * sizeof(float));
-        move_state(pmc, pmc4, "new_pmconv", (size_t) H * sizeof(float));
+        swap_state(kc, "new_kconv");
+        swap_state(vc, "new_vconv");
+        swap_state(pca, "new_paconv");
+        swap_state(pmc, "new_pmconv");
     }
     n_past += n;
 }
@@ -660,6 +666,29 @@ bool inkling2::run_prefill(const uint16_t * x, const int32_t * pos, int n) {
     collect_names(pk->desc->in, inn);
     collect_names(pk->desc->out, outn);
     run_call(*pk, pin, pout, inn, outn, "inkling2 prefill");
+    if (const char * dp = std::getenv("INKLING2_DUMP_PREFILL")) {  // bring-up: dump this call's outputs
+        static int call = 0;
+        for (const char * nm : {"apps_out", "final_hidden", "logits", "new_keys_l", "new_kconv"}) {
+            iobank & ob = pout.at(nm);
+            ob.c->invalidate(ob.c->vir, ob.c->size);
+            char name[512];
+            snprintf(name, sizeof(name), "%s/pref_%d_%s.bin", dp, call, nm);
+            if (FILE * f = fopen(name, "wb")) {
+                fwrite(ob.c->vir, 1, find_io(pk->desc->out, nm)->bytes, f);
+                fclose(f);
+            }
+        }
+        for (const char * nm : {"x", "pos", "rel_idx_l", "mask_l", "rel_idx_g", "mask_g"}) {
+            iobank & ib = pin.at(nm);
+            char name[512];
+            snprintf(name, sizeof(name), "%s/pref_%d_in_%s.bin", dp, call, nm);
+            if (FILE * f = fopen(name, "wb")) {
+                fwrite(ib.c->vir, 1, find_io(pk->desc->in, nm)->bytes, f);
+                fclose(f);
+            }
+        }
+        ++call;
+    }
     commit(true, n);
 
     // logits of this call live in pout["logits"] for rows 0..n-1
@@ -693,20 +722,6 @@ bool inkling2::run_decode_row(const uint16_t * x, int32_t pos) {
     memcpy(din["mask_g"].c->vir, mg.data(), mg.size() * sizeof(float));
     for (const char * s : {"rel_idx_l", "rel_idx_g", "mask_l", "mask_g"}) {
         din[s].c->flush(din[s].c->vir, din[s].c->size);
-    }
-    auto sync4 = [&](axera_cmm & dst4, axera_cmm & src3, size_t row_b) {
-        for (int s = 0; s < SLOTS; ++s) {
-            memcpy((uint8_t *) dst4->vir + (size_t) s * 4 * row_b + row_b,
-                   (const uint8_t *) src3->vir + (size_t) s * 3 * row_b, 3 * row_b);
-        }
-        dst4->flush(dst4->vir, dst4->size);
-    };
-    {
-        axera_timer tm_sync("ink sync4");
-        sync4(kc4, kc, 1024 * sizeof(float));
-        sync4(vc4, vc, 1024 * sizeof(float));
-        sync4(pca4, pca, (size_t) H * sizeof(float));
-        sync4(pmc4, pmc, (size_t) H * sizeof(float));
     }
     std::vector<std::string> inn, outn;
     collect_names(dk->desc->in, inn);
@@ -770,18 +785,19 @@ void inkling2::publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T, int 
     const float * src = (const float *) pout.at("logits").c->vir;
     pout.at("logits").c->invalidate(pout.at("logits").c->vir, (size_t) T * VOCAB * sizeof(float));
     ggml_tensor * out_ids = names.find("out_ids");
-    if (!out_ids || out_ids->type != GGML_TYPE_I32 || out_ids->ne[0] != n_out || n_out >= T) {
+    // T is this chunk's rows; the batch has batch_rows rows (a batch runs as several WP-row prefills)
+    if (!out_ids || out_ids->type != GGML_TYPE_I32 || out_ids->ne[0] != n_out || n_out >= batch_rows) {
         out_ids = nullptr;
         for (int i = 0; i < g->n_nodes; ++i) {
             ggml_tensor * n = g->nodes[i];
             if (n->op == GGML_OP_GET_ROWS && n->src[1] && n->src[1]->type == GGML_TYPE_I32 &&
-                n->src[1]->ne[0] == n_out && n->src[0]->ne[1] == T) {
+                n->src[1]->ne[0] == n_out && n->src[0]->ne[1] == batch_rows) {
                 out_ids = n->src[1];
             }
         }
-        if (n_out >= T) out_ids = nullptr;
+        if (n_out >= batch_rows) out_ids = nullptr;
     }
-    GGML_ASSERT(out_ids || n_out == T);
+    GGML_ASSERT(out_ids || n_out == batch_rows);
     auto * dctx = ggml_backend_buffer_is_axera(logits->buffer)
                       ? (ggml_backend_axera_buffer_context *) logits->buffer->context : nullptr;
     for (int r = 0; r < n_out; ++r) {
@@ -868,6 +884,7 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
     // decode kernel one row at a time.  Every chunk publishes its own logits rows, so a perplexity batch gets all of
     // them and a one-token generation batch gets the last one.
     tm_pre.stop();
+    batch_rows = T;
     int c = 0;
     for (; T - c >= WP; c += WP) {
         if (!run_prefill((const uint16_t *) (xb.data() + (size_t) c * H),
@@ -904,8 +921,9 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
 size_t inkling2::state_size(uint32_t flags) const {
     (void) flags;
     if (!inited) return 0;
-    return sizeof(int64_t) + kvk_l->size + kvv_l->size + kvk_g->size + kvv_g->size + kc->size + vc->size +
-           pca->size + pmc->size + kc4->size + vc4->size + pca4->size + pmc4->size;
+    // the conv banks rotate with the kernels' output banks (padded sizes may differ): use their logical size
+    return sizeof(int64_t) + kvk_l->size + kvv_l->size + kvk_g->size + kvv_g->size + 2 * CONV_K_BYTES +
+           2 * CONV_H_BYTES;
 }
 
 size_t inkling2::state_write(void * dst, size_t size, uint32_t flags) {
@@ -916,13 +934,13 @@ size_t inkling2::state_write(void * dst, size_t size, uint32_t flags) {
     uint8_t * d = (uint8_t *) dst;
     memcpy(d, &n_past, sizeof(int64_t));
     d += sizeof(int64_t);
-    auto put = [&](axera_cmm & c) {
-        c->invalidate(c->vir, c->size);
-        memcpy(d, c->vir, c->size);
-        d += c->size;
+    auto put = [&](axera_cmm & c, size_t n) {
+        c->invalidate(c->vir, n);
+        memcpy(d, c->vir, n);
+        d += n;
     };
-    put(kvk_l); put(kvv_l); put(kvk_g); put(kvv_g); put(kc); put(vc); put(pca); put(pmc);
-    put(kc4); put(vc4); put(pca4); put(pmc4);
+    put(kvk_l, kvk_l->size); put(kvv_l, kvv_l->size); put(kvk_g, kvk_g->size); put(kvv_g, kvv_g->size);
+    put(kc, CONV_K_BYTES); put(vc, CONV_K_BYTES); put(pca, CONV_H_BYTES); put(pmc, CONV_H_BYTES);
     return need;
 }
 
@@ -934,13 +952,13 @@ size_t inkling2::state_read(const void * src, size_t size, uint32_t flags) {
     const uint8_t * s = (const uint8_t *) src;
     memcpy(&n_past, s, sizeof(int64_t));
     s += sizeof(int64_t);
-    auto get = [&](axera_cmm & c) {
-        memcpy(c->vir, s, c->size);
-        c->flush(c->vir, c->size);
-        s += c->size;
+    auto get = [&](axera_cmm & c, size_t n) {
+        memcpy(c->vir, s, n);
+        c->flush(c->vir, n);
+        s += n;
     };
-    get(kvk_l); get(kvv_l); get(kvk_g); get(kvv_g); get(kc); get(vc); get(pca); get(pmc);
-    get(kc4); get(vc4); get(pca4); get(pmc4);
+    get(kvk_l, kvk_l->size); get(kvv_l, kvv_l->size); get(kvk_g, kvk_g->size); get(kvv_g, kvv_g->size);
+    get(kc, CONV_K_BYTES); get(vc, CONV_K_BYTES); get(pca, CONV_H_BYTES); get(pmc, CONV_H_BYTES);
     return need;
 }
 
