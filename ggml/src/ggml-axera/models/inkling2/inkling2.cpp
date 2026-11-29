@@ -33,7 +33,7 @@ constexpr int NQ    = 24;
 constexpr int NKV   = 8;
 constexpr int HD    = 128;
 constexpr int C     = 2048;  // KV history the kernels take
-constexpr int WP    = 8;     // prefill rows per kernel call (the host runs a batch in WP-row chunks; must equal the prefill AXModel INK_T)
+int WP = 8;                  // prefill rows per kernel call; set at init from the prefill manifest (x rows)
 constexpr int LAYERS = 24;
 constexpr int SLOTS = 48;
 constexpr int KVCH  = NKV * HD;
@@ -365,6 +365,9 @@ void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
     const io_desc * lg = find_io(pk->desc->out, "logits");
     GGML_ASSERT(lg && lg->shape.size() == 2);
     VOCAB = (int) lg->shape[1];
+    const io_desc * xin = find_io(pk->desc->in, "x");
+    GGML_ASSERT(xin && xin->shape.size() == 2 && xin->shape[0] >= 1);
+    WP = (int) xin->shape[0];
 
     // Every non-runtime input is a pack.  Both kernels normally see the same layout, but a
     // candidate decode kernel may add a bank of its own; allocate the union, taking the
@@ -431,7 +434,7 @@ void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
     reset  = true;
     clear_state();
     fill_weights(t);
-    GGML_LOG_INFO("%s: vocab %d, KV %d cells, banks %.2f GiB\n", tag.c_str(), VOCAB, C,
+    GGML_LOG_INFO("%s: vocab %d, KV %d cells, prefill %d rows/call, banks %.2f GiB\n", tag.c_str(), VOCAB, C, WP,
                   2.0 * (kvk_l->size + kvk_g->size) / 1073741824.0);
     inited = true;
 }
