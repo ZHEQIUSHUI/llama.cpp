@@ -13,9 +13,10 @@
 // State is private CMM: the QSA page K/V cache, the indexer raw/pooled rows,
 // the GDN recurrent and convolution state and the PLE convolution history.
 // A prompt runs its first 256 cells through prefill and every later row through
-// decode.  The prefill kernel currently has a fresh-page-only GDN path, so
-// this adapter deliberately does not call it for cells after 0; this is a
-// correctness path, not a fallback to another model or kernel.
+// decode.  R4's prefill kernel also accepts a continuation page (prefix > 0);
+// this adapter keeps the first-page-only launch schedule until the board run
+// validates the longer prefill path.  The decode tail is not a fallback to
+// another model or kernel.
 
 #include "../model.h"
 #include "../../core/runtime.h"
