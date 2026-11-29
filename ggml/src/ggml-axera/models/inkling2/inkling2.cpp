@@ -846,13 +846,10 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
         GGML_LOG_ERROR("%s: %d rows in one call\n", tag.c_str(), T);
         return GGML_STATUS_FAILED;
     }
-    const ggml_tensor * k_idxs = names.find("attn_inp_k_idxs");
-    const ggml_tensor * kqm    = names.find("attn_inp_kq_mask");
-    GGML_ASSERT(k_idxs && k_idxs->type == GGML_TYPE_I64 && k_idxs->ne[0] == T && kqm);
-    axera_timer tm_kv("ink kv_view");
-    const kv_view kv(k_idxs, kqm, C, WP);
-    tm_kv.stop();
-    const int64_t c0 = kv.cell_of(0);
+    // The kernels keep their own KV (position p in global cell p, local ring cell p % CL): the batch's positions,
+    // not llama.cpp's cells (its sliding-window cache wraps them), say where the batch continues.
+    llm_positions(inp_pos, T, pbuf);
+    const int64_t c0 = pbuf[0];
     if (n_past + T > C) {
         // the kernels keep C = 2048 cells; a longer context needs a bigger build (the adapter cannot see a shift)
         GGML_LOG_ERROR("%s: context would reach %lld cells, the kernels hold %d\n", tag.c_str(),
@@ -868,9 +865,12 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
             return GGML_STATUS_FAILED;
         }
     }
-    llm_positions(inp_pos, T, pbuf);
     for (int i = 0; i < T; ++i) {
-        GGML_ASSERT(pbuf[(size_t) i * 4] == (int32_t) (c0 + i));
+        if (pbuf[(size_t) i * 4] != (int32_t) (c0 + i)) {
+            GGML_LOG_ERROR("%s: batch positions are not consecutive (row %d at %d, expected %lld)\n", tag.c_str(), i,
+                           pbuf[(size_t) i * 4], (long long) (c0 + i));
+            return GGML_STATUS_FAILED;
+        }
     }
 
     axera_timer tm_pre("ink pre-rows");
