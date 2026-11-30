@@ -130,9 +130,11 @@ class qwen3vl4b final : public model, public seq_model {
 
     using bmap = std::map<std::string, axera_cmm>;
     bmap                    gbank;   // head weights (and Hy-MT2's RoPE tables)
+    bmap                    whole_bank;  // one 36-layer base per weight, shared with decode views
     std::vector<bmap>       chunks;  // one bank map per decode group
     bmap                    pre_bf16;  // BF16 mirrors of the norm banks the prefill graph takes in BF16
-    std::vector<axera_cmm>  KVL;     // the per-layer KV pools
+    axera_cmm               kv_whole; // one layer-major KV base for the whole-prefill graph
+    std::vector<axera_cmm>  KVL;     // the per-layer KV pools (views into kv_whole for whole prefill)
     std::vector<std::pair<const axera_cmm *, size_t>> kv_layer;  // each layer's KV: pool or bank, offset
     int                     kv_pages = 0;
     size_t                  kv_page_b = 0;
@@ -141,6 +143,7 @@ class qwen3vl4b final : public model, public seq_model {
     std::vector<group_info> groups;   // decode / weight groups
     std::vector<group_info> pgroups;  // prefill graph groups
     int                     pre_calls = 1;
+    bool                    pre_whole = false;
     int                     body0 = 0;  // the first decode group the prefill body maps to
     int                     wp = WP_MAX;
 
@@ -264,18 +267,30 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
         grouped += groups[gi].layers;
     }
     GGML_ASSERT(grouped == layers);
-    // every group is dense: the prefill graph holds one 6-layer body and each of its calls binds to the
-    // next decode group's banks
+    // Every group is dense.  A prefill graph either holds one 6-layer body that each call binds to the
+    // next decode group's banks, or already holds every group and is launched once.
     body0 = 0;
-    GGML_ASSERT((int) pgroups.size() == 1 && pgroups[0].dense);
+    GGML_ASSERT(!pgroups.empty() && pgroups.back().dense);
     const group_info & body = pgroups.back();
-    pre_calls = (int) groups.size();
-    for (int gi = body0; gi < (int) groups.size(); ++gi) {
-        GGML_ASSERT(groups[gi].layers == body.layers);
+    const bool whole_single = pgroups.size() == 1 && pgroups[0].layers == layers;
+    pre_whole = whole_single || pgroups.size() == groups.size();
+    if (pre_whole) {
+        if (!whole_single) {
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                GGML_ASSERT(pgroups[gi].layers == groups[gi].layers);
+            }
+        }
+        pre_calls = 1;
+    } else {
+        GGML_ASSERT(pgroups.size() == 1);
+        pre_calls = (int) groups.size();
+        for (int gi = body0; gi < (int) groups.size(); ++gi) {
+            GGML_ASSERT(groups[gi].layers == body.layers);
+        }
     }
     auto pre_group = [&](int c, const std::string & n) {  // the decode group call c binds a prefill bank to
         const int pg = group_of(n);
-        return pg < 0 ? -1 : body0 + c;
+        return pg < 0 ? -1 : (pre_whole ? pg : body0 + c);
     };
 
     // Decode's descriptor carries every weight bank; the prefill graph's banks map onto them.  A body
@@ -298,11 +313,32 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
             gbank[d.name] = axera_cmm_alloc_bank(d.bytes);
         }
     }
+    // A whole-prefill graph has one 36-layer bank per weight.  Its decode groups
+    // remain six 6-layer views into the same base, so weights are loaded once.
+    std::map<std::string, size_t> unify;  // canonical g0 bank name -> total bytes
     std::map<std::string, uint32_t> pre_dtype;  // by decode name
     for (int c = 0; c < pre_calls; ++c) {
         for (const auto & d : pk.desc->in) {
             const int gi = pre_group(c, d.name);
-            if (gi < 0 || io_name(d.name) || pool_kv(d.name) >= 0) {
+            if (gi < 0 || io_name(d.name) || pool_kv(d.name) >= 0 || d.name == "g0_b0_kv") {
+                continue;
+            }
+            if (whole_single && !d.shape.empty() && d.shape[0] == layers) {
+                const std::string suffix = d.name.substr(d.name.find('_') + 1);
+                size_t each = 0;
+                bool uniform = d.dtype == bank_dtype.at(d.name);
+                for (size_t g = 0; g < groups.size() && uniform; ++g) {
+                    const std::string mapped = "g" + std::to_string(g) + "_" + suffix;
+                    auto it = cbytes[g].find(mapped);
+                    if (it == cbytes[g].end() || (each && it->second != each)) {
+                        uniform = false;
+                    } else {
+                        each = it->second;
+                    }
+                }
+                GGML_ASSERT(uniform && each * groups.size() == d.bytes &&
+                            "whole prefill weight bank must match the contiguous decode groups");
+                unify[d.name] = d.bytes;
                 continue;
             }
             const std::string mapped = groups[(size_t) gi].pre + d.name.substr(3);
@@ -315,7 +351,17 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
     }
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         for (const auto & [name, bytes] : cbytes[gi]) {
-            chunks[gi][name] = axera_cmm_alloc_bank(bytes);
+            const std::string suffix = name.substr(name.find('_') + 1);
+            const std::string canonical = "g0_" + suffix;
+            auto u = unify.find(canonical);
+            if (u != unify.end()) {
+                if (!whole_bank.count(canonical)) {
+                    whole_bank[canonical] = axera_cmm_alloc_bank(u->second);
+                }
+                chunks[gi][name] = axera_cmm_view(whole_bank[canonical].get(), gi * bytes, bytes);
+            } else {
+                chunks[gi][name] = axera_cmm_alloc_bank(bytes);
+            }
         }
     }
     for (const auto & [name, dt] : pre_dtype) {
@@ -373,14 +419,28 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
         } else {
             kv_pages = NP;
         }
-        if (const char * e = getenv("GGML_AXERA_KV_PAGES")) {
-            kv_pages = std::max(1, std::min(NP, atoi(e)));
-        }
-        kv_pages = std::max(kv_pages, KV_HEADROOM + 1);
         KVL.clear();
-        for (int j = 0; j < layers; ++j) {
-            KVL.push_back(axera_cmm_alloc_bank((size_t) kv_pages * kv_page_b));
-            KVL.back()->flush(KVL.back()->vir, KVL.back()->size);
+        if (pre_whole) {
+            // The runtime layer loop uses a static bank stride, so the single
+            // layer-major bank must span the kernel's compiled page extent.
+            // `-c` still bounds the usable cells below; only the pool's extent
+            // is fixed (the 35B whole-model prefill uses the same rule).
+            kv_pages = NP;
+            kv_whole = axera_cmm_alloc_bank((size_t) layers * kv_pages * kv_page_b);
+            kv_whole->flush(kv_whole->vir, kv_whole->size);
+            for (int j = 0; j < layers; ++j) {
+                KVL.push_back(axera_cmm_view(kv_whole.get(), (size_t) j * kv_pages * kv_page_b,
+                                             (size_t) kv_pages * kv_page_b));
+            }
+        } else {
+            if (const char * e = getenv("GGML_AXERA_KV_PAGES")) {
+                kv_pages = std::max(1, std::min(NP, atoi(e)));
+            }
+            kv_pages = std::max(kv_pages, KV_HEADROOM + 1);
+            for (int j = 0; j < layers; ++j) {
+                KVL.push_back(axera_cmm_alloc_bank((size_t) kv_pages * kv_page_b));
+                KVL.back()->flush(KVL.back()->vir, KVL.back()->size);
+            }
         }
         for (const axera_cmm & c : KVL) {
             kv_layer.push_back({ &c, 0 });
@@ -690,6 +750,13 @@ void qwen3vl4b::bind_calls(std::vector<call> & calls, const kernel & k, bool pre
                 b = &dst;  // an in-place graph input
             } else if (d.name == "route_ids" && !route_cmm.empty()) {
                 b = &route_cmm[0];
+            } else if (prefill && pre_whole && d.name == "g0_b0_kv") {
+                cl.in[i] = axera_io(kv_whole.get(), kv_whole->vir, d.bytes);
+                continue;
+            } else if (prefill && pre_whole && !d.shape.empty() && d.shape[0] == layers &&
+                       whole_bank.count(d.name)) {
+                cl.in[i] = axera_io(whole_bank[d.name], d.bytes);
+                continue;
             } else if (io_name(d.name)) {
                 auto it = io.find(d.name);
                 if (it == io.end()) {
@@ -700,7 +767,7 @@ void qwen3vl4b::bind_calls(std::vector<call> & calls, const kernel & k, bool pre
                 b = &at(gbank, d.name);
             } else {
                 // the prefill graph is one dense body, so call c binds that body to decode group c.
-                const int gi = !prefill ? pg : body0 + c;
+                const int gi = !prefill ? pg : (pre_whole ? pg : body0 + c);
                 GGML_ASSERT(gi < (int) groups.size());
                 const std::string mapped = groups[(size_t) gi].pre + d.name.substr(3);
                 if (const int j = pool_kv(d.name); j >= 0) {
@@ -764,13 +831,25 @@ void qwen3vl4b::run_prefill_page(int64_t cell, int rows, const uint16_t * x, con
     // to the same eight experts).
     uint16_t * xb = (uint16_t *) xi->vir;
     uint16_t * db = dsi != io.end() ? (uint16_t *) dsi->second->vir : nullptr;
+    const int ds_planes = dsi != io.end() ? (int) (dsi->second->size / (wp * h * sizeof(uint16_t))) : 0;
+    GGML_ASSERT(!db || ds_planes == PLANES || ds_planes == 5);
     axera_timer tinput("prefill (input host)");
     axera_host_pool().run(wp, [&](int64_t r) {
         const int64_t s = r < rows ? r : r % rows;
         memcpy(xb + (size_t) r * h, x + (size_t) s * IN, (size_t) h * sizeof(uint16_t));
-        for (int p = 0; db && p < PLANES; ++p) {
-            memcpy(db + ((size_t) p * wp + r) * h, x + (size_t) s * IN + (size_t) (p + 1) * h,
-                   (size_t) h * sizeof(uint16_t));
+        for (int p = 0; db && p < ds_planes; ++p) {
+            uint16_t * dst = db + ((size_t) p * wp + r) * h;
+            // A 3-plane kernel receives ds0..ds2 directly.  The whole-depth
+            // graph takes five planes [zero, ds0, ds1, ds2, zero] so the runtime
+            // layer index can select a plane without a branch.
+            const bool real = ds_planes == PLANES || (p >= 1 && p <= PLANES);
+            if (real) {
+                const int src = ds_planes == PLANES ? p : p - 1;
+                memcpy(dst, x + (size_t) s * IN + (size_t) (src + 1) * h,
+                       (size_t) h * sizeof(uint16_t));
+            } else {
+                memset(dst, 0, (size_t) h * sizeof(uint16_t));
+            }
         }
     });
 
