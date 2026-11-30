@@ -148,6 +148,7 @@ constexpr adapter_row adapters[] = {
     { "q3vl30",         make_moe_gqa,        make_q3vl30_vit_full,      true,  true,  false },
     { "lightnav",       make_lightnav,      make_lightnav_vit_full,    true,  true,  false },
     { "qwen3vl4b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false },
+    { "qwen3vl8b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false },
     { "qwen3",          make_qwen3,          nullptr,                   false, false, false },
     { "cosyvoice3_llm", make_phase_dense,    nullptr,                   false, false, false },
     { "cpm5",           make_cpm5,           nullptr,                   true,  false, false },

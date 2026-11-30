@@ -1,4 +1,4 @@
-// Axera NPU backend: the Qwen3-VL-4B / Qwen3-VL-4B vision tower (mtmd clip graph, projector qwen3vl) in one call of the
+// Axera NPU backend: the Qwen3-VL-4B / Qwen3-VL-8B vision tower (mtmd clip graph, projector qwen3vl) in one call of the
 // manifest's role vit: patch embedding, 24 layers, the main 2 x 2 merger and the mergers after layers 5 / 11 / 17, for
 // one two-frame tubelet padded to N rows. The shipped kernel is vit_512 (448 real patch rows); the real patch count
 // hides the padding through the key mask. The output row is [main, ds5, ds11, ds17] x 2560 float32.
@@ -429,6 +429,13 @@ static std::vector<std::string> vit_roles(const manifest & m) {
     return r;
 }
 
+static const int * vit_ds_layers(int layers) {
+    static const int l24[3] = { 5, 11, 17 };
+    static const int l27[3] = { 8, 16, 24 };
+    GGML_ASSERT(layers == 24 || layers == 27);
+    return layers == 27 ? l27 : l24;
+}
+
 qwen3vl4b_vit_full::qwen3vl4b_vit_full(const manifest & m) :
     man(m),
     ks([&] {
@@ -583,7 +590,7 @@ void qwen3vl4b_vit_full::weights(int L, int H) {
     // Qwen3-VL adds the merged features of vision layers 5 / 11 / 17 to the
     // language model's first three layers. The kernel stacks the three
     // mergers' tensors over that order.
-    static const int ds_layer[3] = { 5, 11, 17 };
+    const int * ds_layer = vit_ds_layers(L);
     static const std::pair<const char *, const char *> ds[] = {
         { "ds_post_w", "norm.weight" }, { "ds_post_b", "norm.bias" },
         { "ds_b0", "fc1.bias" },        { "ds_b2", "fc2.bias" },
@@ -717,7 +724,7 @@ void qwen3vl4b_vit_full::weights_bf16(int L) {
         io(bn.c_str())->flush();
         axera_drop_mapped(b);
     }
-    static const int ds_layer[3] = { 5, 11, 17 };
+    const int * ds_layer = vit_ds_layers(L);
     static const std::pair<const char *, const char *> ds[] = {
         { "ds_post_w", "norm.weight" }, { "ds_post_b", "norm.bias" },
         { "ds_b0", "fc1.bias" },        { "ds_b2", "fc2.bias" },

@@ -1,5 +1,6 @@
-// Axera NPU backend: Qwen3-VL-4B (Qwen3-VL-4B dense text tower) on 8-bit MXFP8 or NVFP4 group kernels
-// (H 2560, 32 q / 8 kv heads of 128, dense FFN 9728, 36 layers in six groups of six).
+// Axera NPU backend: Qwen3-VL-4B / Qwen3-VL-8B dense text towers on MXFP8 or NVFP4 group kernels
+// (32 q / 8 kv heads of 128, dense FFN, 36 layers in six groups of six).  H and the FFN width come
+// from the manifest's IO descriptors, so the same adapter serves H=2560 and H=4096 checkpoints.
 //
 // The manifest has two merged kernels:
 //   decode   all 36 layers statically expanded as six weight groups g0_..g5_ of six layers for one token,
@@ -42,7 +43,6 @@ namespace {
 
 constexpr int PG = 256;
 constexpr int WP_MAX = 1024;  // largest compiled prefill workspace (selected from the manifest's x extent)
-constexpr int H = 2560;
 constexpr int KVH = 8;
 constexpr int HD = 128;
 constexpr int E = 128;  // unused: the model is dense; kept for the shared fill helpers
@@ -60,6 +60,7 @@ struct moe_family {
 
 constexpr moe_family families[] = {
     { "qwen3vl4b", "Q3VL0001", 1, 0 },
+    { "qwen3vl8b", "Q3VL0002", 1, 0 },
 };
 
 using call = npu_call;
@@ -115,7 +116,8 @@ class qwen3vl4b final : public model, public seq_model {
     int64_t            cells = 0;
 
     // from the descriptors
-    int  IN = H;            // a token row: x, then the deepstack planes
+    int  h  = 0;            // text hidden width, from the manifest
+    int  IN = 0;            // a token row: x, then the deepstack planes
     int  VOCAB = 0;
     int  head_rows_n = 0;   // the prefill head's rows
     bool rope_table = false;
@@ -224,12 +226,15 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
     const io_desc * hl = find_io(dk.desc->in, "head_logits");
     const io_desc * phr = find_io(pk.desc->in, "head_rows");
     const io_desc * cs = find_io(dk.desc->in, "cos");
+    const io_desc * xd = find_io(pk.desc->in, "x");
     GGML_ASSERT(hl && hl->shape.size() == 2 && phr && cs && !cs->shape.empty());
+    GGML_ASSERT(xd && xd->shape.size() == 2 && xd->shape[1] > 0);
+    h           = (int) xd->shape[1];
     VOCAB       = (int) hl->shape[1];
     head_rows_n = (int) (phr->bytes / sizeof(int32_t));
     rope_table  = false;  // this kernel always takes a per-call cos / sin table in float32
     kv_pools    = find_io(dk.desc->in, "g0_kv0") != nullptr;
-    IN          = find_io(pk.desc->in, "deepstack") ? (1 + PLANES) * H : H;
+    IN          = find_io(pk.desc->in, "deepstack") ? (1 + PLANES) * h : h;
 
     auto scan_groups = [&](const kernel & k, std::vector<group_info> & out) {
         out.clear();
@@ -322,7 +327,7 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
             io[d.name] = axera_cmm_alloc(d.bytes);
         }
     };
-    size_t route_bytes = 0, hidden_b = (size_t) WP_MAX * H * sizeof(ggml_bf16_t);
+    size_t route_bytes = 0, hidden_b = (size_t) WP_MAX * h * sizeof(ggml_bf16_t);
     for (const auto * desc : { pk.desc, dk.desc }) {
         for (const auto & d : desc->in) {
             if (io_name(d.name)) {
@@ -394,7 +399,7 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
     fill_bank(t, rope_node, inp_pos);
     axera_flush_file_pages();
 
-    wp = (int) (io.at("x")->size / (H * sizeof(ggml_bf16_t)));
+    wp = (int) (io.at("x")->size / (h * sizeof(ggml_bf16_t)));
     GGML_ASSERT(wp >= PG && wp <= WP_MAX && wp % PG == 0);
     bind_calls(pre, pk, true);
     bind_calls(dec, dk, false);
@@ -591,14 +596,14 @@ void qwen3vl4b::fill_bank(const std::map<std::string, ggml_tensor *> & t, const 
         const ggml_tensor * wu = W("ffn_up_exps.weight");
         const ggml_tensor * wd = W("ffn_down_exps.weight");
         const int64_t I = wg->ne[1];
-        GGML_ASSERT(wu->ne[1] == I && wd->ne[1] == H);
+        GGML_ASSERT(wu->ne[1] == I && wd->ne[1] == h);
         // gate [0, I) and up [I, 2I) share one fused [E, 2I, H] bank and one [E, 2] scale2 row per expert
         const std::string qg = has(pm + "w_gate") ? pm + "w_gate" : pm + "w_up";
         const std::string sg = has(pm + "w_scale_gate") ? pm + "w_scale_gate" : pm + "w_scale_up";
         const std::string zg = has(pm + "w_scale2_gate") ? pm + "w_scale2_gate" : pm + "w_scale2_up";
         put_experts(bm, qg, sg, wg, b, 2 * I, 0);
         put_experts(bm, qg, sg, wu, b, 2 * I, I);
-        put_experts(bm, pm + "w_down", pm + "w_scale_down", wd, b, H, 0);
+        put_experts(bm, pm + "w_down", pm + "w_scale_down", wd, b, h, 0);
         float * s2 = (float *) slot(bm, zg, b);
         float * ds2 = (float *) slot(bm, pm + "w_scale2_down", b);
         for (int64_t e = 0; e < E; ++e) {
@@ -759,10 +764,10 @@ void qwen3vl4b::run_prefill_page(int64_t cell, int rows, const uint16_t * x, con
     axera_timer tinput("prefill (input host)");
     axera_host_pool().run(wp, [&](int64_t r) {
         const int64_t s = r < rows ? r : r % rows;
-        memcpy(xb + (size_t) r * H, x + (size_t) s * IN, (size_t) H * sizeof(uint16_t));
+        memcpy(xb + (size_t) r * h, x + (size_t) s * IN, (size_t) h * sizeof(uint16_t));
         for (int p = 0; db && p < PLANES; ++p) {
-            memcpy(db + ((size_t) p * wp + r) * H, x + (size_t) s * IN + (size_t) (p + 1) * H,
-                   (size_t) H * sizeof(uint16_t));
+            memcpy(db + ((size_t) p * wp + r) * h, x + (size_t) s * IN + (size_t) (p + 1) * h,
+                   (size_t) h * sizeof(uint16_t));
         }
     });
 
@@ -865,7 +870,7 @@ void qwen3vl4b::run_decode_row(int64_t cell, const uint16_t * x, const int32_t *
         memcpy(c->vir, v, bytes);
         c->flush(c->vir, bytes);
     };
-    put("x", x, H * sizeof(uint16_t));
+    put("x", x, h * sizeof(uint16_t));
     const int32_t p = 0;
     put("position_ids", &p, sizeof(p));
     {
@@ -1031,11 +1036,11 @@ ggml_status qwen3vl4b::compute(ggml_cgraph * g) {
     const ggml_tensor * w0 = t.at("blk.0.attn_norm.weight");
     if (bound != w0->data) {
         L = llm_layers(t);
-        GGML_ASSERT(L == LAYERS && x0->ne[0] == H);
+        GGML_ASSERT(L == LAYERS);
         init(t, llm_rope_node(g), inp_pos);
         bound = w0->data;
     }
-    GGML_ASSERT(x0->ne[0] == H && x0->nb[1] >= (size_t) IN * sizeof(float));
+    GGML_ASSERT(x0->ne[0] == h && x0->nb[1] >= (size_t) IN * sizeof(float));
     const ggml_tensor * k_idxs = names.find("attn_inp_k_idxs");
     const ggml_tensor * kqm    = names.find("attn_inp_kq_mask");
     GGML_ASSERT(k_idxs && k_idxs->type == GGML_TYPE_I64 && k_idxs->ne[0] == T && kqm);
