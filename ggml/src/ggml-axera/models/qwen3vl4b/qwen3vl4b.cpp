@@ -1,7 +1,7 @@
 // Axera NPU backend: Qwen3-VL-2B / 4B / 8B dense text towers on MXFP8 or NVFP4 group kernels
 // (8 kv heads of 128, dense FFN; 28 layers in four groups of seven or 36 in six groups of six).
-// H and the FFN width come from the manifest's IO descriptors, so the same adapter serves H=2048,
-// H=2560 and H=4096 checkpoints.
+// H and the FFN width come from the manifest's IO descriptors, so the same adapter serves H=1024,
+// H=2048, H=2560 and H=4096 checkpoints.
 //
 // The manifest has two merged kernels:
 //   decode   every layer statically expanded as weight groups g0_.. in one token,
@@ -60,6 +60,7 @@ struct moe_family {
 };
 
 constexpr moe_family families[] = {
+    { "qwen306b",  "Q3T0006", 1, 28, 0 },
     { "qwen3vl2b", "Q3VL0003", 1, 28, 0 },
     { "qwen3vl4b", "Q3VL0001", 1, 36, 0 },
     { "qwen3vl8b", "Q3VL0002", 1, 36, 0 },
@@ -155,6 +156,7 @@ class qwen3vl4b final : public model, public seq_model {
 
     // the output head computed by the last kernel call
     int head_first = 0, head_n = 0;
+    std::vector<float> rope_inv_freq;
     // a small batch replayed through decode collects its per-row logits here
     std::vector<float> small_logits;
     bool               small_head = false;
@@ -401,6 +403,8 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
     GGML_ASSERT((int) kv_layer.size() == layers);
 
     fill_bank(t, rope_node, inp_pos);
+    const rope rp(rope_node, inp_pos, 1);
+    rope_inv_freq = rp.inv_freq;
     axera_flush_file_pages();
 
     wp = (int) (io.at("x")->size / (h * sizeof(ggml_bf16_t)));
@@ -729,8 +733,7 @@ void qwen3vl4b::bind_calls(std::vector<call> & calls, const kernel & k, bool pre
 }
 
 // llama.cpp's GGML_ROPE_TYPE_IMROPE cache for one token: 64 pairs, sections [24,20,20,0]
-static void mrope_cache(float * cs, float * sn, const int32_t * p) {
-    const float scale = std::pow(5000000.0f, -2.0f / (float) HD);
+static void mrope_cache(float * cs, float * sn, const int32_t * p, const std::vector<float> & inv_freq) {
     float tt = (float) p[0], th = (float) p[1], tw = (float) p[2], te = (float) p[3];
     for (int i0 = 0; i0 < HD; i0 += 2) {
         const int sector = (i0 / 2) % 64;
@@ -744,12 +747,9 @@ static void mrope_cache(float * cs, float * sn, const int32_t * p) {
         } else {
             theta = te;
         }
-        cs[i0 / 2] = std::cos(theta);
-        sn[i0 / 2] = std::sin(theta);
-        tt *= scale;
-        th *= scale;
-        tw *= scale;
-        te *= scale;
+        const float phase = theta * inv_freq[i0 / 2];
+        cs[i0 / 2] = std::cos(phase);
+        sn[i0 / 2] = std::sin(phase);
     }
 }
 
@@ -786,7 +786,8 @@ void qwen3vl4b::run_prefill_page(int64_t cell, int rows, const uint16_t * x, con
     float * cs = (float *) io.at("cos")->vir;
     float * sn = (float *) io.at("sin")->vir;
     axera_host_pool().run(wp, [&](int64_t r) {
-        mrope_cache(cs + (size_t) r * (HD / 2), sn + (size_t) r * (HD / 2), pp.data() + (size_t) r * 4);
+        mrope_cache(cs + (size_t) r * (HD / 2), sn + (size_t) r * (HD / 2), pp.data() + (size_t) r * 4,
+                    rope_inv_freq);
     });
     io.at("cos")->flush();
     io.at("sin")->flush();
@@ -878,7 +879,7 @@ void qwen3vl4b::run_decode_row(int64_t cell, const uint16_t * x, const int32_t *
     put("position_ids", &p, sizeof(p));
     {
         float cs[HD / 2], sn[HD / 2];
-        mrope_cache(cs, sn, p4);
+        mrope_cache(cs, sn, p4, rope_inv_freq);
         put("cos", cs, sizeof(cs));
         put("sin", sn, sizeof(sn));
     }
