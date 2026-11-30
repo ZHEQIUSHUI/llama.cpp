@@ -147,6 +147,7 @@ constexpr adapter_row adapters[] = {
     { "hy_mt2",         make_moe_gqa,        nullptr,                   true,  true,  false },
     { "q3vl30",         make_moe_gqa,        make_q3vl30_vit_full,      true,  true,  false },
     { "lightnav",       make_lightnav,      make_lightnav_vit_full,    true,  true,  false },
+    { "qwen3vl2b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false },
     { "qwen3vl4b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false },
     { "qwen3vl8b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false },
     { "qwen3",          make_qwen3,          nullptr,                   false, false, false },

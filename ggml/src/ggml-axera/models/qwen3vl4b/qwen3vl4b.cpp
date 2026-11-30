@@ -1,9 +1,10 @@
-// Axera NPU backend: Qwen3-VL-4B / Qwen3-VL-8B dense text towers on MXFP8 or NVFP4 group kernels
-// (32 q / 8 kv heads of 128, dense FFN, 36 layers in six groups of six).  H and the FFN width come
-// from the manifest's IO descriptors, so the same adapter serves H=2560 and H=4096 checkpoints.
+// Axera NPU backend: Qwen3-VL-2B / 4B / 8B dense text towers on MXFP8 or NVFP4 group kernels
+// (8 kv heads of 128, dense FFN; 28 layers in four groups of seven or 36 in six groups of six).
+// H and the FFN width come from the manifest's IO descriptors, so the same adapter serves H=2048,
+// H=2560 and H=4096 checkpoints.
 //
 // The manifest has two merged kernels:
-//   decode   all 36 layers statically expanded as six weight groups g0_..g5_ of six layers for one token,
+//   decode   every layer statically expanded as weight groups g0_.. in one token,
 //            then the final RMSNorm and quantized output head.
 //   prefill  a 256-row workspace whose graph holds one reusable 6-layer dense body.  The host launches it
 //            once per decode group, rebinding the body to that group's banks; the last call computes the
@@ -46,7 +47,6 @@ constexpr int WP_MAX = 1024;  // largest compiled prefill workspace (selected fr
 constexpr int KVH = 8;
 constexpr int HD = 128;
 constexpr int E = 128;  // unused: the model is dense; kept for the shared fill helpers
-constexpr int LAYERS = 36;
 constexpr int PLANES = 3;  // Qwen3-VL's deepstack planes
 constexpr int KV_HEADROOM = WP_MAX / PG;  // pages a 4096-row prefill call writes from its first page
 
@@ -55,12 +55,14 @@ struct moe_family {
     const char * model;
     const char * magic;
     uint32_t     version;
+    int          layers;
     int          small_batch;  // a prefill batch below this replays rows through decode (0: never)
 };
 
 constexpr moe_family families[] = {
-    { "qwen3vl4b", "Q3VL0001", 1, 0 },
-    { "qwen3vl8b", "Q3VL0002", 1, 0 },
+    { "qwen3vl2b", "Q3VL0003", 1, 28, 0 },
+    { "qwen3vl4b", "Q3VL0001", 1, 36, 0 },
+    { "qwen3vl8b", "Q3VL0002", 1, 36, 0 },
 };
 
 using call = npu_call;
@@ -90,6 +92,7 @@ class qwen3vl4b final : public model, public seq_model {
             if (m.model == f.model) fam = &f;
         }
         GGML_ASSERT(fam);
+        layers = fam->layers;
         tag = std::string("axera ") + fam->model;
     }
 
@@ -114,6 +117,7 @@ class qwen3vl4b final : public model, public seq_model {
     const void *       bound = nullptr;
     int                L = 0;
     int64_t            cells = 0;
+    int                layers = 0;
 
     // from the descriptors
     int  h  = 0;            // text hidden width, from the manifest
@@ -257,7 +261,7 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
         GGML_ASSERT(groups[gi].layers > 0 && groups[gi].dense);
         grouped += groups[gi].layers;
     }
-    GGML_ASSERT(grouped == LAYERS);
+    GGML_ASSERT(grouped == layers);
     // every group is dense: the prefill graph holds one 6-layer body and each of its calls binds to the
     // next decode group's banks
     body0 = 0;
@@ -372,7 +376,7 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
         }
         kv_pages = std::max(kv_pages, KV_HEADROOM + 1);
         KVL.clear();
-        for (int j = 0; j < LAYERS; ++j) {
+        for (int j = 0; j < layers; ++j) {
             KVL.push_back(axera_cmm_alloc_bank((size_t) kv_pages * kv_page_b));
             KVL.back()->flush(KVL.back()->vir, KVL.back()->size);
         }
@@ -394,7 +398,7 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
         kv_pages = NP;
         cells    = (int64_t) NP * PG;
     }
-    GGML_ASSERT((int) kv_layer.size() == LAYERS);
+    GGML_ASSERT((int) kv_layer.size() == layers);
 
     fill_bank(t, rope_node, inp_pos);
     axera_flush_file_pages();
@@ -411,7 +415,7 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
         for (const auto & [n, b] : c) bytes += b->size;
     }
     GGML_LOG_INFO("%s: %d layers, %d groups, %d prefill calls, KV %d of %d pages, banks %.2f GiB, cells %lld\n",
-                  tag.c_str(), LAYERS, (int) groups.size(), pre_calls, kv_pages, NP, bytes / 1073741824.0,
+                  tag.c_str(), layers, (int) groups.size(), pre_calls, kv_pages, NP, bytes / 1073741824.0,
                   (long long) cells);
     inited = true;
 }
@@ -691,14 +695,13 @@ void qwen3vl4b::bind_calls(std::vector<call> & calls, const kernel & k, bool pre
             } else if (pg < 0) {
                 b = &at(gbank, d.name);
             } else {
-                // qwen3vl4b's prefill graph is one dense body of six layers, so call c binds that body to
-                // decode group c (groups 0..5 are the six layer banks of the 36-layer tower).
+                // the prefill graph is one dense body, so call c binds that body to decode group c.
                 const int gi = !prefill ? pg : body0 + c;
                 GGML_ASSERT(gi < (int) groups.size());
                 const std::string mapped = groups[(size_t) gi].pre + d.name.substr(3);
                 if (const int j = pool_kv(d.name); j >= 0) {
                     const int layer = groups[(size_t) gi].first + j;
-                    GGML_ASSERT(layer < LAYERS);
+                    GGML_ASSERT(layer < layers);
                     cl.in[i] = axera_io(KVL[(size_t) layer].get(), KVL[(size_t) layer]->vir, d.bytes);
                     continue;
                 }
@@ -1036,7 +1039,7 @@ ggml_status qwen3vl4b::compute(ggml_cgraph * g) {
     const ggml_tensor * w0 = t.at("blk.0.attn_norm.weight");
     if (bound != w0->data) {
         L = llm_layers(t);
-        GGML_ASSERT(L == LAYERS);
+        GGML_ASSERT(L == layers);
         init(t, llm_rope_node(g), inp_pos);
         bound = w0->data;
     }
