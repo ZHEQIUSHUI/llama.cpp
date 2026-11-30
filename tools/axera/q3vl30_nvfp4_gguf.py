@@ -142,6 +142,7 @@ def convert(src: str, dst: str, report_path: str | None) -> None:
     rep = report()
     t0 = time.time()
     total = len(r.tensors)
+    has_output = any(t.name == "output.weight" for t in r.tensors)
     for i, t in enumerate(r.tensors):
         name = t.name
         kind = classify(name)
@@ -184,6 +185,20 @@ def convert(src: str, dst: str, report_path: str | None) -> None:
             add_scale(w, extra[1], extra[0])
         if i % 10 == 0 or i + 1 == total:
             print(f"{i + 1}/{total} {name} {kind} {time.time() - t0:.1f}s", flush=True)
+
+    # Tied-embedding checkpoints store only token_embd.weight.  Materialize the
+    # AX8860 NVFP4 lm_head explicitly so llama.cpp's CPU path and the NPU bank
+    # load the same weights instead of CPU Q8_0 versus load-time NVFP4.
+    if not has_output:
+        tied = next((t for t in r.tensors if t.name == "token_embd.weight"), None)
+        if tied is None:
+            raise ValueError("checkpoint has neither output.weight nor token_embd.weight")
+        x = bf16_bytes_to_f32(tied.data)
+        q, s2, rmse = quant_slice(x)
+        w.add_tensor("output.weight", q, raw_dtype=NV)
+        add_scale(w, "output.scale", np.asarray([s2], dtype=np.float32))
+        rep.add("output.weight", "nv_whole_tied", [rmse], [float(s2)])
+        print(f"materialized output.weight from token_embd (rel_rmse={rmse:.6f})", flush=True)
 
     print("writing GGUF header and tensors ...", flush=True)
     w.write_header_to_file()
