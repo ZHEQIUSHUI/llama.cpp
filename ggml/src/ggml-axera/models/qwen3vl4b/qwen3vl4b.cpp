@@ -144,9 +144,6 @@ class qwen3vl4b final : public model, public seq_model {
     std::vector<group_info> pgroups;  // prefill graph groups
     int                     pre_calls = 1;
     bool                    pre_whole = false;
-    std::vector<call>       pre_small;  // optional 64-row whole-prefill graph for short prompts
-    int                     small_wp = 0;
-    int                     small_head_rows_n = 0;
     int                     body0 = 0;  // the first decode group the prefill body maps to
     int                     wp = WP_MAX;
 
@@ -180,11 +177,8 @@ class qwen3vl4b final : public model, public seq_model {
     void fill_bank(const std::map<std::string, ggml_tensor *> & t, const ggml_tensor * rope_node,
                    const ggml_tensor * inp_pos);
     void bind_calls(std::vector<call> & calls, const kernel & k, bool prefill);
-    void run_prefill_chunk(int64_t cell, int rows, const uint16_t * x, const int32_t * p4,
-                           int64_t batch_cell0, bool need_head, std::vector<call> & calls,
-                           int chunk_wp, int chunk_head_rows_n);
-    void run_prefill_small(int64_t cell, int rows, const uint16_t * x, const int32_t * p4,
-                           int64_t batch_cell0, bool need_head);
+    void run_prefill_page(int64_t cell, int rows, const uint16_t * x, const int32_t * p4, int64_t batch_cell0,
+                          bool need_head);
     void run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p4);
     void publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T);
     kv_state_format state_format() const;
@@ -250,21 +244,7 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
     rope_table  = false;  // this kernel always takes a per-call cos / sin table in float32
     kv_pools    = find_io(dk.desc->in, "g0_kv0") != nullptr;
     IN          = find_io(pk.desc->in, "deepstack") ? (1 + PLANES) * h : h;
-    wp          = (int) (pk.in_bytes("x") / (h * sizeof(ggml_bf16_t)));
-    GGML_ASSERT(wp >= PG && wp <= WP_MAX && wp % PG == 0);
 
-    // Optional whole-depth chunks.  They share the main graph's layer banks
-    // and KV pool; only the workspace row extent and head row count differ.
-    const kernel * spk = nullptr;
-    small_wp = 0;
-    small_head_rows_n = 0;
-    if (man.has("prefill64")) {
-        spk = &man.get("prefill64");
-        small_wp = (int) (spk->in_bytes("x") / (h * sizeof(ggml_bf16_t)));
-        const io_desc * shr = find_io(spk->desc->in, "head_rows");
-        GGML_ASSERT(small_wp > 0 && small_wp <= 64 && shr);
-        small_head_rows_n = (int) (shr->bytes / sizeof(int32_t));
-    }
     auto scan_groups = [&](const kernel & k, std::vector<group_info> & out) {
         out.clear();
         int first = 0;
@@ -400,10 +380,7 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
         }
     };
     size_t route_bytes = 0, hidden_b = (size_t) WP_MAX * h * sizeof(ggml_bf16_t);
-    for (const auto * desc : { pk.desc, dk.desc, spk ? spk->desc : nullptr }) {
-        if (!desc) {
-            continue;
-        }
+    for (const auto * desc : { pk.desc, dk.desc }) {
         for (const auto & d : desc->in) {
             if (io_name(d.name)) {
                 alloc_io(d);
@@ -494,13 +471,11 @@ void qwen3vl4b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_
     rope_inv_freq = rp.inv_freq;
     axera_flush_file_pages();
 
+    wp = (int) (io.at("x")->size / (h * sizeof(ggml_bf16_t)));
+    GGML_ASSERT(wp >= PG && wp <= WP_MAX && wp % PG == 0);
     bind_calls(pre, pk, true);
     bind_calls(dec, dk, false);
-    pre_small.clear();
-    if (spk) {
-        bind_calls(pre_small, *spk, true);
-        GGML_ASSERT(pre_small.size() == 1);
-    }
+
     seq = std::make_unique<seqstate>(*this, seq_config_env(1));
     size_t bytes = 0;
     for (const auto & [n, b] : gbank) bytes += b->size;
@@ -849,11 +824,10 @@ static void mrope_cache(float * cs, float * sn, const int32_t * p, const std::ve
     }
 }
 
-void qwen3vl4b::run_prefill_chunk(int64_t cell, int rows, const uint16_t * x, const int32_t * p4,
-                                  int64_t batch_cell0, bool need_head, std::vector<call> & calls,
-                                  int chunk_wp, int chunk_head_rows_n) {
+void qwen3vl4b::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const int32_t * p4, int64_t batch_cell0,
+                               bool need_head) {
     axera_timer tpage("prefill (page)");
-    GGML_ASSERT(cell % PG == 0 && rows > 0 && rows <= chunk_wp);
+    GGML_ASSERT(cell % PG == 0 && rows > 0 && rows <= wp);
     axera_cmm & xi = io.at("x");
     auto dsi = io.find("deepstack");
     // The padding rows past `rows` are never seen by a valid query (attention is causal) or read by the head.
@@ -861,14 +835,14 @@ void qwen3vl4b::run_prefill_chunk(int64_t cell, int rows, const uint16_t * x, co
     // to the same eight experts).
     uint16_t * xb = (uint16_t *) xi->vir;
     uint16_t * db = dsi != io.end() ? (uint16_t *) dsi->second->vir : nullptr;
-    const int ds_planes = dsi != io.end() ? (int) (dsi->second->size / xi->size) : 0;
+    const int ds_planes = dsi != io.end() ? (int) (dsi->second->size / (wp * h * sizeof(uint16_t))) : 0;
     GGML_ASSERT(!db || ds_planes == PLANES || ds_planes == 5);
     axera_timer tinput("prefill (input host)");
-    axera_host_pool().run(chunk_wp, [&](int64_t r) {
+    axera_host_pool().run(wp, [&](int64_t r) {
         const int64_t s = r < rows ? r : r % rows;
         memcpy(xb + (size_t) r * h, x + (size_t) s * IN, (size_t) h * sizeof(uint16_t));
         for (int p = 0; db && p < ds_planes; ++p) {
-            uint16_t * dst = db + ((size_t) p * chunk_wp + r) * h;
+            uint16_t * dst = db + ((size_t) p * wp + r) * h;
             // A 3-plane kernel receives ds0..ds2 directly.  The whole-depth
             // graph takes five planes [zero, ds0, ds1, ds2, zero] so the runtime
             // layer index can select a plane without a branch.
@@ -888,13 +862,13 @@ void qwen3vl4b::run_prefill_chunk(int64_t cell, int rows, const uint16_t * x, co
     // Padded rows continue the position sequence so their K/V land past the valid tail (masked for valid
     // queries and beyond last_page_len for the later decode), not over slot 0.
     int32_t * pos = (int32_t *) io.at("position_ids")->vir;
-    for (int r = 0; r < chunk_wp; ++r) pos[r] = r;
-    std::vector<int32_t> pp((size_t) chunk_wp * 4, 0);
+    for (int r = 0; r < wp; ++r) pos[r] = r;
+    std::vector<int32_t> pp((size_t) wp * 4, 0);
     memcpy(pp.data(), p4, (size_t) rows * 4 * sizeof(int32_t));
-    for (int r = rows; r < chunk_wp; ++r) pp[(size_t) r * 4] = (int32_t) (cell + r);
+    for (int r = rows; r < wp; ++r) pp[(size_t) r * 4] = (int32_t) (cell + r);
     float * cs = (float *) io.at("cos")->vir;
     float * sn = (float *) io.at("sin")->vir;
-    axera_host_pool().run(chunk_wp, [&](int64_t r) {
+    axera_host_pool().run(wp, [&](int64_t r) {
         mrope_cache(cs + (size_t) r * (HD / 2), sn + (size_t) r * (HD / 2), pp.data() + (size_t) r * 4,
                     rope_inv_freq);
     });
@@ -906,9 +880,9 @@ void qwen3vl4b::run_prefill_chunk(int64_t cell, int rows, const uint16_t * x, co
     ind[0] = 0;
     ind[1] = page;
     axera_cmm & idx = io.at("indices");
-    GGML_ASSERT((size_t) (page + chunk_wp / PG) * sizeof(int32_t) <= idx->size);
+    GGML_ASSERT((size_t) (page + wp / PG) * sizeof(int32_t) <= idx->size);
     int32_t * ix = (int32_t *) idx->vir;
-    for (int i = 0; i <= page + chunk_wp / PG; ++i) ix[i] = i;
+    for (int i = 0; i <= page + wp / PG; ++i) ix[i] = i;
     *(int32_t *) io.at("last_page_len")->vir = 0;  // the prefill graph does not read it
     int32_t * cl = (int32_t *) io.at("cache_location")->vir;
     cl[0] = page;
@@ -932,16 +906,16 @@ void qwen3vl4b::run_prefill_chunk(int64_t cell, int rows, const uint16_t * x, co
     const int first = std::max(0, std::min(rows, (int) (batch_cell0 - cell)));
     const int want  = rows - first;
     GGML_ASSERT(want > 0 && want <= rows);
-    const int take = std::min(chunk_head_rows_n, want);
+    const int take = std::min(head_rows_n, want);
     const int hr0  = rows - take;
     axera_cmm & hx = io.at("head_x");
     memset(hx->vir, 0, hx->size);
     int32_t * hrb = (int32_t *) io.at("head_rows")->vir;
-    for (int r = 0; r < chunk_head_rows_n; ++r) hrb[r] = r < take ? hr0 + r : hr0;
+    for (int r = 0; r < head_rows_n; ++r) hrb[r] = r < take ? hr0 + r : hr0;
     io.at("head_rows")->flush();
 
     auto head_run = io.find("head_run"), layer0_run = io.find("layer0_run"), body_run = io.find("body_run");
-    for (int ci = 0; ci < (int) calls.size(); ++ci) {
+    for (int ci = 0; ci < (int) pre.size(); ++ci) {
         // Hy-MT2's graph runs layer 0 on the first call only, and its 12-layer body runs the last group's
         // 11 layers
         if (layer0_run != io.end()) {
@@ -953,15 +927,15 @@ void qwen3vl4b::run_prefill_chunk(int64_t cell, int rows, const uint16_t * x, co
             body_run->second->flush();
         }
         if (head_run != io.end()) {
-            *(int32_t *) head_run->second->vir = need_head && ci + 1 == (int) calls.size() ? 1 : 0;
+            *(int32_t *) head_run->second->vir = need_head && ci + 1 == (int) pre.size() ? 1 : 0;
             head_run->second->flush();
         }
         {
             axera_timer tgroup("prefill (layer group)");
-            calls[ci].k->run(calls[ci].in, calls[ci].out, "prefill");
+            pre[ci].k->run(pre[ci].in, pre[ci].out, "prefill");
         }
         // the deepstack planes belong to the first call's layers 1..3 only
-        if (ci == 0 && db && calls.size() > 1) {
+        if (ci == 0 && db && pre.size() > 1) {
             memset(dsi->second->vir, 0, dsi->second->size);
             dsi->second->flush();
         }
@@ -971,7 +945,7 @@ void qwen3vl4b::run_prefill_chunk(int64_t cell, int rows, const uint16_t * x, co
     head_n     = take;
     small_head = false;
     axera_cmm & hl = io.at("head_logits");
-    hl->invalidate(hl->vir, (size_t) chunk_head_rows_n * VOCAB * sizeof(float));
+    hl->invalidate(hl->vir, (size_t) head_rows_n * VOCAB * sizeof(float));
 }
 
 void qwen3vl4b::run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p4) {
@@ -1060,19 +1034,9 @@ bool qwen3vl4b::seq_run_pages(int64_t c0, int n, const uint16_t * x, const int32
         small_head = true;
         return true;
     }
-    if (!pre_small.empty() && n <= small_wp && c0 % PG == 0) {
-        GGML_LOG_INFO("%s: prefill64 rows=%d cell=%lld\n", fam->model, n, (long long) c0);
-        run_prefill_chunk(c0, n, xr, p4, c0 + batch0, true, pre_small, small_wp, small_head_rows_n);
-        return true;
-    }
-    for (int off = 0; off < n;) {
-        const int chunk_wp = wp;
-        const int chunk_head_n = head_rows_n;
-        const int rows = std::min(chunk_wp, n - off);
-        const bool need_head = off + rows >= n;
-        run_prefill_chunk(c0 + off, rows, xr + (size_t) off * IN, p4 + (size_t) off * 4,
-                          c0 + batch0, need_head, pre, chunk_wp, chunk_head_n);
-        off += rows;
+    for (int off = 0; off < n; off += wp) {
+        const int rows = std::min(wp, n - off);
+        run_prefill_page(c0 + off, rows, xr + (size_t) off * IN, p4 + (size_t) off * 4, c0 + batch0, off + wp >= n);
     }
     return true;
 }
