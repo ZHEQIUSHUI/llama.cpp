@@ -1061,6 +1061,7 @@ bool qwen3vl4b::seq_run_pages(int64_t c0, int n, const uint16_t * x, const int32
         return true;
     }
     if (!pre_small.empty() && n <= small_wp && c0 % PG == 0) {
+        GGML_LOG_INFO("%s: prefill64 rows=%d cell=%lld\n", fam->model, n, (long long) c0);
         run_prefill_chunk(c0, n, xr, p4, c0 + batch0, true, pre_small, small_wp, small_head_rows_n);
         return true;
     }
