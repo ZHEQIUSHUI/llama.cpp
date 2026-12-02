@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace axera {
@@ -16,6 +18,8 @@ constexpr int SLOTS = 48;
 constexpr int LAYERS = 24;
 constexpr int PAGE_ROWS = 256;
 constexpr int FULL_SET[4] = {5, 11, 17, 23};
+constexpr int KV_SLOTS_LOCAL = 40;
+constexpr int KV_SLOTS_GLOBAL = 8;
 
 // The fixed whole-model schedule: apps 0..5 are layers 0..5, apps 6..41 are three passes over layers
 // 6..17, apps 42..47 are layers 18..23.  SLOT_OF is the KV/conv slot index each app uses.
@@ -87,6 +91,45 @@ inline int kv_index(int app) {
         if (is_full(MODULES[a]) == full) ++n;
     }
     return n;
+}
+
+// ABI v2.0: the front attention role is selected by full_layer x use_messages.  The keys are the
+// manifest's layered.attn_roles keys (l/lm/g/gm).
+inline const char * attn_role_key(bool full, bool use_messages) {
+    if (full) return use_messages ? "gm" : "g";
+    return use_messages ? "lm" : "l";
+}
+
+inline const char * attn_role_key(int app) {
+    return attn_role_key(is_full(MODULES[app]), app >= 18 && app < 42);
+}
+
+// A v2.0 attention kernel takes one KV slot, [cells, NKV, HD]; the host binds it inside the
+// 40-local/8-global slot bank at the app's KV rank (never the conv slot).
+inline int kv_slots(bool full) {
+    return full ? KV_SLOTS_GLOBAL : KV_SLOTS_LOCAL;
+}
+
+inline size_t kv_slot_offset(int app, int cells, int nkv, int hd, size_t elem_bytes) {
+    return (size_t) kv_index(app) * (size_t) cells * (size_t) nkv * (size_t) hd * elem_bytes;
+}
+
+// An ink_moe role may declare an output-only moe_scratch.  The host allocates the largest declared
+// size once and reuses that buffer for every MoE variant (no per-call allocation/copy).
+struct moe_scratch_plan {
+    bool   present = false;
+    size_t bytes   = 0;
+};
+
+inline moe_scratch_plan moe_scratch_plan_for(const std::vector<std::pair<std::string, size_t>> & outputs) {
+    moe_scratch_plan p;
+    for (const auto & [name, bytes] : outputs) {
+        if (name == "moe_scratch") {
+            p.present = true;
+            p.bytes   = std::max(p.bytes, bytes);
+        }
+    }
+    return p;
 }
 
 // The position held by history cell j before a call at `base` (-1: empty).  Global layers keep

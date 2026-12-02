@@ -641,7 +641,17 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
         d.present       = true;
         d.version       = l.value("version", 1);
         d.page_rows     = l.at("page_rows").get<int>();
-        d.attn_front    = l.at("attn_front").get<std::string>();
+        if (l.contains("attn_roles") && !l.at("attn_roles").empty()) {
+            d.attn_roles = l.at("attn_roles").get<std::map<std::string, std::string>>();
+            for (const auto & [key, role] : d.attn_roles) {
+                if (key != "l" && key != "lm" && key != "g" && key != "gm") {
+                    GGML_ABORT("axera: %s/manifest.json: layered attn_roles key %s is not one of l/lm/g/gm\n",
+                               dir.c_str(), key.c_str());
+                }
+            }
+        } else {
+            d.attn_front = l.at("attn_front").get<std::string>();
+        }
         d.attn_post     = l.at("attn_post").get<std::string>();
         d.moe           = l.at("moe").get<std::vector<std::string>>();
         d.moe_rows      = l.at("moe_rows").get<std::vector<int>>();
@@ -670,7 +680,14 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
             }
         }
         const std::vector<std::string> roles = [&] {
-            std::vector<std::string> v = { d.attn_front, d.attn_post, d.head };
+            std::vector<std::string> v;
+            if (!d.attn_roles.empty()) {
+                for (const auto & [key, role] : d.attn_roles) v.push_back(role);
+            } else {
+                v.push_back(d.attn_front);
+            }
+            v.push_back(d.attn_post);
+            v.push_back(d.head);
             v.insert(v.end(), d.moe.begin(), d.moe.end());
             return v;
         }();

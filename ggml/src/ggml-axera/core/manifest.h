@@ -64,7 +64,10 @@ struct layered_desc {
     bool                     present = false;
     int                      version = 1;
     int                      page_rows = 0;
-    std::string              attn_front;
+    std::string              attn_front;  // v1.3: one whole-bank attention role
+    // v2.0: four single-layer/single-slot roles selected by full_layer x use_messages (l/lm/g/gm).
+    // Non-empty selects the v2.0 attention path; attn_front is then unused.
+    std::map<std::string, std::string> attn_roles;
     std::string              attn_post;
     std::vector<std::string> moe;
     std::vector<int>         moe_rows;

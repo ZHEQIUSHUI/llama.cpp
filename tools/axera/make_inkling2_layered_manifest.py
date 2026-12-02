@@ -7,9 +7,15 @@ those role manifests into one package manifest, adds the ``layered`` section rea
 adapter, and copies the axmodels next to the result.
 
 Inputs (``--spec NAME=PATH``) may be either a directory containing ``manifest.json`` or the manifest
-file itself.  Every kernel found in an input is merged; the layered role names select which kernels
+file itself (a per-role ``role.json`` is accepted too).  Every kernel found in an input is merged; the layered role names select which kernels
 the adapter calls.  MoE row counts are read from each ``ink_moe_*`` kernel's ``moe_in`` shape, so a
 kernel's manifest is the single source of truth (the ABI's R is not duplicated on the command line).
+
+ABI v2.0 attention: pass the four single-layer roles with ``--attn-role l=ink_attn_l`` etc. and
+``--attn-template`` pointing at the v1.3 ``ink_attn`` role.  The template's packs/members describe
+the ``[24,...]`` banks the host fills; each v2 role declares only one layer, so the generator expands
+its pack sizes to the full banks and attaches the template members.  The host then binds a physical
+layer's slice at call time.
 
 Examples::
 
@@ -34,19 +40,46 @@ import sys
 PAGE_ROWS = 256
 SLOTS = 48
 LAYERS = 24
+FULL_SET = {5, 11, 17, 23}
+MODULES = list(range(6)) + list(range(6, 18)) * 3 + list(range(18, 24))
+ATTN_ROLE_KEYS = ("l", "lm", "g", "gm")
+
+
+def attn_role_key(app: int) -> str:
+    full = MODULES[app] in FULL_SET
+    msg = 18 <= app < 42
+    return ("g" if full else "l") + ("m" if msg else "")
+
+
+def kv_cells(desc: dict, name: str) -> int:
+    """Cells of keys_l/keys_g: v1.3 [slots,cells,NKV,HD], v2.0 [cells,NKV,HD]."""
+    d = role_input(desc, name)
+    if d is None:
+        sys.exit(f"{desc.get('role')}: no {name} input")
+    sh = d["shape"]
+    return int(sh[1]) if len(sh) == 4 else int(sh[0])
 
 
 def load_manifest(path: str) -> tuple[dict, str]:
-    """Return (manifest, directory) for a manifest.json path or a directory holding one."""
+    """Return (manifest, directory) for a manifest.json, a role.json, or a directory holding one."""
     p = os.path.abspath(path)
     if os.path.isdir(p):
         d = p
-        p = os.path.join(p, "manifest.json")
+        if os.path.exists(os.path.join(p, "manifest.json")):
+            p = os.path.join(p, "manifest.json")
+        elif os.path.exists(os.path.join(p, "role.json")):
+            p = os.path.join(p, "role.json")
+        else:
+            sys.exit(f"no manifest.json or role.json at {path}")
     else:
         d = os.path.dirname(p)
     if not os.path.exists(p):
         sys.exit(f"no manifest.json at {path}")
-    return json.load(open(p)), d
+    man = json.load(open(p))
+    if "kernels" not in man and "role" in man:  # a per-role role.json
+        man = {"format": 1, "model": "inkling2", "context": 0, "cores": 4, "params": {},
+               "kernels": {man["role"]: man}}
+    return man, d
 
 
 def role_input(role: dict, name: str) -> dict | None:
@@ -62,6 +95,10 @@ def main() -> None:
     ap.add_argument("--spec", action="append", default=[], metavar="NAME=PATH",
                     help="a role manifest (directory or manifest.json); repeat for every kernel build")
     ap.add_argument("--attn", default="ink_attn", help="front attention role")
+    ap.add_argument("--attn-role", action="append", default=[], metavar="KEY=ROLE",
+                    help="v2.0 attention role key (l/lm/g/gm) -> role; repeat for each used role")
+    ap.add_argument("--attn-template", default=None, metavar="PATH",
+                    help="v1.3 attention role whose [24,...] packs/members expand the v2.0 single-layer roles")
     ap.add_argument("--post", default="ink_attn_post", help="post-MoE attention role")
     ap.add_argument("--head", default="ink_head", help="head role")
     ap.add_argument("--moe", action="append", default=[], metavar="ROLE", help="MoE role; repeat")
@@ -112,7 +149,55 @@ def main() -> None:
             sys.exit(f"layered role {role!r} is not in any --spec (have: {sorted(kernels)})")
         return kernels[role]
 
-    attn, post, head = need(a.attn), need(a.post), need(a.head)
+    attn_roles: dict[str, str] = {}
+    for spec in a.attn_role:
+        if "=" not in spec:
+            sys.exit(f"--attn-role needs KEY=ROLE, got {spec!r}")
+        key, role = spec.split("=", 1)
+        if key not in ATTN_ROLE_KEYS:
+            sys.exit(f"--attn-role key {key!r} is not one of {'/'.join(ATTN_ROLE_KEYS)}")
+        if key in attn_roles:
+            sys.exit(f"--attn-role key {key!r} given twice")
+        attn_roles[key] = role
+    v2_attn = bool(attn_roles)
+    if v2_attn:
+        required = {attn_role_key(app) for app in range(SLOTS)}
+        missing = sorted(required - set(attn_roles))
+        if missing:
+            sys.exit(f"--attn-role lacks the role(s) the schedule uses: {missing}")
+        for key in required:
+            need(attn_roles[key])
+        if not a.attn_template:
+            sys.exit("--attn-template is required with --attn-role")
+        tmpl_man, _ = load_manifest(a.attn_template)
+        tk = tmpl_man.get("kernels", {})
+        if "ink_attn" in tk:
+            tmpl = tk["ink_attn"]
+        elif len(tk) == 1:
+            tmpl = next(iter(tk.values()))
+        else:
+            sys.exit(f"{a.attn_template}: expected the ink_attn role")
+        for key in required:
+            desc = kernels[attn_roles[key]]
+            for name, per in list(desc.get("packs", {}).items()):
+                if name not in tmpl.get("packs", {}):
+                    sys.exit(f"{attn_roles[key]}: pack {name} is not in the {a.attn_template} template")
+                full = int(tmpl["packs"][name])
+                if int(per) * a.layers != full:
+                    sys.exit(f"{attn_roles[key]}: pack {name} is {per} B/layer, template is {full} B "
+                             f"(not {a.layers} layers)")
+                desc["packs"][name] = full
+            wants = set(desc.get("packs", {}))
+            desc["members"] = [m for m in tmpl.get("members", []) if m.get("pack") in wants]
+            inp = {d["name"]: d for d in desc.get("in", [])}
+            for name, full in desc["packs"].items():
+                d = inp.get(name)
+                if d is None or int(d["bytes"]) * a.layers != int(full):
+                    sys.exit(f"{attn_roles[key]}: pack {name} is not {a.layers} single-layer views")
+        attn = need(attn_roles["l"])
+    else:
+        attn = need(a.attn)
+    post, head = need(a.post), need(a.head)
     if a.decode:
         need(a.decode)
     if a.prefill:
@@ -141,29 +226,24 @@ def main() -> None:
 
     ctx = a.context
     if ctx is None:
-        kg = role_input(attn, "keys_g")
-        if kg is None:
-            sys.exit(f"{a.attn}: no keys_g input to derive the context")
-        ctx = int(kg["shape"][1])
+        ctx = kv_cells(attn, "keys_g")
     if ctx % a.page_rows != 0:
         sys.exit(f"context {ctx} is not a page multiple")
 
     # The front/post/head kernels must agree on the page shape and KV layout the adapter binds.
-    for role, desc in ((a.attn, attn), (a.post, post), (a.head, head)):
+    for role, desc in ((attn.get("role", a.attn), attn), (a.post, post), (a.head, head)):
         x = role_input(desc, "x")
         if x is not None and int(x["shape"][0]) != a.page_rows:
             sys.exit(f"{role}: x has {x['shape'][0]} rows, page is {a.page_rows}")
     for nm in ("keys_l", "keys_g"):
-        d = role_input(attn, nm)
-        if d is None:
-            sys.exit(f"{a.attn}: no {nm} input")
-    if int(role_input(attn, "keys_l")["shape"][1]) != 1024:
-        sys.exit(f"{a.attn}: keys_l must hold 1024 local ring cells")
+        if role_input(attn, nm) is None:
+            sys.exit(f"{attn.get('role', a.attn)}: no {nm} input")
+    if kv_cells(attn, "keys_l") != 1024:
+        sys.exit(f"{attn.get('role', a.attn)}: keys_l must hold 1024 local ring cells")
 
     layered = {
         "version": 1,
         "page_rows": a.page_rows,
-        "attn_front": a.attn,
         "attn_post": a.post,
         "moe": list(a.moe),
         "moe_rows": moe_rows,
@@ -173,6 +253,10 @@ def main() -> None:
         "loop": {"start_app": a.loop_start, "end_app": a.loop_end,
                  "period": a.period, "passes": a.passes},
     }
+    if v2_attn:
+        layered["attn_roles"] = {k: attn_roles[k] for k in ATTN_ROLE_KEYS if k in attn_roles}
+    else:
+        layered["attn_front"] = a.attn
 
     out_kernels = {}
     for role, desc in kernels.items():
@@ -203,7 +287,9 @@ def main() -> None:
     with open(os.path.join(a.out, "manifest.json"), "w") as f:
         json.dump(man, f, indent=1)
     print("wrote", os.path.join(a.out, "manifest.json"),
-          {r: out_kernels[r]["file"] for r in ([a.attn, a.post, a.head] + a.moe)})
+          {r: out_kernels[r]["file"]
+           for r in (([attn_roles[k] for k in ATTN_ROLE_KEYS if k in attn_roles] if v2_attn else [a.attn])
+                     + [a.post, a.head] + a.moe)})
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace axera {
@@ -124,6 +125,8 @@ class inkling2 final : public model {
     const kernel * af = nullptr;
     const kernel * ap = nullptr;
     const kernel * hk = nullptr;
+    bool           attn_v2 = false;
+    std::map<std::string, const kernel *> attn_kernels;  // v2.0: l/lm/g/gm -> kernel
     const kernel * mk = nullptr;
     std::vector<const kernel *> moe_kernels;
     int            MOE_R = 0;
@@ -154,6 +157,8 @@ class inkling2 final : public model {
     axera_cmm lhead_final, lhead_logits, lhead_ids;
     axera_cmm lscalar;
     axera_cmm lpos, lrel_l, lrel_g, lmask_l, lmask_g;
+    axera_cmm lmoe_scratch;                    // v3 output-only, allocated once for the widest MoE
+    size_t    lmoe_scratch_bytes = 0;
     const float * message_input = nullptr;
     int64_t   n_past = 0;
     std::vector<int32_t> pbuf;
@@ -162,6 +167,8 @@ class inkling2 final : public model {
     void init(const std::map<std::string, ggml_tensor *> & t);
     void init_layered(const std::map<std::string, ggml_tensor *> & t);
     void fill_weights(const std::map<std::string, ggml_tensor *> & t);
+    std::vector<const kernel *> layered_weight_kernels() const;
+    const kernel * attn_kernel_for(int app) const;
     void fill_one(const std::string & name, size_t bytes, uint8_t * dst,
                   const std::map<std::string, ggml_tensor *> & t);
     void clear_state();
@@ -387,13 +394,32 @@ static std::string source_of(const std::string & name) {
     return layer_gguf(u, key);
 }
 
+std::vector<const kernel *> inkling2::layered_weight_kernels() const {
+    std::vector<const kernel *> v;
+    auto add = [&](const kernel * k) {
+        if (k && std::find(v.begin(), v.end(), k) == v.end()) v.push_back(k);
+    };
+    add(af);
+    for (const auto & [key, k] : attn_kernels) add(k);
+    add(ap);
+    add(hk);
+    add(pk);
+    add(dk);
+    for (const kernel * k : moe_kernels) add(k);
+    return v;
+}
+
+const kernel * inkling2::attn_kernel_for(int app) const {
+    if (!attn_v2) return af;
+    auto it = attn_kernels.find(sched::attn_role_key(app));
+    GGML_ASSERT(it != attn_kernels.end());
+    return it->second;
+}
+
 void inkling2::fill_weights(const std::map<std::string, ggml_tensor *> & t) {
     std::vector<const kernel_desc *> descs;
     if (layered) {
-        for (const kernel * k : {af, ap, hk, pk, dk}) {
-            if (k) descs.push_back(k->desc);
-        }
-        for (const kernel * k : moe_kernels) descs.push_back(k->desc);
+        for (const kernel * k : layered_weight_kernels()) descs.push_back(k->desc);
     } else {
         for (const kernel * k : {pk, dk}) {
             if (k) descs.push_back(k->desc);
@@ -552,7 +578,62 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
         L.loop_end_app != 42 || L.loop_period != 12 || L.loop_passes != 3) {
         GGML_ABORT("axera inkling2: layered manifest geometry is not the RL1 schedule\n");
     }
-    af = &man.get(L.attn_front);
+    attn_v2 = !L.attn_roles.empty();
+    attn_kernels.clear();
+    if (attn_v2) {
+        // Pick the role the fixed schedule asks for.  A listed role that no app uses need not be
+        // loaded; a role that is used but absent from the manifest is a hard error (no fallback).
+        std::set<std::string> used;
+        for (int app = 0; app < SLOTS; ++app) {
+            const std::string key = sched::attn_role_key(app);
+            if (!L.attn_roles.count(key)) {
+                GGML_ABORT("axera inkling2: layered attn_roles lacks the %s role used by app %d\n",
+                           key.c_str(), app);
+            }
+            used.insert(key);
+        }
+        for (const std::string & key : used) {
+            attn_kernels[key] = &man.get(L.attn_roles.at(key));
+        }
+        af = attn_kernels.count("l") ? attn_kernels.at("l") : attn_kernels.begin()->second;
+        // The four roles differ only in their (single-layer) weight inputs.  Every runtime input and
+        // every output the host binds must agree, and every weight pack must be exactly the 24
+        // single-layer views the host offsets into.
+        static const char * shared_in[] = {
+            "x", "pos", "rel_idx_l", "rel_idx_g", "mask_l", "mask_g",
+            "keys_l", "values_l", "keys_g", "values_g", "kconv", "vconv", "paconv",
+            "blocks_in", "block_count", "messages", "prev_blocks", "prev_count", "prev_hidden",
+            "message_q",
+        };
+        for (const auto & [key, k] : attn_kernels) {
+            for (const char * nm : shared_in) {
+                const io_desc * ref = find_io(af->desc->in, nm);
+                const io_desc * got = find_io(k->desc->in, nm);
+                if (!ref || !got || ref->bytes != got->bytes || ref->shape != got->shape) {
+                    GGML_ABORT("axera inkling2: attn role %s disagrees on input %s\n", key.c_str(), nm);
+                }
+            }
+            for (const io_desc & ref : af->desc->out) {
+                const io_desc * got = find_io(k->desc->out, ref.name);
+                if (!got || ref.bytes != got->bytes || ref.shape != got->shape) {
+                    GGML_ABORT("axera inkling2: attn role %s disagrees on output %s\n",
+                               key.c_str(), ref.name.c_str());
+                }
+            }
+            for (const auto & [name, bytes] : k->desc->packs) {
+                const io_desc * d = find_io(k->desc->in, name);
+                if (!d || (size_t) LAYERS * d->bytes != bytes) {
+                    GGML_ABORT("axera inkling2: attn role %s pack %s is not %d single-layer views\n",
+                               key.c_str(), name.c_str(), LAYERS);
+                }
+            }
+        }
+    } else {
+        if (L.attn_front.empty()) {
+            GGML_ABORT("axera inkling2: layered manifest has neither attn_front nor attn_roles\n");
+        }
+        af = &man.get(L.attn_front);
+    }
     ap = &man.get(L.attn_post);
     hk = &man.get(L.head);
     moe_kernels.clear();
@@ -583,9 +664,16 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
 
     const io_desc * klin = find_io(af->desc->in, "keys_l");
     const io_desc * kgin = find_io(af->desc->in, "keys_g");
-    GGML_ASSERT(klin && kgin && klin->shape.size() == 4 && kgin->shape.size() == 4);
-    CL   = (int) klin->shape[1];
-    CTX  = (int) kgin->shape[1];
+    GGML_ASSERT(klin && kgin);
+    auto kv_cells = [](const io_desc & d, const char * what) -> int {
+        // v1.3 whole bank [slots, cells, NKV, HD]; v2.0 single slot [cells, NKV, HD].
+        if (d.shape.size() == 4) return (int) d.shape[1];
+        if (d.shape.size() == 3) return (int) d.shape[0];
+        GGML_ABORT("axera inkling2: %s has rank %zu, expected 3 or 4\n", what, d.shape.size());
+        return -1;
+    };
+    CL   = kv_cells(*klin, "keys_l");
+    CTX  = kv_cells(*kgin, "keys_g");
     GGML_ASSERT(CL == 1024);
     GGML_ASSERT(CTX >= 256 && CTX % 256 == 0);
     if (man.context != CTX) {
@@ -599,9 +687,8 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
     MOE_R = MOE_MAX_R;
     MOE_P = MOE_MAX_P;
 
-    std::vector<const kernel_desc *> descs = {af->desc, ap->desc, hk->desc};
-    if (dk) descs.push_back(dk->desc);
-    for (const kernel * k : moe_kernels) descs.push_back(k->desc);
+    std::vector<const kernel_desc *> descs;
+    for (const kernel * k : layered_weight_kernels()) descs.push_back(k->desc);
     std::map<std::string, size_t> allpacks;
     for (const kernel_desc * kd : descs) {
         for (const auto & [name, bytes] : kd->packs) {
@@ -657,6 +744,15 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
     lpre_blocks      = axera_cmm_alloc(blocks_bytes);
     lprev_hidden     = axera_cmm_alloc(group_bytes);
     lprev_blocks     = axera_cmm_alloc(blocks_bytes);
+    // ink_moe v3 declares an output-only moe_scratch.  Allocate the widest declared size once and
+    // bind that same buffer to every MoE call (a v2 role without the output allocates nothing).
+    std::vector<std::pair<std::string, size_t>> moe_outs;
+    for (const kernel * k : moe_kernels) {
+        for (const io_desc & d : k->desc->out) moe_outs.emplace_back(d.name, d.bytes);
+    }
+    const sched::moe_scratch_plan scratch = sched::moe_scratch_plan_for(moe_outs);
+    lmoe_scratch_bytes = scratch.bytes;
+    if (scratch.present && scratch.bytes > 0) lmoe_scratch = axera_cmm_alloc(scratch.bytes);
     lzero_msg        = axera_cmm_alloc((size_t) 4 * page_bytes);
     lmsgq            = axera_cmm_alloc((size_t) 4 * H * sizeof(float));
     lnew_k           = axera_cmm_alloc((size_t) NKV * WP * HD * sizeof(ggml_bf16_t));
@@ -1066,6 +1162,7 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
     const int layer = ai.layer;
     const int pass  = ai.pass;
     const int slot  = ai.slot;
+    const kernel * k = attn_kernel_for(app);
     const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
     const size_t page_span = (size_t) 8 * page_rows;
     const size_t page_off  = (size_t) page * page_rows;
@@ -1079,7 +1176,7 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
     build_mask_prefill(rl, ml, posv.data(), WP, false, base);
     build_mask_prefill(rg, mg, posv.data(), WP, true, base);
     auto put_table = [&](axera_cmm & c, const void * p, size_t n, const char * name) {
-        const io_desc * d = find_io(af->desc->in, name);
+        const io_desc * d = find_io(k->desc->in, name);
         GGML_ASSERT(d && d->bytes == n);
         memcpy(c->vir, p, n);
         c->flush(c->vir, n);
@@ -1121,7 +1218,27 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
         if (it == wbank.end()) {
             GGML_ABORT("axera inkling2: layered input %s has no pack\n", d.name.c_str());
         }
+        if (attn_v2 && k->desc->packs.count(d.name)) {
+            // ABI v2.0: the kernel takes one physical layer's weights; bind its slice of the [24,...] bank.
+            const size_t full = k->desc->packs.at(d.name);
+            GGML_ASSERT(full == (size_t) LAYERS * d.bytes);
+            GGML_ASSERT((size_t) (layer + 1) * d.bytes <= it->second.c->size);
+            return io_view(it->second.c, (size_t) layer * d.bytes, d.bytes);
+        }
         return axera_io(it->second.c, d.bytes);
+    };
+
+    auto kv_in = [&](axera_cmm & bank, const io_desc & d, bool local_bank) {
+        // v2.0: [cells, NKV, HD] is the current slot; v1.3: [slots, cells, NKV, HD] is the bank.
+        if (d.shape.size() == 3) {
+            // The active bank uses the app's KV rank.  The other bank is not read by this role, but
+            // still needs a valid view; slot 0 keeps it in bounds (as the rl3a harness does).
+            const bool used = (local_bank == !ai.full);
+            const size_t off = (size_t) (used ? sched::kv_index(app) : 0) * d.bytes;
+            GGML_ASSERT(off + d.bytes <= bank->size);
+            return io_view(bank, off, d.bytes);
+        }
+        return axera_io(bank, d.bytes);
     };
 
     auto conv_in = [&](axera_cmm & bank, const io_desc & d) {
@@ -1130,18 +1247,18 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
     };
 
     std::vector<AX_ENGINE_IO_BUFFER_T> iv, ov;
-    iv.reserve(af->desc->in.size());
-    for (const io_desc & d : af->desc->in) {
+    iv.reserve(k->desc->in.size());
+    for (const io_desc & d : k->desc->in) {
         if (d.name == "x")                    iv.push_back(io_view(*lh_cur, page_off, page_rows));
         else if (d.name == "pos")             iv.push_back(axera_io(lpos, d.bytes));
         else if (d.name == "rel_idx_l")       iv.push_back(axera_io(lrel_l, d.bytes));
         else if (d.name == "rel_idx_g")       iv.push_back(axera_io(lrel_g, d.bytes));
         else if (d.name == "mask_l")          iv.push_back(axera_io(lmask_l, d.bytes));
         else if (d.name == "mask_g")          iv.push_back(axera_io(lmask_g, d.bytes));
-        else if (d.name == "keys_l")          iv.push_back(axera_io(kvk_l, d.bytes));
-        else if (d.name == "values_l")        iv.push_back(axera_io(kvv_l, d.bytes));
-        else if (d.name == "keys_g")          iv.push_back(axera_io(kvk_g, d.bytes));
-        else if (d.name == "values_g")        iv.push_back(axera_io(kvv_g, d.bytes));
+        else if (d.name == "keys_l")          iv.push_back(kv_in(kvk_l, d, true));
+        else if (d.name == "values_l")        iv.push_back(kv_in(kvv_l, d, true));
+        else if (d.name == "keys_g")          iv.push_back(kv_in(kvk_g, d, false));
+        else if (d.name == "values_g")        iv.push_back(kv_in(kvv_g, d, false));
         else if (d.name == "kconv")           iv.push_back(conv_in(kc, d));
         else if (d.name == "vconv")           iv.push_back(conv_in(vc, d));
         else if (d.name == "paconv")          iv.push_back(conv_in(pca, d));
@@ -1156,8 +1273,8 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
         else if (scalar_slot(d.name) >= 0)    iv.push_back(scalar(d));
         else                                  iv.push_back(packed(d));
     }
-    ov.reserve(af->desc->out.size());
-    for (const io_desc & d : af->desc->out) {
+    ov.reserve(k->desc->out.size());
+    for (const io_desc & d : k->desc->out) {
         if (d.name == "residual")          ov.push_back(io_view(lresid, page_off, d.bytes));
         else if (d.name == "moe_in")       ov.push_back(io_view(lmoe_in, page_off, d.bytes));
         else if (d.name == "new_k")        ov.push_back(axera_io(lnew_k, d.bytes));
@@ -1167,11 +1284,11 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
         else if (d.name == "new_paconv")   ov.push_back(axera_io(lnew_paconv, d.bytes));
         else if (d.name == "blocks_out")   ov.push_back(io_view(*lblocks_next, (size_t) page * page_span, d.bytes));
         else if (d.name == "new_block_count") ov.push_back(axera_io(lcount_out, d.bytes));
-        else GGML_ABORT("axera inkling2: unknown %s output %s\n", af->desc->role.c_str(), d.name.c_str());
+        else GGML_ABORT("axera inkling2: unknown %s output %s\n", k->desc->role.c_str(), d.name.c_str());
     }
     {
-        axera_timer tm(af->desc->role.c_str());
-        af->run(iv, ov, af->desc->role.c_str());
+        axera_timer tm(k->desc->role.c_str());
+        k->run(iv, ov, k->desc->role.c_str());
     }
     commit_attn(app, base, WP);
     lcount_out->invalidate(lcount_out->vir, sizeof(int32_t));
@@ -1215,6 +1332,11 @@ bool inkling2::call_moe(int app, int pages, int64_t base) {
     }
     for (const io_desc & d : mk->desc->out) {
         if (d.name == "moe_out") ov.push_back(axera_io(lmoe_out, d.bytes));
+        else if (d.name == "moe_scratch") {
+            // v3: output-only scratch, bound to the one buffer allocated at init and reused by all calls.
+            GGML_ASSERT(lmoe_scratch && d.bytes <= lmoe_scratch_bytes);
+            ov.push_back(axera_io(lmoe_scratch, d.bytes));
+        }
         else GGML_ABORT("axera inkling2: unknown %s output %s\n", mk->desc->role.c_str(), d.name.c_str());
     }
     axera_timer tm(mk->desc->role.c_str());

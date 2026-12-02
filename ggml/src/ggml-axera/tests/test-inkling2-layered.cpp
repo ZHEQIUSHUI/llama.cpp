@@ -219,6 +219,78 @@ static void test_call_order(int pages) {
     (void) prev_hid;
     (void) prev_count;
 }
+
+// ABI v2.0: every app selects one of the four front roles from full_layer x use_messages.
+static void test_attn_roles() {
+    int n[4] = {0, 0, 0, 0};
+    for (int app = 0; app < SLOTS; ++app) {
+        const app_info ai = get_app(app);
+        const std::string k = attn_role_key(ai.full, ai.use_messages);
+        CHECK(k == attn_role_key(app));
+        if (k == "l") ++n[0];
+        else if (k == "lm") ++n[1];
+        else if (k == "g") ++n[2];
+        else if (k == "gm") ++n[3];
+        else CHECK(false);
+    }
+    // apps 0..47 split: local 20+20, global 4+4.
+    CHECK(n[0] == 20 && n[1] == 20 && n[2] == 4 && n[3] == 4);
+    CHECK(std::string(attn_role_key(0)) == "l");
+    CHECK(std::string(attn_role_key(5)) == "g");
+    CHECK(std::string(attn_role_key(11)) == "g");
+    CHECK(std::string(attn_role_key(18)) == "lm");
+    CHECK(std::string(attn_role_key(23)) == "gm");   // layer 11, pass 1
+    CHECK(std::string(attn_role_key(29)) == "gm");
+    CHECK(std::string(attn_role_key(35)) == "gm");   // layer 17, pass 2
+    CHECK(std::string(attn_role_key(41)) == "gm");
+    CHECK(std::string(attn_role_key(42)) == "l");
+    CHECK(std::string(attn_role_key(47)) == "g");
+}
+
+// v2.0 KV: [cells,NKV,HD] is a view at the app's KV rank inside the 40-local / 8-global slot bank.
+static void test_v2_kv_views() {
+    bool local[KV_SLOTS_LOCAL] = {};
+    bool global[KV_SLOTS_GLOBAL] = {};
+    for (int app = 0; app < SLOTS; ++app) {
+        const app_info ai = get_app(app);
+        const int cells = ai.full ? 2048 : 1024;
+        const int slots = kv_slots(ai.full);
+        const int idx = kv_index(app);
+        CHECK(idx >= 0 && idx < slots);
+        if (ai.full) global[idx] = true;
+        else local[idx] = true;
+        const size_t slot = (size_t) cells * 8 * 128 * sizeof(uint16_t);
+        const size_t off = kv_slot_offset(app, cells, 8, 128, sizeof(uint16_t));
+        CHECK(off == (size_t) idx * slot);
+        CHECK(off + slot <= (size_t) slots * slot);
+        // A single-layer weight view at physical layer u is in bounds of the 24-layer bank; the
+        // generator test checks the actual per-pack sizes.
+        const int layer = MODULES[app];
+        CHECK(layer >= 0 && layer < LAYERS);
+        CHECK((size_t) (layer + 1) <= (size_t) LAYERS);
+    }
+    for (bool b : local) CHECK(b);
+    for (bool b : global) CHECK(b);
+}
+
+// v3 MoE declares an output-only moe_scratch; one buffer sized for the widest variant is reused.
+static void test_moe_scratch() {
+    const size_t page = (size_t) 256 * 2304 * sizeof(uint16_t);
+    const size_t s256 = (size_t) 4 * (256 + 1) * 2304 * sizeof(uint16_t);
+    const size_t s1024 = (size_t) 4 * (1024 + 1) * 2304 * sizeof(uint16_t);
+    const size_t s4096 = (size_t) 4 * (4096 + 1) * 2304 * sizeof(uint16_t);
+    CHECK(s256 == (size_t) 4 * 257 * 2304 * 2);
+    auto v2 = moe_scratch_plan_for({{"moe_out", page}});
+    CHECK(!v2.present && v2.bytes == 0);
+    auto v3 = moe_scratch_plan_for({{"moe_out", 4 * page}, {"moe_scratch", s1024},
+                                    {"moe_out", 16 * page}, {"moe_scratch", s4096}});
+    CHECK(v3.present && v3.bytes == s4096);
+    auto only = moe_scratch_plan_for({{"moe_out", page}, {"moe_scratch", s256}});
+    CHECK(only.present && only.bytes == s256);
+    // Every declared size fits the one buffer.
+    CHECK(s256 <= v3.bytes && s1024 <= v3.bytes && s4096 == v3.bytes);
+}
+
 int main() {
     test_app_table();
     test_kv_cells();
@@ -226,10 +298,13 @@ int main() {
     test_call_order(1);
     test_call_order(4);
     test_call_order(16);
+    test_attn_roles();
+    test_v2_kv_views();
+    test_moe_scratch();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
     }
-    printf("test-inkling2-layered: ok (app table, KV ring, MoE grouping, call order)\n");
+    printf("test-inkling2-layered: ok (app table, KV ring, MoE grouping, call order, attn roles, v2 views, moe scratch)\n");
     return 0;
 }
