@@ -697,8 +697,12 @@ llama_model_inkling2_loop::graph::graph(const llama_model & model, const llm_gra
     // table's output (Inkling2Model passes them as inputs_embeds, after embed_norm)
     if (!ubatch.embd) {
         cur = rms_w(ctx0, cur, model.inkling_embed_norm, hparams.f_norm_rms_eps);
-        cb(cur, "embed_norm", -1);
+    } else {
+        // an identity node, so that a backend that takes the layer input at "embed_norm" (the NPU
+        // adapter) finds it for image batches too
+        cur = ggml_scale(ctx0, cur, 1.0f);
     }
+    cb(cur, "embed_norm", -1);
 
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
