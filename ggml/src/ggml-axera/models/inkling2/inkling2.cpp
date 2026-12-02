@@ -11,10 +11,12 @@
 // State: the KV history, the four short-convolution tails per slot and the write cursor live in the adapter's CMM;
 // they are what state_write / state_read carry.
 #include "../model.h"
+#include "inkling2_schedule.h"
 #include "../../core/quant.h"
 #include "../../ops/llm.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,11 +30,13 @@
 namespace axera {
 namespace {
 
+namespace sched = inkling2_sched;
+
 constexpr int H     = 2304;
 constexpr int NQ    = 24;
 constexpr int NKV   = 8;
 constexpr int HD    = 128;
-constexpr int C     = 2048;  // KV history the kernels take
+int CTX = 2048;              // KV history cells the kernels take
 int WP = 8;                  // prefill rows per kernel call; set at init from the prefill manifest (x rows)
 int CL = 1024;               // local (sliding-window) KV ring cells; set at init from the manifest (keys_l)
 constexpr int LAYERS = 24;
@@ -41,23 +45,6 @@ constexpr int KVCH  = NKV * HD;
 constexpr int KW    = 4;     // short-convolution kernel size
 constexpr size_t CONV_K_BYTES = (size_t) SLOTS * (KW - 1) * 1024 * sizeof(float);  // [48][3][1024] f32
 constexpr size_t CONV_H_BYTES = (size_t) SLOTS * (KW - 1) * H * sizeof(float);     // [48][3][2304] f32
-
-constexpr int FULL_SET[4] = {5, 11, 17, 23};
-constexpr int MODULES[SLOTS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
-                                6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
-                                6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
-                                18, 19, 20, 21, 22, 23};
-constexpr int SLOT_OF[SLOTS] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
-                                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
-                                36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                                18, 19, 20, 21, 22, 23};
-
-bool is_full(int u) {
-    for (int f : FULL_SET) {
-        if (f == u) return true;
-    }
-    return false;
-}
 
 // "scratch": the prefill kernel's private DDR working set (block states, saved hidden); host-allocated, never read
 const char * RUNTIME_IN[15] = {"x", "pos", "rel_idx_l", "rel_idx_g", "mask_l", "mask_g",
@@ -70,10 +57,48 @@ bool is_runtime_in(const std::string & n) {
     return false;
 }
 
+// Int32 runtime scalars live in one bank; a role lists only the names it reads.  The layered kernels can
+// derive these flags from app_id, but they take them explicitly, so the host writes the same values.
+constexpr int NSCALAR = 16;
+int scalar_slot(const std::string & n) {
+    if (n == "app_id")       return 0;
+    if (n == "layer_id")     return 1;
+    if (n == "pass_id")      return 2;
+    if (n == "hist_mode")    return 3;
+    if (n == "moe_rows")     return 4;
+    if (n == "block_count")  return 5;
+    if (n == "prev_count")   return 6;
+    if (n == "rows")         return 7;
+    if (n == "full_layer")   return 8;
+    if (n == "use_messages") return 9;
+    if (n == "has_attn")     return 10;
+    if (n == "boundary")     return 11;
+    return -1;
+}
+
+// The short-conv state kernels may declare one slot's rows ([3,1024]/[3,H]) or the whole slot bank
+// ([48,3,1024]/[48,3,H], as the fused kernels do).  These helpers read whatever the manifest says.
+bool conv_slot_major(const io_desc & d) {
+    return !d.shape.empty() && d.shape[0] == SLOTS;
+}
+size_t conv_slot_bytes(const io_desc & d) {
+    return d.bytes / (conv_slot_major(d) ? (size_t) SLOTS : (size_t) 1);
+}
+
 struct iobank {
     axera_cmm c;
     AX_ENGINE_IO_BUFFER_T buf() const { return axera_io(c, (size_t) c->size); }
 };
+
+AX_ENGINE_IO_BUFFER_T io_view(const axera_cmm & c, size_t off, size_t bytes) {
+    return axera_io(c.get(), (char *) c->vir + off, bytes);
+}
+
+int pass_of_app(int app) {
+    if (app >= 18 && app < 30) return 1;
+    if (app >= 30 && app < 42) return 2;
+    return 0;
+}
 
 class inkling2 final : public model {
   public:
@@ -95,16 +120,47 @@ class inkling2 final : public model {
     const kernel * pk = nullptr;
     const kernel * dk = nullptr;
 
+    bool           layered = false;
+    const kernel * af = nullptr;
+    const kernel * ap = nullptr;
+    const kernel * hk = nullptr;
+    const kernel * mk = nullptr;
+    std::vector<const kernel *> moe_kernels;
+    int            MOE_R = 0;
+    int            MOE_P = 0;
+    int            MOE_MAX_R = 0;
+    int            MOE_MAX_P = 0;
+
     std::map<std::string, iobank> wbank;    // weight inputs, shared by both kernels
     std::map<std::string, iobank> pin, pout, din, dout;
 
     axera_cmm kvk_l, kvv_l, kvk_g, kvv_g;   // [slot][cell][8][128] bf16 (token-major)
     axera_cmm kc, vc, pca, pmc;             // prefill tails [48][3][1024] / [48][3][H] f32
+
+    // The layered path keeps page-major hidden/block groups large enough for
+    // the largest manifest MoE variant.  Kernel calls bind views of these
+    // buffers, so a stage-to-stage handoff does not copy activations.
+    axera_cmm lh0, lh1;
+    axera_cmm lresid;
+    axera_cmm lmoe_in, lmoe_out;
+    axera_cmm lblocks0, lblocks1;
+    axera_cmm lpre_hidden, lpre_blocks;
+    axera_cmm lprev_hidden, lprev_blocks;
+    axera_cmm lzero_msg;
+    axera_cmm lmsgq;
+    axera_cmm lnew_k, lnew_v;
+    axera_cmm lnew_kconv, lnew_vconv, lnew_paconv, lnew_pmconv;
+    axera_cmm lcount_in, lcount_out;
+    axera_cmm lhead_final, lhead_logits, lhead_ids;
+    axera_cmm lscalar;
+    axera_cmm lpos, lrel_l, lrel_g, lmask_l, lmask_g;
+    const float * message_input = nullptr;
     int64_t   n_past = 0;
     std::vector<int32_t> pbuf;
     bool      reset = true;
 
     void init(const std::map<std::string, ggml_tensor *> & t);
+    void init_layered(const std::map<std::string, ggml_tensor *> & t);
     void fill_weights(const std::map<std::string, ggml_tensor *> & t);
     void fill_one(const std::string & name, size_t bytes, uint8_t * dst,
                   const std::map<std::string, ggml_tensor *> & t);
@@ -114,11 +170,32 @@ class inkling2 final : public model {
                   const char * what);
     bool run_prefill(const uint16_t * x, const int32_t * pos, int n);
     bool run_decode_row(const uint16_t * x, int32_t pos);
+    bool run_layered(const uint16_t * x, const int32_t * pos, int n, ggml_cgraph * g, ggml_tensor * logits);
+    bool run_layered_group(const uint16_t * x, const int32_t * pos, int g0, int pages, int64_t base);
+    bool call_attn(int app, int page, int pages, int64_t base);
+    bool call_moe(int app, int pages, int64_t base);
+    bool call_attn_post(int app, int page, int pages, int64_t base);
+    bool call_head(int page, int first_row);
+    void commit_attn(int app, int64_t cell, int rows);
+    void commit_post(int app, int rows);
+    void copy_blocks(axera_cmm & dst, axera_cmm & src, int pages, int count);
+    void copy_last_block(axera_cmm & dst, axera_cmm & src, int pages, int count);
+    axera_cmm * lh_cur = nullptr;
+    axera_cmm * lh_next = nullptr;
+    axera_cmm * lblocks_cur = nullptr;
+    axera_cmm * lblocks_next = nullptr;
+    int         lblock_count = 0;
+    int         lpre_count = 0;
+    int         lprev_count = 0;
+    int         lmoe_R = 0;
+    int         lmoe_pages = 0;
+    int64_t     lcell_base = 0;
     void commit(bool pre, int n);
     void build_mask_prefill(std::vector<int32_t> & ridx, std::vector<float> & mask, const int32_t * pos, int n,
-                            bool full);
+                            bool full, int64_t base);
     void build_mask_decode(std::vector<int32_t> & ridx, std::vector<float> & mask, int32_t pos, bool full);
     void publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T, int first_row);
+    void publish_logits(ggml_cgraph * g, ggml_tensor * logits, axera_cmm & src, int T, int first_row);
     int batch_rows = 0;  // rows of the batch being computed (publish_logits maps chunk rows into it)
 };
 
@@ -311,10 +388,21 @@ static std::string source_of(const std::string & name) {
 }
 
 void inkling2::fill_weights(const std::map<std::string, ggml_tensor *> & t) {
+    std::vector<const kernel_desc *> descs;
+    if (layered) {
+        for (const kernel * k : {af, ap, hk, pk, dk}) {
+            if (k) descs.push_back(k->desc);
+        }
+        for (const kernel * k : moe_kernels) descs.push_back(k->desc);
+    } else {
+        for (const kernel * k : {pk, dk}) {
+            if (k) descs.push_back(k->desc);
+        }
+    }
     // one pass that lists every weight the graph does not expose, instead of aborting on the first
     std::vector<std::string> miss;
     std::set<std::string>    seen;
-    for (const kernel_desc * kd : {pk->desc, dk->desc}) {
+    for (const kernel_desc * kd : descs) {
         for (const pack_member & m : kd->members) {
             const std::string g = source_of(m.param);
             if (!g.empty() && !t.count(g) && seen.insert(m.param).second) {
@@ -330,7 +418,7 @@ void inkling2::fill_weights(const std::map<std::string, ggml_tensor *> & t) {
     // its own bank (e.g. misc_bf16 next to the prefill kernel's misc).  Fill the union;
     // a shared member appears once in each list, so deduplicate by identity.
     std::map<std::string, size_t> allpacks;
-    for (const kernel_desc * kd : {pk->desc, dk->desc}) {
+    for (const kernel_desc * kd : descs) {
         for (const auto & [name, bytes] : kd->packs) {
             auto it = allpacks.emplace(name, bytes).first;
             it->second = std::max(it->second, bytes);
@@ -341,7 +429,7 @@ void inkling2::fill_weights(const std::map<std::string, ggml_tensor *> & t) {
         GGML_ASSERT(b.c->size >= bytes);
         memset(b.c->vir, 0, b.c->size);
         std::set<std::tuple<std::string, std::string, size_t, size_t>> done;
-        for (const kernel_desc * kd : {pk->desc, dk->desc}) {
+        for (const kernel_desc * kd : descs) {
             for (const pack_member & m : kd->members) {
                 if (m.pack != name) continue;
                 if (!done.emplace(m.pack, m.param, m.offset, m.bytes).second) continue;
@@ -363,6 +451,11 @@ void inkling2::fill_weights(const std::map<std::string, ggml_tensor *> & t) {
 }
 
 void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
+    layered = man.layered.present;
+    if (layered) {
+        init_layered(t);
+        return;
+    }
     pk = &man.get("prefill");
     dk = &man.get("decode");
 
@@ -376,7 +469,11 @@ void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
     const io_desc * klin = find_io(dk->desc->in, "keys_l");
     GGML_ASSERT(klin && klin->shape.size() == 4);
     CL = (int) klin->shape[1];
-    GGML_ASSERT(CL == 1024 || CL == C);
+    // Global layers hold CTX cells; read it from the kernel instead of assuming 2048.
+    if (const io_desc * kgin = find_io(pk->desc->in, "keys_g")) {
+        if (kgin->shape.size() == 4 && kgin->shape[1] >= 256) CTX = (int) kgin->shape[1];
+    }
+    GGML_ASSERT(CL == 1024 || CL == CTX);
 
     // Every non-runtime input is a pack.  Both kernels normally see the same layout, but a
     // candidate decode kernel may add a bank of its own; allocate the union, taking the
@@ -426,8 +523,8 @@ void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
     // history row contiguous on AX8860; head-major history loads are mis-lowered on the board.
     kvk_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t));
     kvv_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t));
-    kvk_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * C * sizeof(ggml_bf16_t));
-    kvv_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * C * sizeof(ggml_bf16_t));
+    kvk_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * CTX * sizeof(ggml_bf16_t));
+    kvv_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * CTX * sizeof(ggml_bf16_t));
     kc  = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * 1024 * sizeof(float));
     vc  = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * 1024 * sizeof(float));
     pca = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * H * sizeof(float));
@@ -444,8 +541,168 @@ void inkling2::init(const std::map<std::string, ggml_tensor *> & t) {
     reset  = true;
     clear_state();
     fill_weights(t);
-    GGML_LOG_INFO("%s: vocab %d, KV %d cells, prefill %d rows/call, banks %.2f GiB\n", tag.c_str(), VOCAB, C, WP,
+    GGML_LOG_INFO("%s: vocab %d, KV %d cells, prefill %d rows/call, banks %.2f GiB\n", tag.c_str(), VOCAB, CTX, WP,
                   2.0 * (kvk_l->size + kvk_g->size) / 1073741824.0);
+    inited = true;
+}
+
+void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
+    const layered_desc & L = man.layered;
+    if (L.page_rows != 256 || L.slots != SLOTS || L.layers != LAYERS || L.loop_start_app != 6 ||
+        L.loop_end_app != 42 || L.loop_period != 12 || L.loop_passes != 3) {
+        GGML_ABORT("axera inkling2: layered manifest geometry is not the RL1 schedule\n");
+    }
+    af = &man.get(L.attn_front);
+    ap = &man.get(L.attn_post);
+    hk = &man.get(L.head);
+    moe_kernels.clear();
+    for (const std::string & role : L.moe) {
+        moe_kernels.push_back(&man.get(role));
+    }
+    // The layered path never calls a fused whole-model prefill; ignore one if a package also carries it,
+    // so its (possibly different) pack layout cannot pollute the layered weight banks.
+    pk = nullptr;
+    dk = man.has("decode") ? &man.get("decode") : nullptr;
+    if (dk) {
+        bool ok = true;
+        for (const char * nm : {"kconv", "vconv", "paconv", "pmconv"}) {
+            const io_desc * d = find_io(dk->desc->in, nm);
+            if (!d || d->shape.size() != 3 || d->shape[1] != KW - 1) ok = false;
+        }
+        if (!ok) {
+            GGML_LOG_WARN("%s: layered package decode kernel does not take the %d-row conv history; "
+                          "tail rows will be refused\n", tag.c_str(), KW - 1);
+            dk = nullptr;
+        }
+    }
+
+    const io_desc * lg = find_io(hk->desc->out, "logits");
+    GGML_ASSERT(lg && lg->shape.size() == 2);
+    VOCAB = (int) lg->shape[1];
+    WP = L.page_rows;
+
+    const io_desc * klin = find_io(af->desc->in, "keys_l");
+    const io_desc * kgin = find_io(af->desc->in, "keys_g");
+    GGML_ASSERT(klin && kgin && klin->shape.size() == 4 && kgin->shape.size() == 4);
+    CL   = (int) klin->shape[1];
+    CTX  = (int) kgin->shape[1];
+    GGML_ASSERT(CL == 1024);
+    GGML_ASSERT(CTX >= 256 && CTX % 256 == 0);
+    if (man.context != CTX) {
+        GGML_ABORT("axera inkling2: manifest context %lld differs from the layered KV cells %d\n",
+                   (long long) man.context, CTX);
+    }
+
+    MOE_MAX_R = 0;
+    for (int r : L.moe_rows) MOE_MAX_R = std::max(MOE_MAX_R, r);
+    MOE_MAX_P = MOE_MAX_R / WP;
+    MOE_R = MOE_MAX_R;
+    MOE_P = MOE_MAX_P;
+
+    std::vector<const kernel_desc *> descs = {af->desc, ap->desc, hk->desc};
+    if (dk) descs.push_back(dk->desc);
+    for (const kernel * k : moe_kernels) descs.push_back(k->desc);
+    std::map<std::string, size_t> allpacks;
+    for (const kernel_desc * kd : descs) {
+        for (const auto & [name, bytes] : kd->packs) {
+            auto it = allpacks.emplace(name, bytes).first;
+            it->second = std::max(it->second, bytes);
+        }
+    }
+    for (const auto & [name, bytes] : allpacks) {
+        wbank[name] = {axera_cmm_alloc_bank(bytes)};
+    }
+    for (const kernel_desc * kd : descs) {
+        for (const auto & [name, bytes] : kd->packs) {
+            GGML_ASSERT(wbank.count(name) && wbank.at(name).c->size >= bytes);
+        }
+    }
+
+    auto alloc_io = [](std::map<std::string, iobank> & m, const io_desc & d) {
+        if (!m.count(d.name)) m[d.name] = {axera_cmm_alloc(d.bytes)};
+        GGML_ASSERT(m.at(d.name).c->size >= d.bytes);
+    };
+    auto persistent_in = [](const std::string & n) {
+        return n == "keys_l" || n == "values_l" || n == "keys_g" || n == "values_g" ||
+               n == "kconv" || n == "vconv" || n == "paconv" || n == "pmconv";
+    };
+    if (dk) {
+        for (const io_desc & d : dk->desc->in) {
+            if (is_runtime_in(d.name) && !persistent_in(d.name)) alloc_io(din, d);
+        }
+        for (const io_desc & d : dk->desc->out) alloc_io(dout, d);
+    }
+
+    kvk_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t));
+    kvv_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t));
+    kvk_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * CTX * sizeof(ggml_bf16_t));
+    kvv_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * CTX * sizeof(ggml_bf16_t));
+    kc  = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * 1024 * sizeof(float));
+    vc  = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * 1024 * sizeof(float));
+    pca = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * H * sizeof(float));
+    pmc = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * H * sizeof(float));
+
+    const size_t page_bytes = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t blocks_page = (size_t) 8 * page_bytes;
+    const size_t group_bytes = (size_t) MOE_MAX_R * H * sizeof(ggml_bf16_t);
+    const size_t blocks_bytes = (size_t) MOE_MAX_P * blocks_page;
+    lh0              = axera_cmm_alloc(group_bytes);
+    lh1              = axera_cmm_alloc(group_bytes);
+    lresid           = axera_cmm_alloc(group_bytes);
+    lmoe_in          = axera_cmm_alloc(group_bytes);
+    lmoe_out         = axera_cmm_alloc(group_bytes);
+    lblocks0         = axera_cmm_alloc(blocks_bytes);
+    lblocks1         = axera_cmm_alloc(blocks_bytes);
+    lpre_hidden      = axera_cmm_alloc(group_bytes);
+    lpre_blocks      = axera_cmm_alloc(blocks_bytes);
+    lprev_hidden     = axera_cmm_alloc(group_bytes);
+    lprev_blocks     = axera_cmm_alloc(blocks_bytes);
+    lzero_msg        = axera_cmm_alloc((size_t) 4 * page_bytes);
+    lmsgq            = axera_cmm_alloc((size_t) 4 * H * sizeof(float));
+    lnew_k           = axera_cmm_alloc((size_t) NKV * WP * HD * sizeof(ggml_bf16_t));
+    lnew_v           = axera_cmm_alloc((size_t) NKV * WP * HD * sizeof(ggml_bf16_t));
+    // Sized from the kernel descriptors: a kernel may return one slot's three rows or the whole bank.
+    auto out_bytes = [](const kernel * k, const char * n, size_t fallback) {
+        const io_desc * d = find_io(k->desc->out, n);
+        return d ? d->bytes : fallback;
+    };
+    lnew_kconv       = axera_cmm_alloc(out_bytes(af, "new_kconv", (size_t) (KW - 1) * 1024 * sizeof(float)));
+    lnew_vconv       = axera_cmm_alloc(out_bytes(af, "new_vconv", (size_t) (KW - 1) * 1024 * sizeof(float)));
+    lnew_paconv      = axera_cmm_alloc(out_bytes(af, "new_paconv", (size_t) (KW - 1) * H * sizeof(float)));
+    lnew_pmconv      = axera_cmm_alloc(out_bytes(ap, "new_pmconv", (size_t) (KW - 1) * H * sizeof(float)));
+    lcount_in        = axera_cmm_alloc(sizeof(int32_t));
+    lcount_out       = axera_cmm_alloc(sizeof(int32_t));
+    lhead_final      = axera_cmm_alloc(page_bytes);
+    lhead_logits     = axera_cmm_alloc((size_t) WP * VOCAB * sizeof(float));
+    lhead_ids        = axera_cmm_alloc((size_t) WP * sizeof(int32_t));
+    lscalar          = axera_cmm_alloc(NSCALAR * sizeof(int32_t));
+    auto table_alloc = [&](const char * name) {
+        const io_desc * d = find_io(af->desc->in, name);
+        GGML_ASSERT(d);
+        return axera_cmm_alloc(d->bytes);
+    };
+    lpos    = table_alloc("pos");
+    lrel_l  = table_alloc("rel_idx_l");
+    lrel_g  = table_alloc("rel_idx_g");
+    lmask_l = table_alloc("mask_l");
+    lmask_g = table_alloc("mask_g");
+
+    const io_desc * mqx = find_io(af->desc->in, "message_q");
+    if (mqx && !af->desc->packs.count("message_q")) {
+        auto it = t.find("message_input_q.weight");
+        if (it == t.end()) {
+            GGML_ABORT("axera inkling2: layered message_q is a runtime input but the graph lacks message_input_q.weight\n");
+        }
+        GGML_ASSERT(it->second->type == GGML_TYPE_F32 && (size_t) ggml_nelements(it->second) * sizeof(float) >= 12 * 4 * H * sizeof(float));
+        message_input = (const float *) it->second->data;
+    }
+
+    n_past = 0;
+    reset  = true;
+    clear_state();
+    fill_weights(t);
+    GGML_LOG_INFO("%s: layered prefill, vocab %d, KV %d cells, page %d rows, MoE variants %zu (max %d rows)\n",
+                  tag.c_str(), VOCAB, CTX, WP, moe_kernels.size(), MOE_MAX_R);
     inited = true;
 }
 
@@ -482,7 +739,6 @@ void inkling2::run_call(const kernel & k, std::map<std::string, iobank> & in, st
         if (n == "values_l") { iv.push_back(axera_io(kvv_l, d->bytes)); continue; }
         if (n == "keys_g") { iv.push_back(axera_io(kvk_g, d->bytes)); continue; }
         if (n == "values_g") { iv.push_back(axera_io(kvv_g, d->bytes)); continue; }
-        const bool pre = &k == pk;
         if (n == "kconv") { iv.push_back(axera_io(kc, d->bytes)); continue; }
         if (n == "vconv") { iv.push_back(axera_io(vc, d->bytes)); continue; }
         if (n == "paconv") { iv.push_back(axera_io(pca, d->bytes)); continue; }
@@ -514,27 +770,26 @@ static void collect_names(const std::vector<io_desc> & v, std::vector<std::strin
 // The position held by history cell j before a call at `base` (-1: empty). Global layers keep position j in
 // cell j; local layers keep a ring of CL cells, cell j holding the newest position p < base with p % CL == j.
 static int64_t cell_pos(int64_t j, int64_t base, bool full, int cl) {
-    if (full || cl == C) return j < base ? j : -1;
+    if (full || cl == CTX) return j < base ? j : -1;
     if (base <= j) return -1;
     return j + (int64_t) cl * ((base - 1 - j) / cl);
 }
 
 void inkling2::build_mask_prefill(std::vector<int32_t> & ridx, std::vector<float> & mask, const int32_t * pos, int n,
-                                  bool full) {
+                                  bool full, int64_t base) {
     (void) pos;
-    const int Cc = full ? C : CL;
+    const int Cc = full ? CTX : CL;
     const int W = Cc + n;
     const char * ne = std::getenv("INKLING2_MASK_NEG");
     const float neg = ne ? (float) atof(ne) : -INFINITY;
     ridx.assign((size_t) n * W, 1024);
     mask.assign((size_t) n * W, neg);
-    const int64_t base = n_past;
     for (int i = 0; i < n; ++i) {
         const int64_t pt = base + i;
         int32_t * ri = ridx.data() + (size_t) i * W;
         float *   mk = mask.data() + (size_t) i * W;
         for (int64_t j = 0; j < Cc; ++j) {
-            const int64_t pj = cell_pos(j, base, full, CL);
+            const int64_t pj = sched::cell_pos(j, base, full, CL, CTX);
             if (pj < 0) continue;
             const int64_t dist = pt - pj;
             if (dist < 0 || (!full && dist >= 1024)) continue;
@@ -549,14 +804,14 @@ void inkling2::build_mask_prefill(std::vector<int32_t> & ridx, std::vector<float
 }
 
 void inkling2::build_mask_decode(std::vector<int32_t> & ridx, std::vector<float> & mask, int32_t pos, bool full) {
-    const int Cc = full ? C : CL;
+    const int Cc = full ? CTX : CL;
     const int W = Cc + 1;
     const char * ne = std::getenv("INKLING2_MASK_NEG");
     const float neg = ne ? (float) atof(ne) : -INFINITY;
     ridx.assign(W, 1024);
     mask.assign(W, neg);
     for (int64_t j = 0; j < Cc; ++j) {
-        const int64_t pj = cell_pos(j, n_past, full, CL);
+        const int64_t pj = sched::cell_pos(j, n_past, full, CL, CTX);
         if (pj < 0) continue;
         const int64_t dist = pos - pj;
         if (dist < 0 || (!full && dist >= 1024)) continue;
@@ -575,7 +830,7 @@ void inkling2::commit(bool pre, int n) {
         auto * dst = (ggml_bf16_t *) bank->vir;
         // only the n new cells of every slot change: copy and flush those rows, not the whole bank
         // (a full-bank flush is ~400 MB of cache maintenance per decode token)
-        const int cells = local ? CL : C;
+        const int cells = local ? CL : CTX;
         for (int s = 0; s < nslot; ++s) {
             for (int t = 0; t < n;) {  // contiguous runs of cells (a local ring may wrap once)
                 const int64_t cell = local ? (n_past + t) % cells : n_past + t;
@@ -645,8 +900,8 @@ bool inkling2::run_prefill(const uint16_t * x, const int32_t * pos, int n) {
 
     std::vector<int32_t> rl, rg;
     std::vector<float>   ml, mg;
-    build_mask_prefill(rl, ml, pos, n, false);
-    build_mask_prefill(rg, mg, pos, n, true);
+    build_mask_prefill(rl, ml, pos, n, false, n_past);
+    build_mask_prefill(rg, mg, pos, n, true, n_past);
     auto desc_bytes = [&](const char * nm) {
         const io_desc * d = find_io(pk->desc->in, nm);
         GGML_ASSERT(d);
@@ -778,6 +1033,479 @@ bool inkling2::run_decode_row(const uint16_t * x, int32_t pos) {
     return true;
 }
 
+void inkling2::copy_blocks(axera_cmm & dst, axera_cmm & src, int pages, int count) {
+    if (pages <= 0 || count <= 0) return;
+    const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t page_span = (size_t) 8 * page_rows;
+    const size_t span      = (size_t) count * page_rows;
+    src->invalidate(src->vir, (size_t) pages * page_span);
+    for (int p = 0; p < pages; ++p) {
+        uint8_t * d = (uint8_t *) dst->vir + (size_t) p * page_span;
+        const uint8_t * s = (const uint8_t *) src->vir + (size_t) p * page_span;
+        memcpy(d, s, span);
+        dst->flush(d, span);
+    }
+}
+
+void inkling2::copy_last_block(axera_cmm & dst, axera_cmm & src, int pages, int count) {
+    if (pages <= 0 || count <= 0) return;
+    const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t page_span = (size_t) 8 * page_rows;
+    for (int p = 0; p < pages; ++p) {
+        uint8_t * d = (uint8_t *) dst->vir + (size_t) p * page_span;
+        uint8_t * s = (uint8_t *) src->vir + (size_t) p * page_span + (size_t) (count - 1) * page_rows;
+        src->invalidate(s, page_rows);
+        memcpy(d, s, page_rows);
+        dst->flush(d, page_rows);
+    }
+}
+
+bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
+    (void) pages;
+    const sched::app_info ai = sched::get_app(app);
+    const int layer = ai.layer;
+    const int pass  = ai.pass;
+    const int slot  = ai.slot;
+    const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t page_span = (size_t) 8 * page_rows;
+    const size_t page_off  = (size_t) page * page_rows;
+
+    std::vector<int32_t> posv(WP);
+    for (int i = 0; i < WP; ++i) posv[i] = (int32_t) (base + i);
+    memcpy(lpos->vir, posv.data(), (size_t) WP * sizeof(int32_t));
+
+    std::vector<int32_t> rl, rg;
+    std::vector<float>   ml, mg;
+    build_mask_prefill(rl, ml, posv.data(), WP, false, base);
+    build_mask_prefill(rg, mg, posv.data(), WP, true, base);
+    auto put_table = [&](axera_cmm & c, const void * p, size_t n, const char * name) {
+        const io_desc * d = find_io(af->desc->in, name);
+        GGML_ASSERT(d && d->bytes == n);
+        memcpy(c->vir, p, n);
+        c->flush(c->vir, n);
+    };
+    put_table(lpos, posv.data(), posv.size() * sizeof(int32_t), "pos");
+    put_table(lrel_l, rl.data(), rl.size() * sizeof(int32_t), "rel_idx_l");
+    put_table(lrel_g, rg.data(), rg.size() * sizeof(int32_t), "rel_idx_g");
+    put_table(lmask_l, ml.data(), ml.size() * sizeof(float), "mask_l");
+    put_table(lmask_g, mg.data(), mg.size() * sizeof(float), "mask_g");
+
+    memset(lmsgq->vir, 0, lmsgq->size);
+    if (pass != 0 && app < 42 && message_input) {
+        const int j = (app - 18) % 12;
+        memcpy(lmsgq->vir, message_input + (size_t) j * 4 * H, (size_t) 4 * H * sizeof(float));
+    }
+    lmsgq->flush(lmsgq->vir, lmsgq->size);
+
+    int32_t * sc = (int32_t *) lscalar->vir;
+    memset(sc, 0, NSCALAR * sizeof(int32_t));
+    sc[scalar_slot("app_id")]     = app;
+    sc[scalar_slot("layer_id")]   = layer;
+    sc[scalar_slot("pass_id")]    = pass;
+    sc[scalar_slot("hist_mode")]  = 0;
+    sc[scalar_slot("block_count")] = *(const int32_t *) lcount_in->vir;
+    sc[scalar_slot("prev_count")] = lprev_count;
+    sc[scalar_slot("full_layer")]   = ai.full ? 1 : 0;
+    sc[scalar_slot("use_messages")] = ai.use_messages ? 1 : 0;
+    sc[scalar_slot("has_attn")]     = ai.has_attn ? 1 : 0;
+    sc[scalar_slot("boundary")]     = ai.boundary ? 1 : 0;
+    lscalar->flush(lscalar->vir, NSCALAR * sizeof(int32_t));
+
+    auto scalar = [&](const io_desc & d) {
+        const int i = scalar_slot(d.name);
+        GGML_ASSERT(i >= 0);
+        return io_view(lscalar, (size_t) i * sizeof(int32_t), sizeof(int32_t));
+    };
+    auto packed = [&](const io_desc & d) {
+        auto it = wbank.find(d.name);
+        if (it == wbank.end()) {
+            GGML_ABORT("axera inkling2: layered input %s has no pack\n", d.name.c_str());
+        }
+        return axera_io(it->second.c, d.bytes);
+    };
+
+    auto conv_in = [&](axera_cmm & bank, const io_desc & d) {
+        return conv_slot_major(d) ? axera_io(bank, d.bytes)
+                                  : io_view(bank, (size_t) slot * conv_slot_bytes(d), d.bytes);
+    };
+
+    std::vector<AX_ENGINE_IO_BUFFER_T> iv, ov;
+    iv.reserve(af->desc->in.size());
+    for (const io_desc & d : af->desc->in) {
+        if (d.name == "x")                    iv.push_back(io_view(*lh_cur, page_off, page_rows));
+        else if (d.name == "pos")             iv.push_back(axera_io(lpos, d.bytes));
+        else if (d.name == "rel_idx_l")       iv.push_back(axera_io(lrel_l, d.bytes));
+        else if (d.name == "rel_idx_g")       iv.push_back(axera_io(lrel_g, d.bytes));
+        else if (d.name == "mask_l")          iv.push_back(axera_io(lmask_l, d.bytes));
+        else if (d.name == "mask_g")          iv.push_back(axera_io(lmask_g, d.bytes));
+        else if (d.name == "keys_l")          iv.push_back(axera_io(kvk_l, d.bytes));
+        else if (d.name == "values_l")        iv.push_back(axera_io(kvv_l, d.bytes));
+        else if (d.name == "keys_g")          iv.push_back(axera_io(kvk_g, d.bytes));
+        else if (d.name == "values_g")        iv.push_back(axera_io(kvv_g, d.bytes));
+        else if (d.name == "kconv")           iv.push_back(conv_in(kc, d));
+        else if (d.name == "vconv")           iv.push_back(conv_in(vc, d));
+        else if (d.name == "paconv")          iv.push_back(conv_in(pca, d));
+        else if (d.name == "pmconv")          iv.push_back(conv_in(pmc, d));
+        else if (d.name == "blocks_in")       iv.push_back(io_view(*lblocks_cur, (size_t) page * page_span, d.bytes));
+        else if (d.name == "block_count")     iv.push_back(axera_io(lcount_in, d.bytes));
+        else if (d.name == "messages")        iv.push_back(axera_io(lzero_msg, d.bytes));
+        else if (d.name == "prev_blocks")     iv.push_back(io_view(lprev_blocks, (size_t) page * page_span, d.bytes));
+        else if (d.name == "prev_count")      iv.push_back(scalar(d));
+        else if (d.name == "prev_hidden")     iv.push_back(io_view(lprev_hidden, page_off, d.bytes));
+        else if (d.name == "message_q")       iv.push_back(wbank.count("message_q") ? packed(d) : axera_io(lmsgq, d.bytes));
+        else if (scalar_slot(d.name) >= 0)    iv.push_back(scalar(d));
+        else                                  iv.push_back(packed(d));
+    }
+    ov.reserve(af->desc->out.size());
+    for (const io_desc & d : af->desc->out) {
+        if (d.name == "residual")          ov.push_back(io_view(lresid, page_off, d.bytes));
+        else if (d.name == "moe_in")       ov.push_back(io_view(lmoe_in, page_off, d.bytes));
+        else if (d.name == "new_k")        ov.push_back(axera_io(lnew_k, d.bytes));
+        else if (d.name == "new_v")        ov.push_back(axera_io(lnew_v, d.bytes));
+        else if (d.name == "new_kconv")    ov.push_back(axera_io(lnew_kconv, d.bytes));
+        else if (d.name == "new_vconv")    ov.push_back(axera_io(lnew_vconv, d.bytes));
+        else if (d.name == "new_paconv")   ov.push_back(axera_io(lnew_paconv, d.bytes));
+        else if (d.name == "blocks_out")   ov.push_back(io_view(*lblocks_next, (size_t) page * page_span, d.bytes));
+        else if (d.name == "new_block_count") ov.push_back(axera_io(lcount_out, d.bytes));
+        else GGML_ABORT("axera inkling2: unknown %s output %s\n", af->desc->role.c_str(), d.name.c_str());
+    }
+    {
+        axera_timer tm(af->desc->role.c_str());
+        af->run(iv, ov, af->desc->role.c_str());
+    }
+    commit_attn(app, base, WP);
+    lcount_out->invalidate(lcount_out->vir, sizeof(int32_t));
+    lblock_count = *(const int32_t *) lcount_out->vir;
+    return true;
+}
+
+bool inkling2::call_moe(int app, int pages, int64_t base) {
+    (void) base;
+    GGML_ASSERT(mk && lmoe_R > 0);
+    const sched::app_info ai = sched::get_app(app);
+    const int layer = ai.layer;
+    const int pass  = ai.pass;
+    const size_t io_bytes = (size_t) lmoe_R * H * sizeof(ggml_bf16_t);
+    memset(lmoe_out->vir, 0, io_bytes);
+    lmoe_out->flush(lmoe_out->vir, io_bytes);
+
+    int32_t * sc = (int32_t *) lscalar->vir;
+    memset(sc, 0, NSCALAR * sizeof(int32_t));
+    sc[scalar_slot("app_id")]   = app;
+    sc[scalar_slot("layer_id")] = layer;
+    sc[scalar_slot("pass_id")]  = pass;
+    sc[scalar_slot("moe_rows")] = lmoe_R;
+    lscalar->flush(lscalar->vir, NSCALAR * sizeof(int32_t));
+
+    auto scalar = [&](const io_desc & d) {
+        const int i = scalar_slot(d.name);
+        GGML_ASSERT(i >= 0);
+        return io_view(lscalar, (size_t) i * sizeof(int32_t), sizeof(int32_t));
+    };
+    auto packed = [&](const io_desc & d) {
+        auto it = wbank.find(d.name);
+        if (it == wbank.end()) GGML_ABORT("axera inkling2: layered MoE input %s has no pack\n", d.name.c_str());
+        return axera_io(it->second.c, d.bytes);
+    };
+    std::vector<AX_ENGINE_IO_BUFFER_T> iv, ov;
+    for (const io_desc & d : mk->desc->in) {
+        if (d.name == "moe_in")           iv.push_back(axera_io(lmoe_in, d.bytes));
+        else if (scalar_slot(d.name) >= 0) iv.push_back(scalar(d));
+        else                              iv.push_back(packed(d));
+    }
+    for (const io_desc & d : mk->desc->out) {
+        if (d.name == "moe_out") ov.push_back(axera_io(lmoe_out, d.bytes));
+        else GGML_ABORT("axera inkling2: unknown %s output %s\n", mk->desc->role.c_str(), d.name.c_str());
+    }
+    axera_timer tm(mk->desc->role.c_str());
+    mk->run(iv, ov, mk->desc->role.c_str());
+    (void) pages;
+    return true;
+}
+
+bool inkling2::call_attn_post(int app, int page, int pages, int64_t base) {
+    (void) pages;
+    (void) base;
+    const sched::app_info ai = sched::get_app(app);
+    const int layer = ai.layer;
+    const int pass  = ai.pass;
+    const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t page_off  = (size_t) page * page_rows;
+    const int slot  = ai.slot;
+
+    int32_t * sc = (int32_t *) lscalar->vir;
+    memset(sc, 0, NSCALAR * sizeof(int32_t));
+    sc[scalar_slot("app_id")]   = app;
+    sc[scalar_slot("layer_id")] = layer;
+    sc[scalar_slot("pass_id")]  = pass;
+    sc[scalar_slot("hist_mode")] = 0;
+    sc[scalar_slot("full_layer")] = ai.full ? 1 : 0;
+    lscalar->flush(lscalar->vir, NSCALAR * sizeof(int32_t));
+
+    auto scalar = [&](const io_desc & d) {
+        const int i = scalar_slot(d.name);
+        GGML_ASSERT(i >= 0);
+        return io_view(lscalar, (size_t) i * sizeof(int32_t), sizeof(int32_t));
+    };
+    auto packed = [&](const io_desc & d) {
+        auto it = wbank.find(d.name);
+        if (it == wbank.end()) GGML_ABORT("axera inkling2: layered post input %s has no pack\n", d.name.c_str());
+        return axera_io(it->second.c, d.bytes);
+    };
+    std::vector<AX_ENGINE_IO_BUFFER_T> iv, ov;
+    for (const io_desc & d : ap->desc->in) {
+        if (d.name == "moe")             iv.push_back(io_view(lmoe_out, page_off, d.bytes));
+        else if (d.name == "residual")   iv.push_back(io_view(lresid, page_off, d.bytes));
+        else if (d.name == "pmconv") {
+            iv.push_back(conv_slot_major(d) ? axera_io(pmc, d.bytes)
+                                            : io_view(pmc, (size_t) slot * conv_slot_bytes(d), d.bytes));
+        }
+        else if (scalar_slot(d.name) >= 0) iv.push_back(scalar(d));
+        else                             iv.push_back(packed(d));
+    }
+    for (const io_desc & d : ap->desc->out) {
+        if (d.name == "y")               ov.push_back(io_view(*lh_next, page_off, d.bytes));
+        else if (d.name == "new_pmconv") ov.push_back(axera_io(lnew_pmconv, d.bytes));
+        else GGML_ABORT("axera inkling2: unknown %s output %s\n", ap->desc->role.c_str(), d.name.c_str());
+    }
+    {
+        axera_timer tm(ap->desc->role.c_str());
+        ap->run(iv, ov, ap->desc->role.c_str());
+    }
+    commit_post(app, WP);
+    return true;
+}
+
+bool inkling2::call_head(int page, int first_row) {
+    (void) first_row;
+    const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t page_span = (size_t) 8 * page_rows;
+    const size_t page_off  = (size_t) page * page_rows;
+    int32_t * sc = (int32_t *) lscalar->vir;
+    memset(sc, 0, NSCALAR * sizeof(int32_t));
+    sc[scalar_slot("block_count")] = lblock_count;
+    sc[scalar_slot("rows")]        = WP;
+    lscalar->flush(lscalar->vir, NSCALAR * sizeof(int32_t));
+
+    auto scalar = [&](const io_desc & d) {
+        const int i = scalar_slot(d.name);
+        GGML_ASSERT(i >= 0);
+        return io_view(lscalar, (size_t) i * sizeof(int32_t), sizeof(int32_t));
+    };
+    auto packed = [&](const io_desc & d) {
+        auto it = wbank.find(d.name);
+        if (it == wbank.end()) GGML_ABORT("axera inkling2: layered head input %s has no pack\n", d.name.c_str());
+        return axera_io(it->second.c, d.bytes);
+    };
+    std::vector<AX_ENGINE_IO_BUFFER_T> iv, ov;
+    for (const io_desc & d : hk->desc->in) {
+        if (d.name == "x")                iv.push_back(io_view(*lh_cur, page_off, page_rows));
+        else if (d.name == "blocks")      iv.push_back(io_view(*lblocks_cur, (size_t) page * page_span, d.bytes));
+        else if (scalar_slot(d.name) >= 0) iv.push_back(scalar(d));
+        else                              iv.push_back(packed(d));
+    }
+    for (const io_desc & d : hk->desc->out) {
+        if (d.name == "final_hidden")      ov.push_back(axera_io(lhead_final, d.bytes));
+        else if (d.name == "logits")       ov.push_back(axera_io(lhead_logits, d.bytes));
+        else if (d.name == "token_id")     ov.push_back(axera_io(lhead_ids, d.bytes));
+        else GGML_ABORT("axera inkling2: unknown %s output %s\n", hk->desc->role.c_str(), d.name.c_str());
+    }
+    axera_timer tm(hk->desc->role.c_str());
+    hk->run(iv, ov, hk->desc->role.c_str());
+    return true;
+}
+
+void inkling2::commit_attn(int app, int64_t cell0, int rows) {
+    const sched::app_info ai = sched::get_app(app);
+    const bool full  = ai.full;
+    const int  slot  = ai.slot;
+    const int  cells = full ? CTX : CL;
+    axera_cmm & kb = full ? kvk_g : kvk_l;
+    axera_cmm & vb = full ? kvv_g : kvv_l;
+
+    const io_desc * kd = find_io(af->desc->out, "new_k");
+    GGML_ASSERT(kd && kd->shape.size() == 3);
+    const bool head_major = kd->shape[0] == NKV && kd->shape[1] == WP;
+    const bool row_major  = kd->shape[0] == WP && kd->shape[1] == NKV;
+    GGML_ASSERT(head_major || row_major);
+    const size_t dbytes = (size_t) NKV * WP * HD * sizeof(ggml_bf16_t);
+    lnew_k->invalidate(lnew_k->vir, dbytes);
+    lnew_v->invalidate(lnew_v->vir, dbytes);
+    const ggml_bf16_t * sk = (const ggml_bf16_t *) lnew_k->vir;
+    const ggml_bf16_t * sv = (const ggml_bf16_t *) lnew_v->vir;
+    ggml_bf16_t *       dk_ = (ggml_bf16_t *) kb->vir;
+    ggml_bf16_t *       dv_ = (ggml_bf16_t *) vb->vir;
+    for (int t = 0; t < rows; ++t) {
+        const int64_t cell = (cell0 + t) % cells;
+        for (int h = 0; h < NKV; ++h) {
+            const size_t so = head_major ? ((size_t) h * WP + t) * HD : ((size_t) t * NKV + h) * HD;
+            const size_t doff = ((size_t) slot * cells + cell) * KVCH + (size_t) h * HD;
+            memcpy(dk_ + doff, sk + so, (size_t) HD * sizeof(ggml_bf16_t));
+            memcpy(dv_ + doff, sv + so, (size_t) HD * sizeof(ggml_bf16_t));
+        }
+    }
+    // Flush the written cells (a local ring may wrap once).
+    int64_t c0 = cell0 % cells;
+    int done = 0;
+    while (done < rows) {
+        const int run = (int) std::min<int64_t>(rows - done, cells - c0);
+        const size_t off = ((size_t) slot * cells + c0) * KVCH * sizeof(ggml_bf16_t);
+        const size_t n   = (size_t) run * KVCH * sizeof(ggml_bf16_t);
+        kb->flush((char *) kb->vir + off, n);
+        vb->flush((char *) vb->vir + off, n);
+        done += run;
+        c0 = 0;
+    }
+
+    auto copy_conv = [&](const char * out, axera_cmm & src, axera_cmm & dst) {
+        const io_desc * od = find_io(af->desc->out, out);
+        GGML_ASSERT(od);
+        const size_t per   = conv_slot_bytes(*od);
+        const size_t off_s = conv_slot_major(*od) ? (size_t) slot * per : 0;
+        const size_t off_d = (size_t) slot * per;
+        src->invalidate((char *) src->vir + off_s, per);
+        uint8_t * d = (uint8_t *) dst->vir + off_d;
+        memcpy(d, (char *) src->vir + off_s, per);
+        dst->flush(d, per);
+    };
+    copy_conv("new_kconv", lnew_kconv, kc);
+    copy_conv("new_vconv", lnew_vconv, vc);
+    copy_conv("new_paconv", lnew_paconv, pca);
+}
+
+void inkling2::commit_post(int app, int rows) {
+    (void) rows;
+    const int slot = sched::get_app(app).slot;
+    const io_desc * od = find_io(ap->desc->out, "new_pmconv");
+    const size_t per   = od ? conv_slot_bytes(*od) : (size_t) (KW - 1) * H * sizeof(float);
+    const size_t off_s = (od && conv_slot_major(*od)) ? (size_t) slot * per : 0;
+    const size_t off_d = (size_t) slot * per;
+    lnew_pmconv->invalidate((char *) lnew_pmconv->vir + off_s, per);
+    uint8_t * d = (uint8_t *) pmc->vir + off_d;
+    memcpy(d, (char *) lnew_pmconv->vir + off_s, per);
+    pmc->flush(d, per);
+}
+
+bool inkling2::run_layered_group(const uint16_t * x, const int32_t * pos, int g0, int pages, int64_t base) {
+    (void) pos;
+    (void) g0;
+    const size_t page_bytes = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t page_span  = (size_t) 8 * page_bytes;
+    lh_cur = &lh0;
+    lh_next = &lh1;
+    lblocks_cur = &lblocks0;
+    lblocks_next = &lblocks1;
+    memcpy((*lh_cur)->vir, x, (size_t) pages * page_bytes);
+    (*lh_cur)->flush((*lh_cur)->vir, (size_t) pages * page_bytes);
+    memset((*lblocks_cur)->vir, 0, (size_t) pages * page_span);
+    (*lblocks_cur)->flush((*lblocks_cur)->vir, (size_t) pages * page_span);
+    lblock_count = 0;
+    lpre_count = 0;
+    lprev_count = 0;
+
+    for (int app = 0; app < SLOTS; ++app) {
+        const sched::app_info ai = sched::get_app(app);
+        if (ai.restore_pre) {
+            memcpy((*lh_cur)->vir, lpre_hidden->vir, (size_t) pages * page_bytes);
+            (*lh_cur)->flush((*lh_cur)->vir, (size_t) pages * page_bytes);
+            memcpy((*lblocks_cur)->vir, lpre_blocks->vir, (size_t) pages * page_span);
+            (*lblocks_cur)->flush((*lblocks_cur)->vir, (size_t) pages * page_span);
+            lblock_count = lpre_count;
+        }
+        memset(lmoe_in->vir, 0, (size_t) lmoe_R * H * sizeof(ggml_bf16_t));
+        lmoe_in->flush(lmoe_in->vir, (size_t) lmoe_R * H * sizeof(ggml_bf16_t));
+        *(int32_t *) lcount_in->vir = lblock_count;
+        lcount_in->flush(lcount_in->vir, sizeof(int32_t));
+        for (int p = 0; p < pages; ++p) {
+            call_attn(app, p, pages, base + (int64_t) p * WP);
+        }
+        call_moe(app, pages, base);
+        for (int p = 0; p < pages; ++p) {
+            call_attn_post(app, p, pages, base + (int64_t) p * WP);
+        }
+        std::swap(lh_cur, lh_next);
+        std::swap(lblocks_cur, lblocks_next);
+
+        if (ai.save_pre) {
+            memcpy(lpre_hidden->vir, (*lh_cur)->vir, (size_t) pages * page_bytes);
+            lpre_hidden->flush(lpre_hidden->vir, (size_t) pages * page_bytes);
+            copy_blocks(lpre_blocks, *lblocks_cur, pages, lblock_count);
+            lpre_count = lblock_count;
+        } else if (ai.save_prev) {
+            memcpy(lprev_hidden->vir, (*lh_cur)->vir, (size_t) pages * page_bytes);
+            lprev_hidden->flush(lprev_hidden->vir, (size_t) pages * page_bytes);
+            copy_last_block(lprev_blocks, *lblocks_cur, pages, lblock_count);
+            lprev_count = 1;
+        }
+    }
+    return true;
+}
+
+bool inkling2::run_layered(const uint16_t * x, const int32_t * pos, int n, ggml_cgraph * g, ggml_tensor * logits) {
+    const int pages_total = n / WP;
+    const int tail = n - pages_total * WP;
+    const int64_t n0 = n_past;
+
+    if (pages_total > 0) {
+        // App order is mandatory, so the plan only decides how many pages share one MoE call and which
+        // MoE row variant does it.  Pages of a group are one causal sequence and are always within one app.
+        const std::vector<sched::group_plan> plan =
+            sched::plan_groups(pages_total, n0, CTX, WP, man.layered.moe_rows, MOE_MAX_P);
+        int planned = 0;
+        for (const sched::group_plan & gp : plan) planned += gp.pages;
+        if (planned != pages_total) {
+            GGML_LOG_ERROR("%s: layered prefill cannot place %d pages in the %d-cell context\n", tag.c_str(),
+                           pages_total, CTX);
+            return false;
+        }
+        for (const sched::group_plan & gp : plan) {
+            const int64_t base = n0 + (int64_t) gp.start_page * WP;
+            lmoe_R     = gp.rows;
+            lmoe_pages = gp.rows / WP;
+            mk         = moe_kernels[gp.variant];
+            if (!run_layered_group(x + (size_t) gp.start_page * WP * H, pos + gp.start_page * WP,
+                                   gp.start_page, gp.pages, base)) {
+                return false;
+            }
+            for (int p = 0; p < gp.pages; ++p) {
+                const int first_row = (gp.start_page + p) * WP;
+                if (!call_head(p, first_row)) return false;
+                publish_logits(g, logits, lhead_logits, WP, first_row);
+            }
+        }
+    }
+    n_past = n0 + pages_total * WP;
+
+    if (tail > 0) {
+        if (!dk) {
+            GGML_LOG_ERROR("%s: %d tail rows but the layered package has no decode kernel\n", tag.c_str(), tail);
+            return false;
+        }
+        // The tail (and a 1-row generation batch) replays through the whole-model decode kernel one row at a
+        // time; like the fused path, only the trailing logits rows llama.cpp asked for are published.
+        const int n_out = (int) logits->ne[1];
+        for (int i = pages_total * WP; i < n; ++i) {
+            if (!run_decode_row(x + (size_t) i * H, pos[i])) return false;
+            if (n_out > 0 && i >= n - n_out) {
+                axera_timer tm_lg("ink logits out");
+                auto & lg = dout.at("logits");
+                lg.c->invalidate(lg.c->vir, (size_t) VOCAB * sizeof(float));
+                auto * dctx = ggml_backend_buffer_is_axera(logits->buffer)
+                                  ? (ggml_backend_axera_buffer_context *) logits->buffer->context : nullptr;
+                float * o = (float *) ((char *) logits->data + (size_t) (i - (n - n_out)) * logits->nb[1]);
+                memcpy(o, lg.c->vir, (size_t) VOCAB * sizeof(float));
+                if (dctx) {
+                    dctx->flush(o, VOCAB * sizeof(float));
+                    dctx->clean_p     = o;
+                    dctx->clean_n     = VOCAB * sizeof(float);
+                    dctx->clean_epoch = axera_graph_epoch;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 void inkling2::publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T, int first_row) {
     GGML_ASSERT(logits && logits->type == GGML_TYPE_F32 && logits->ne[0] == VOCAB);
     const int n_out = (int) logits->ne[1];
@@ -806,6 +1534,42 @@ void inkling2::publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T, int 
         if (row < first_row || row >= first_row + T) continue;
         float * o = (float *) ((char *) logits->data + (size_t) r * logits->nb[1]);
         memcpy(o, src + (size_t) (row - first_row) * VOCAB, VOCAB * sizeof(float));
+        if (dctx) {
+            dctx->flush(o, VOCAB * sizeof(float));
+            dctx->clean_p     = o;
+            dctx->clean_n     = VOCAB * sizeof(float);
+            dctx->clean_epoch = axera_graph_epoch;
+        }
+    }
+}
+
+void inkling2::publish_logits(ggml_cgraph * g, ggml_tensor * logits, axera_cmm & src, int T, int first_row) {
+    GGML_ASSERT(logits && logits->type == GGML_TYPE_F32 && logits->ne[0] == VOCAB);
+    const int n_out = (int) logits->ne[1];
+    if (n_out == 0) return;
+    src->invalidate(src->vir, (size_t) T * VOCAB * sizeof(float));
+    const float * s = (const float *) src->vir;
+    ggml_tensor * out_ids = names.find("out_ids");
+    // T is this page's rows; the batch has batch_rows rows (a batch runs as several page/MoE groups)
+    if (!out_ids || out_ids->type != GGML_TYPE_I32 || out_ids->ne[0] != n_out || n_out >= batch_rows) {
+        out_ids = nullptr;
+        for (int i = 0; i < g->n_nodes; ++i) {
+            ggml_tensor * n = g->nodes[i];
+            if (n->op == GGML_OP_GET_ROWS && n->src[1] && n->src[1]->type == GGML_TYPE_I32 &&
+                n->src[1]->ne[0] == n_out && n->src[0]->ne[1] == batch_rows) {
+                out_ids = n->src[1];
+            }
+        }
+        if (n_out >= batch_rows) out_ids = nullptr;
+    }
+    GGML_ASSERT(out_ids || n_out == batch_rows);
+    auto * dctx = ggml_backend_buffer_is_axera(logits->buffer)
+                      ? (ggml_backend_axera_buffer_context *) logits->buffer->context : nullptr;
+    for (int r = 0; r < n_out; ++r) {
+        const int row = out_ids ? ((const int32_t *) out_ids->data)[r] : r;
+        if (row < first_row || row >= first_row + T) continue;
+        float * o = (float *) ((char *) logits->data + (size_t) r * logits->nb[1]);
+        memcpy(o, s + (size_t) (row - first_row) * VOCAB, VOCAB * sizeof(float));
         if (dctx) {
             dctx->flush(o, VOCAB * sizeof(float));
             dctx->clean_p     = o;
@@ -850,10 +1614,10 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
     // not llama.cpp's cells (its sliding-window cache wraps them), say where the batch continues.
     llm_positions(inp_pos, T, pbuf);
     const int64_t c0 = pbuf[0];
-    if (n_past + T > C) {
+    if (n_past + T > CTX) {
         // the kernels keep C = 2048 cells; a longer context needs a bigger build (the adapter cannot see a shift)
         GGML_LOG_ERROR("%s: context would reach %lld cells, the kernels hold %d\n", tag.c_str(),
-                       (long long) (n_past + T), C);
+                       (long long) (n_past + T), CTX);
         return GGML_STATUS_FAILED;
     }
     if (c0 != n_past) {
@@ -885,6 +1649,10 @@ ggml_status inkling2::compute(ggml_cgraph * g) {
     // them and a one-token generation batch gets the last one.
     tm_pre.stop();
     batch_rows = T;
+    if (layered) {
+        return run_layered((const uint16_t *) xb.data(), pbuf.data(), T, g, logits)
+                   ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
     int c = 0;
     for (; T - c >= WP; c += WP) {
         if (!run_prefill((const uint16_t *) (xb.data() + (size_t) c * H),

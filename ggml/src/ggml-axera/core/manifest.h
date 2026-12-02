@@ -59,6 +59,24 @@ struct kernel_desc {
     std::vector<pack_member>      members;
 };
 
+// Optional per-role prefill schedule.  Absence keeps the fused whole-model path.
+struct layered_desc {
+    bool                     present = false;
+    int                      version = 1;
+    int                      page_rows = 0;
+    std::string              attn_front;
+    std::string              attn_post;
+    std::vector<std::string> moe;
+    std::vector<int>         moe_rows;
+    std::string              head;
+    int                      slots = 0;
+    int                      layers = 0;
+    int                      loop_start_app = 6;
+    int                      loop_end_app = 42;
+    int                      loop_period = 12;
+    int                      loop_passes = 3;
+};
+
 // NPU calls run with AX_ENGINE_RunSync by default. GGML_AXERA_ASYNC=1 sends them through the runtime's asynchronous
 // Task-ID API (AX_ENGINE_RunAsync / WaitAsync, SDK >= V0.6.0); GGML_AXERA_SYNC=1 forces synchronous calls. A runtime
 // without the API, or a kernel the runtime refuses to run asynchronously, runs synchronously (one warning).
@@ -113,6 +131,7 @@ struct manifest {
     int         phases  = 4;  // prefill weight-bank groups (Qwen3: 4 by default, 2 for the 8B bank)
     std::map<std::string, std::map<std::string, param_desc>> params;  // layer kind -> parameter -> description
     std::map<std::string, kernel_desc>                       kernels;  // role -> description
+    layered_desc                                             layered;
 
     // the role's kernel (loaded at the runtime's start); aborts if the manifest has no such role
     kernel & get(const std::string & role) const;

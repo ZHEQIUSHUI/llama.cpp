@@ -635,6 +635,51 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
         }
         m->kernels[role] = std::move(d);
     }
+    if (j.contains("layered")) {
+        const auto & l = j.at("layered");
+        layered_desc & d = m->layered;
+        d.present       = true;
+        d.version       = l.value("version", 1);
+        d.page_rows     = l.at("page_rows").get<int>();
+        d.attn_front    = l.at("attn_front").get<std::string>();
+        d.attn_post     = l.at("attn_post").get<std::string>();
+        d.moe           = l.at("moe").get<std::vector<std::string>>();
+        d.moe_rows      = l.at("moe_rows").get<std::vector<int>>();
+        d.head          = l.at("head").get<std::string>();
+        d.slots         = l.at("slots").get<int>();
+        d.layers        = l.at("layers").get<int>();
+        if (l.contains("loop")) {
+            const auto & lp = l.at("loop");
+            d.loop_start_app = lp.value("start_app", d.loop_start_app);
+            d.loop_end_app   = lp.value("end_app", d.loop_end_app);
+            d.loop_period    = lp.value("period", d.loop_period);
+            d.loop_passes    = lp.value("passes", d.loop_passes);
+        }
+        if (d.version != 1) {
+            GGML_ABORT("axera: %s/manifest.json: layered version %d, this backend reads version 1\n", dir.c_str(),
+                       d.version);
+        }
+        if (d.moe.empty() || d.moe.size() != d.moe_rows.size()) {
+            GGML_ABORT("axera: %s/manifest.json: layered moe and moe_rows must be non-empty and equal length\n",
+                       dir.c_str());
+        }
+        for (size_t i = 0; i < d.moe.size(); ++i) {
+            if (d.moe_rows[i] <= 0 || d.moe_rows[i] % d.page_rows != 0) {
+                GGML_ABORT("axera: %s/manifest.json: layered moe row count %d is not a page multiple\n", dir.c_str(),
+                           d.moe_rows[i]);
+            }
+        }
+        const std::vector<std::string> roles = [&] {
+            std::vector<std::string> v = { d.attn_front, d.attn_post, d.head };
+            v.insert(v.end(), d.moe.begin(), d.moe.end());
+            return v;
+        }();
+        for (const std::string & role : roles) {
+            if (!m->kernels.count(role)) {
+                GGML_ABORT("axera: %s/manifest.json: layered role %s is not in kernels\n", dir.c_str(), role.c_str());
+            }
+        }
+    }
     const int64_t t0 = ggml_time_us();
     // The handles are created on a few threads: one after another the 35B's 29 kernels take 5.9 s, on 8 threads 1.6 s.
     // AXERA_KERNEL_LOAD_THREADS=1 goes back to one at a time.
