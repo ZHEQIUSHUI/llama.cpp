@@ -1,0 +1,59 @@
+// Axera NPU backend: Qwen3.8-Flash-Next's host-side sequence state transitions.
+//
+// The decode and prefill kernels keep their mutable state in six CMM tensors:
+// qsa_cache/qsa_raw/qsa_pooled/gdn_state/gdn_conv/ple_state.  This file has no
+// Axera dependency so the reset and prefill-to-decode copy can be tested on
+// x86 with plain malloc'ed buffers.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+
+namespace axera {
+namespace qwen4exp_state {
+
+struct extent {
+    std::string name;
+    int         layers    = 0;
+    size_t      pre_bytes = 0;
+    size_t      dec_bytes = 0;
+};
+
+struct range_ops {
+    std::function<void(void *, size_t)> invalidate;
+    std::function<void(void *, size_t)> flush;
+};
+
+// The number of layer rows in one state tensor; 0 for an unknown name.
+int layers(const std::string & name);
+
+// memset to zero followed by a cache flush.
+void reset(void * p, size_t bytes, const range_ops & ops);
+
+// Copy every layer a fresh prefill page wrote into the decode state.  The copy
+// is min(prefill layer bytes, decode layer bytes); a decode layer wider than the
+// prefill layer gets a zeroed tail, so the result does not depend on the previous
+// sequence having been decoded or on how a partial layer was left before.
+void copy_prefill_to_decode(const extent & e, void * pre, void * dec, bool invalidate_prefill,
+                            const range_ops & ops);
+
+struct decode_scalars {
+    int32_t prefix         = 0;
+    int32_t kv_length      = 0;
+    int32_t query_count    = 0;
+    int32_t cache_location[2] = { 0, 0 };
+    int32_t cos_block_base = 0;
+};
+
+// The scalar decode inputs for a batch of T cells at c0.
+decode_scalars scalars(int64_t c0, int T);
+
+// GDN's prior-state scale: a fresh prefill page does not read an old state.
+float state_active(int64_t c0);
+
+uint64_t fnv1a(const void * p, size_t bytes);
+
+}  // namespace qwen4exp_state
+}  // namespace axera

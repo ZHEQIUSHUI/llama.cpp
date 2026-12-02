@@ -23,6 +23,7 @@
 #include "../../ops/llm.h"
 #include "../../ops/ops.h"
 #include "qwen4exp_layers.h"
+#include "qwen4exp_state.h"
 
 #include "ggml-impl.h"
 
@@ -41,6 +42,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -59,13 +61,6 @@ constexpr int ROTARY = 32;
 constexpr int INDEX_HEADS = 16;
 constexpr int INDEX_ROW = 160;
 constexpr size_t FLUSH_CHUNK = 512u << 20;
-
-// Per-tensor layer counts, used to copy the first prefill page into a decode
-// cache whose per-layer extent may be much larger (256K).
-const std::map<std::string, int> state_layers = {
-    { "qsa_cache", 12 }, { "qsa_raw", 12 }, { "qsa_pooled", 12 },
-    { "gdn_state", 36 }, { "gdn_conv", 36 }, { "ple_state", 1 },
-};
 
 const std::set<std::string> state_names = {
     "qsa_cache", "qsa_raw", "qsa_pooled", "gdn_state", "gdn_conv", "ple_state",
@@ -139,11 +134,6 @@ static void invalidate_range(const axera_cmm & c, void * p, size_t n) {
     }
 }
 
-static void zero_state(const axera_cmm & c, size_t n) {
-    memset(c->vir, 0, n);
-    flush_range(c, c->vir, n);
-}
-
 static std::string asset_path(const manifest & m, const char * name) {
     const std::string a = m.dir + "/" + name;
     struct stat st;
@@ -214,6 +204,8 @@ class qwen4exp final : public model {
     int64_t              cell = 0;
     std::vector<ggml_bf16_t> xb, pleb;
     bool                 ple_pages_queued = false;
+    uint64_t             sequence_id = 0;
+    bool                 sequence_decode_dumped = false;
 
     void init(const std::map<std::string, ggml_tensor *> & t);
     void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen);
@@ -229,6 +221,7 @@ class qwen4exp final : public model {
     void run(const kernel & k, bool is_pre);
     void run_layered_call(const qwen4exp_layers::call & c, int res_in, int res_out);
     void run_layered_prefill(int64_t c0, int T);
+    void dump_sequence_decode_state(int64_t c0);
     void publish(const axera_cmm & out, int out_row, ggml_tensor * logits, int graph_row, int64_t cell);
 };
 
@@ -464,29 +457,34 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
 }
 
 void qwen4exp::reset_state() {
-    for (auto & [n, c] : state_dec) zero_state(c, state_dec_b[n]);
-    for (auto & [n, c] : state_pre) zero_state(c, state_pre_b[n]);
+    auto reset_one = [](const axera_cmm & c, size_t bytes) {
+        const qwen4exp_state::range_ops ops = {
+            [&c](void * p, size_t n) { invalidate_range(c, p, n); },
+            [&c](void * p, size_t n) { flush_range(c, p, n); },
+        };
+        qwen4exp_state::reset(c->vir, bytes, ops);
+    };
+    for (auto & [n, c] : state_dec) reset_one(c, state_dec_b[n]);
+    for (auto & [n, c] : state_pre) reset_one(c, state_pre_b[n]);
     tok_hist.clear();
     cell = 0;
 }
 
 void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
     for (const auto & [n, c] : state_pre) {
-        if (invalidate_prefill) {
-            invalidate_range(c, c->vir, state_pre_b[n]);
-        }
         auto it = state_dec.find(n);
         if (it == state_dec.end()) {
             GGML_ABORT("axera qwen4exp: decode state has no %s\n", n.c_str());
         }
-        const int    layers = state_layers.at(n);
-        const size_t pb     = state_pre_b[n] / (size_t) layers;
-        const size_t db     = state_dec_b[n] / (size_t) layers;
-        GGML_ASSERT(pb * (size_t) layers == state_pre_b[n] && db * (size_t) layers == state_dec_b[n]);
-        const size_t k = std::min(pb, db);
-        for (int l = 0; l < layers; ++l) {
-            memcpy((char *) it->second->vir + (size_t) l * db, (const char *) c->vir + (size_t) l * pb, k);
-            flush_range(it->second, (char *) it->second->vir + (size_t) l * db, k);
+        const qwen4exp_state::range_ops ops = {
+            [&c](void * p, size_t n) { invalidate_range(c, p, n); },
+            [&it](void * p, size_t n) { flush_range(it->second, p, n); },
+        };
+        const qwen4exp_state::extent e = { n, qwen4exp_state::layers(n), state_pre_b[n], state_dec_b[n] };
+        try {
+            qwen4exp_state::copy_prefill_to_decode(e, c->vir, it->second->vir, invalidate_prefill, ops);
+        } catch (const std::invalid_argument & err) {
+            GGML_ABORT("axera qwen4exp: %s\n", err.what());
         }
     }
 }
@@ -654,7 +652,7 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T) {
             flush_range(it->second, it->second->vir, sizeof(v));
         }
     };
-    const float active = c0 == 0 ? 0.0f : 1.0f;
+    const float active = qwen4exp_state::state_active(c0);
     if (dyn_pre.count("state_active")) {
         memcpy(dyn_pre.at("state_active")->vir, &active, sizeof(active));
         flush_range(dyn_pre.at("state_active"), dyn_pre.at("state_active")->vir, sizeof(active));
@@ -809,17 +807,17 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
         flush_range(dc.at("ple_embd"), dc.at("ple_embd")->vir, pb_n);
     }
 
-    const int32_t prefix = (int32_t) c0;
-    const int32_t kvlen  = (int32_t) (c0 + T);
-    const int32_t qcount = (int32_t) T;
-    const int32_t loc[2] = { (int32_t) (c0 / PAGE), (int32_t) (c0 % PAGE) };
-    const int32_t cbb = (int32_t) (c0 / 4);
+    const qwen4exp_state::decode_scalars scalars = qwen4exp_state::scalars(c0, T);
+    const int32_t prefix = scalars.prefix;
+    const int32_t kvlen  = scalars.kv_length;
+    const int32_t qcount = scalars.query_count;
+    const int32_t cbb    = scalars.cos_block_base;
     const int32_t valid = (int32_t) T;
     memcpy(dc.at("positions")->vir, positions, (size_t) T * sizeof(int32_t));
     memcpy(dc.at("prefix")->vir, &prefix, sizeof(prefix));
     memcpy(dc.at("kv_length")->vir, &kvlen, sizeof(kvlen));
     memcpy(dc.at("query_count")->vir, &qcount, sizeof(qcount));
-    memcpy(dc.at("cache_location")->vir, loc, sizeof(loc));
+    memcpy(dc.at("cache_location")->vir, scalars.cache_location, sizeof(scalars.cache_location));
     memcpy(dc.at("cos_block_base")->vir, &cbb, sizeof(cbb));
     if (is_pre && dc.count("valid_tokens")) {
         memcpy(dc.at("valid_tokens")->vir, &valid, sizeof(valid));
@@ -913,6 +911,82 @@ void qwen4exp::publish(const axera_cmm & out, int src_row, ggml_tensor * logits,
     }
 }
 
+void qwen4exp::dump_sequence_decode_state(int64_t c0) {
+    const char * dir = std::getenv("GGML_AXERA_Q38FN_STATE_HASH_DIR");
+    if (!dir) {
+        return;
+    }
+    if (mkdir(dir, 0777) != 0 && errno != EEXIST) {
+        GGML_LOG_WARN("axera qwen4exp: cannot make state hash directory %s: %s\n", dir, strerror(errno));
+        return;
+    }
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/sequence_%04llu_cell_%06lld.txt", dir,
+             (unsigned long long) sequence_id, (long long) c0);
+    FILE * f = std::fopen(path, "w");
+    if (!f) {
+        GGML_LOG_WARN("axera qwen4exp: cannot write state hash file %s: %s\n", path, strerror(errno));
+        return;
+    }
+
+    auto dump_map = [&](const char * side, std::map<std::string, axera_cmm> & m, const std::map<std::string, size_t> & b) {
+        for (auto & [n, c] : m) {
+            const size_t bytes = b.at(n);
+            if (!c->nc) {
+                c->invalidate(c->vir, bytes);
+            }
+            fprintf(f, "%s/%s bytes=%zu hash=%016llx\n", side, n.c_str(), bytes,
+                    (unsigned long long) qwen4exp_state::fnv1a(c->vir, bytes));
+        }
+    };
+    dump_map("pre", state_pre, state_pre_b);
+    dump_map("dec", state_dec, state_dec_b);
+    dump_map("pre_dyn", dyn_pre, dyn_pre_b);
+    dump_map("dec_dyn", dyn_dec, dyn_dec_b);
+
+    auto scalar = [](std::map<std::string, axera_cmm> & m, const std::map<std::string, size_t> & b,
+                     const char * name, size_t element = 0) -> long long {
+        auto it = m.find(name);
+        if (it == m.end() || b.at(name) < (element + 1) * sizeof(int32_t)) {
+            return -1;
+        }
+        if (!it->second->nc) {
+            it->second->invalidate(it->second->vir, b.at(name));
+        }
+        return ((const int32_t *) it->second->vir)[element];
+    };
+    const float active = [&]() -> float {
+        auto it = dyn_pre.find("state_active");
+        if (it == dyn_pre.end() || dyn_pre_b.at("state_active") < sizeof(float)) {
+            return -1.0f;
+        }
+        if (!it->second->nc) {
+            it->second->invalidate(it->second->vir, dyn_pre_b.at("state_active"));
+        }
+        float v;
+        memcpy(&v, it->second->vir, sizeof(v));
+        return v;
+    }();
+    fprintf(f, "host sequence=%llu first_decode_cell=%lld cell=%lld tok_hist=%zu tokens_hash=%016llx\n",
+            (unsigned long long) sequence_id, (long long) c0, (long long) cell, tok_hist.size(),
+            (unsigned long long) qwen4exp_state::fnv1a(tok_hist.data(), tok_hist.size() * sizeof(tok_hist[0])));
+    fprintf(f, "pre prefix=%lld kv_length=%lld query_count=%lld cache_location=%lld,%lld cos_block_base=%lld "
+               "valid_tokens=%lld state_active=%.9g\n",
+            scalar(dyn_pre, dyn_pre_b, "prefix"), scalar(dyn_pre, dyn_pre_b, "kv_length"),
+            scalar(dyn_pre, dyn_pre_b, "query_count"), scalar(dyn_pre, dyn_pre_b, "cache_location", 0),
+            scalar(dyn_pre, dyn_pre_b, "cache_location", 1), scalar(dyn_pre, dyn_pre_b, "cos_block_base"),
+            scalar(dyn_pre, dyn_pre_b, "valid_tokens"), active);
+    fprintf(f, "dec prefix=%lld kv_length=%lld query_count=%lld cache_location=%lld,%lld cos_block_base=%lld "
+               "valid_tokens=%lld\n",
+            scalar(dyn_dec, dyn_dec_b, "prefix"), scalar(dyn_dec, dyn_dec_b, "kv_length"),
+            scalar(dyn_dec, dyn_dec_b, "query_count"), scalar(dyn_dec, dyn_dec_b, "cache_location", 0),
+            scalar(dyn_dec, dyn_dec_b, "cache_location", 1), scalar(dyn_dec, dyn_dec_b, "cos_block_base"),
+            scalar(dyn_dec, dyn_dec_b, "valid_tokens"));
+    std::fclose(f);
+    GGML_LOG_INFO("axera qwen4exp: sequence %llu state hashes before first decode at cell %lld: %s\n",
+                  (unsigned long long) sequence_id, (long long) c0, path);
+}
+
 ggml_status qwen4exp::compute(ggml_cgraph * g) {
     const auto & t = names.of(g);
     ggml_tensor * logits = names.find("result_output");
@@ -969,6 +1043,8 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     }
     if (c0 == 0) {
         reset_state();
+        ++sequence_id;
+        sequence_decode_dumped = false;
     } else if ((int64_t) tok_hist.size() != c0 || cell != c0) {
         GGML_LOG_ERROR("axera qwen4exp: batch starts at %lld, state is at %lld with %zu tokens; replay is unsupported\n",
                        (long long) c0, (long long) cell, tok_hist.size());
@@ -1020,6 +1096,10 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         one_pos[0] = pos[r];
         // The decode call consumes row r of the already gathered batches.
         fill_dynamic(false, pos[r], 1, one_pos.data(), false, r);
+        if (!sequence_decode_dumped) {
+            dump_sequence_decode_state(pos[r]);
+            sequence_decode_dumped = true;
+        }
         axera_timer td("qwen4exp decode1");
         run(*dec, false);
         td.stop();
