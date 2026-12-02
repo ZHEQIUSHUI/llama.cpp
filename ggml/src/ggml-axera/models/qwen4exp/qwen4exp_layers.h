@@ -1,8 +1,9 @@
-// Axera NPU backend: Qwen3.8-Flash-Next's host-scheduled layered prefill plan.
+// Axera NPU backend: Qwen3.8-Flash-Next's host-scheduled layered plans.
 //
-// The manifest's top-level prefill_layers object is the contract between the
-// four one-layer kernels and this adapter.  This file contains only the plan
-// and residual ping-pong; tests can use it without the Axera runtime.
+// The manifest's top-level prefill_layers and decode_layers objects are the
+// contracts between the one-layer kernels and this adapter.  This file
+// contains only the plans and residual ping-pong; tests can use it without the
+// Axera runtime.
 #pragma once
 
 #include <cstddef>
@@ -35,6 +36,7 @@ struct call {
 
 struct plan {
     int                                   version = 0;
+    bool                                  decode  = false;
     int                                   rows    = 0;
     int                                   cores   = 0;
     std::string                           residual_dtype;
@@ -55,9 +57,12 @@ struct visit {
     bool         residual  = false;
 };
 
-// Parse and fully validate a manifest.json.  Throws std::invalid_argument with
-// the offending field when prefill_layers is present but incomplete.
-plan parse(const std::string & manifest_json);
+// Parse and fully validate one manifest.json section.  Throws
+// std::invalid_argument with the offending field when the section is present
+// but incomplete.  parse_prefill requires prefill_layers; parse_decode
+// requires decode_layers.
+plan parse_prefill(const std::string & manifest_json);
+plan parse_decode(const std::string & manifest_json);
 
 // The host exchange order derived from the validated call list.
 std::vector<visit> execution_path(const plan & p);
