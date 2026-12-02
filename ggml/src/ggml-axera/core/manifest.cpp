@@ -1,6 +1,7 @@
 // Axera NPU backend core: the kernel directory's manifest.json and its kernels
 
 #include "manifest.h"
+#include <ax_engine_advanced_api.h>
 
 #include <atomic>
 #include <thread>
@@ -272,6 +273,17 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
     io.nInputSize  = (uint32_t) in.size();
     io.pOutputs    = out.data();
     io.nOutputSize = (uint32_t) out.size();
+    // Some graphs write a state output in place (one CMM buffer is bound to an input and an output).  The runtime
+    // rejects physical overlaps unless the caller opts in with AX_ENGINE_IO_FLAG_ALLOW_INPLACE (u64Reserved[0] bit 0).
+    for (const auto & o : out) {
+        for (const auto & i : in) {
+            if (o.phyAddr != 0 && o.phyAddr == i.phyAddr) {
+                io.u64Reserved[0] |= 1u;
+                goto inplace_checked;
+            }
+        }
+    }
+inplace_checked:
     // debug: GGML_AXERA_DUMP_ROLE=<role> GGML_AXERA_DUMP_DIR=<dir>: the role's first call's inputs as <dir>/<input>.bin,
     // then exit before running it (to replay it alone)
     static const char * dump_role = getenv("GGML_AXERA_DUMP_ROLE");
@@ -431,7 +443,10 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
     }
     if (!done) {
         axera_timer trun("kernel: RunSync");
-        const int   ret = AX_ENGINE_RunSync(handle, &io);
+        // GGML_AXERA_RUN_TIMEOUT_MS: per-call task timeout (RunSyncEx) instead of the runtime default (30 s);
+        // tells a slow first call from a hang when a new kernel is brought up
+        static const long run_to = getenv("GGML_AXERA_RUN_TIMEOUT_MS") ? atol(getenv("GGML_AXERA_RUN_TIMEOUT_MS")) : 0;
+        const int   ret = run_to > 0 ? AX_ENGINE_RunSyncEx(handle, &io, (AX_U32) run_to) : AX_ENGINE_RunSync(handle, &io);
         trun.stop();
         if (ret != 0) {
             npu_fail(*this, in, out, ret, "RunSync", what);

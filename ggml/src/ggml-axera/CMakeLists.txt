@@ -42,11 +42,13 @@ ggml_add_backend_library(ggml-axera
                          models/voxcpm2/vox_acoustic.cpp
                          models/qwen35_vit/qwen35_vit.cpp
                          models/qwen35_vit/qwen35_vit_full.cpp
+                         models/inkling2/inkling2_vit_full.cpp
                          models/q3vl30/q3vl30_vit_full.cpp
                          models/lightnav/lightnav.cpp
                          models/lightnav/lightnav_vit_full.cpp
                          models/qwen3vl4b/qwen3vl4b.cpp
                          models/qwen3vl4b/qwen3vl4b_vit_full.cpp
+                         models/inkling2/inkling2.cpp
                          ggml-axera-buffer.cpp
                         )
 
