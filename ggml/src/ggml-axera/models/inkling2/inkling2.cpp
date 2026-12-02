@@ -1320,6 +1320,7 @@ void inkling2::commit_attn(int app, int64_t cell0, int rows) {
     const bool full  = ai.full;
     const int  slot  = ai.slot;
     const int  cells = full ? CTX : CL;
+    const int  kvi   = sched::kv_index(app);  // the bank's own slot order (40 local / 8 global), not the conv slot
     axera_cmm & kb = full ? kvk_g : kvk_l;
     axera_cmm & vb = full ? kvv_g : kvv_l;
 
@@ -1339,7 +1340,7 @@ void inkling2::commit_attn(int app, int64_t cell0, int rows) {
         const int64_t cell = (cell0 + t) % cells;
         for (int h = 0; h < NKV; ++h) {
             const size_t so = head_major ? ((size_t) h * WP + t) * HD : ((size_t) t * NKV + h) * HD;
-            const size_t doff = ((size_t) slot * cells + cell) * KVCH + (size_t) h * HD;
+            const size_t doff = ((size_t) kvi * cells + cell) * KVCH + (size_t) h * HD;
             memcpy(dk_ + doff, sk + so, (size_t) HD * sizeof(ggml_bf16_t));
             memcpy(dv_ + doff, sv + so, (size_t) HD * sizeof(ggml_bf16_t));
         }
@@ -1349,7 +1350,7 @@ void inkling2::commit_attn(int app, int64_t cell0, int rows) {
     int done = 0;
     while (done < rows) {
         const int run = (int) std::min<int64_t>(rows - done, cells - c0);
-        const size_t off = ((size_t) slot * cells + c0) * KVCH * sizeof(ggml_bf16_t);
+        const size_t off = ((size_t) kvi * cells + c0) * KVCH * sizeof(ggml_bf16_t);
         const size_t n   = (size_t) run * KVCH * sizeof(ggml_bf16_t);
         kb->flush((char *) kb->vir + off, n);
         vb->flush((char *) vb->vir + off, n);
@@ -1402,6 +1403,16 @@ bool inkling2::run_layered_group(const uint16_t * x, const int32_t * pos, int g0
     lblock_count = 0;
     lpre_count = 0;
     lprev_count = 0;
+    // ink_attn derives the message from prev_hidden / prev_blocks on every app, also before the first snapshot
+    // (apps 0..17): they must read zeros there, not the previous group's app-29 snapshot.
+    for (axera_cmm * c : { &lprev_hidden, &lpre_hidden }) {
+        memset((*c)->vir, 0, (size_t) pages * page_bytes);
+        (*c)->flush((*c)->vir, (size_t) pages * page_bytes);
+    }
+    for (axera_cmm * c : { &lprev_blocks, &lpre_blocks }) {
+        memset((*c)->vir, 0, (size_t) pages * page_span);
+        (*c)->flush((*c)->vir, (size_t) pages * page_span);
+    }
 
     for (int app = 0; app < SLOTS; ++app) {
         const sched::app_info ai = sched::get_app(app);

@@ -78,6 +78,17 @@ inline app_info get_app(int app) {
     return a;
 }
 
+// An app's slot in its KV bank: the kernels index the local (40-slot) and global (8-slot) banks by the app's
+// rank among the apps of the same kind, in app order (LOCAL_INDEX / GLOBAL_INDEX of the kernel sources).
+inline int kv_index(int app) {
+    const bool full = is_full(MODULES[app]);
+    int n = 0;
+    for (int a = 0; a < app; ++a) {
+        if (is_full(MODULES[a]) == full) ++n;
+    }
+    return n;
+}
+
 // The position held by history cell j before a call at `base` (-1: empty).  Global layers keep
 // position j in cell j; local layers keep a ring of CL cells, cell j holding the newest position
 // p < base with p % CL == j.
