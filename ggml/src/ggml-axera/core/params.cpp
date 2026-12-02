@@ -338,7 +338,7 @@ const axera_cmm & params::pack(const std::map<std::string, ggml_tensor *> & t, c
             std::call_once(once, [] { GGML_LOG_INFO("axera: no output head in the graph: the group's head members left zero\n"); });
             continue;
         }
-        GGML_ASSERT(src.pVirAddr && (mb.bytes > UINT32_MAX ? src.nSize == 0 : src.nSize == mb.bytes) &&
+        GGML_ASSERT(src.pVirAddr && axera_io_size(src) == mb.bytes &&
                    mb.offset + mb.bytes <= b->size);
         char *       dst = (char *) b->vir + mb.offset;
         const char * sp  = (const char *) src.pVirAddr;
@@ -400,7 +400,7 @@ std::vector<const axera_cmm *> params::pack_all(const std::map<std::string, ggml
                     std::call_once(once, [] { GGML_LOG_INFO("axera: no output head in the graph: the group's head members left zero\n"); });
                     continue;
                 }
-                GGML_ASSERT(src.pVirAddr && (mb.bytes > UINT32_MAX ? src.nSize == 0 : src.nSize == mb.bytes) &&
+                GGML_ASSERT(src.pVirAddr && axera_io_size(src) == mb.bytes &&
                    mb.offset + mb.bytes <= b->size);
                 char *       dst = (char *) b->vir + mb.offset;
                 const char * sp  = (const char *) src.pVirAddr;
