@@ -869,7 +869,8 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre) {
         put(dc.at("q_cos"), q_bf16, (size_t) r, rope_cos + (size_t) a * ROTARY);
         put(dc.at("q_sin"), q_bf16, (size_t) r, rope_sin + (size_t) a * ROTARY);
     }
-    const int64_t base = p / 4;
+    // dec_qsa (layered T=1 decode) rewrites the last completed pooled block: its window starts one block earlier.
+    const int64_t base = (!is_pre && layered_dec) ? std::max<int64_t>(p / 4 - 1, 0) : p / 4;
     for (int r = 0; r < pooled; ++r) {
         int64_t a = 4 * (base + r);
         a = std::min<int64_t>(a, context - 1);
@@ -904,7 +905,7 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
     const int32_t prefix = scalars.prefix;
     const int32_t kvlen  = scalars.kv_length;
     const int32_t qcount = scalars.query_count;
-    const int32_t cbb    = scalars.cos_block_base;
+    const int32_t cbb    = (!is_pre && layered_dec) ? std::max<int32_t>(scalars.cos_block_base - 1, 0) : scalars.cos_block_base;
     const int32_t valid = (int32_t) T;
     memcpy(dc.at("positions")->vir, positions, (size_t) T * sizeof(int32_t));
     memcpy(dc.at("prefix")->vir, &prefix, sizeof(prefix));
