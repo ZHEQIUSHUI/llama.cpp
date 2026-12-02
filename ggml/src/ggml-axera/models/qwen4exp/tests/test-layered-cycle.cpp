@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -71,10 +72,29 @@ static void copy_states(std::map<std::string, state_buffer> & states, bool inval
     }
 }
 
+static void copy_states_reverse(std::map<std::string, state_buffer> & states, bool invalidate_decode,
+                                int & invalidates, int & flushes) {
+    const range_ops ops = {
+        [&](void *, size_t) { ++invalidates; },
+        [&](void *, size_t) { ++flushes; },
+    };
+    for (auto & [name, s] : states) {
+        copy_decode_to_prefill(s.e, s.dec.data(), s.pre.data(), invalidate_decode, ops);
+    }
+}
+
 static std::map<std::string, std::vector<uint8_t>> snapshot(const std::map<std::string, state_buffer> & states) {
     std::map<std::string, std::vector<uint8_t>> out;
     for (const auto & [name, s] : states) {
         out.emplace(name, s.dec);
+    }
+    return out;
+}
+
+static std::map<std::string, std::vector<uint8_t>> snapshot_pre(const std::map<std::string, state_buffer> & states) {
+    std::map<std::string, std::vector<uint8_t>> out;
+    for (const auto & [name, s] : states) {
+        out.emplace(name, s.pre);
     }
     return out;
 }
@@ -91,6 +111,29 @@ static void expect(bool ok, const char * what) {
     if (!ok) {
         throw std::runtime_error(what);
     }
+}
+
+static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> want) {
+    const std::vector<batch_part> got = plan_batch(c0, rows);
+    if (got.size() != want.size()) {
+        throw std::runtime_error("batch split length is wrong for " + std::to_string(c0) + "+" + std::to_string(rows));
+    }
+    int64_t sum = 0;
+    int64_t at  = c0;
+    auto expected = want.begin();
+    for (const batch_part & part : got) {
+        expect(part.kind == expected->kind && part.start == expected->start && part.rows == expected->rows,
+               "batch split part is wrong");
+        expect(part.start == at, "batch split is not contiguous");
+        expect(part.rows > 0, "batch split has an empty part");
+        if (part.kind == batch_part_kind::prefill) {
+            expect(part.rows == 256 && part.start % 256 == 0, "prefill part is not one aligned page");
+        }
+        sum += part.rows;
+        at  += part.rows;
+        ++expected;
+    }
+    expect(sum == rows && at == c0 + rows, "batch split does not cover the batch");
 }
 
 int main() {
@@ -117,6 +160,14 @@ int main() {
     fake_prefill(states);
     copy_states(states, true, invalidates, flushes);
     const auto first_before_decode = snapshot(states);
+
+    // Decode state copied back to prefill state must reproduce the same bytes.
+    for (auto & [name, s] : states) {
+        std::fill(s.pre.begin(), s.pre.end(), (uint8_t) 0x77);
+    }
+    copy_states_reverse(states, true, invalidates, flushes);
+    expect(snapshot_pre(states) == first_before_decode, "decode-to-prefill copy differs");
+
     const auto first_scalars       = scalars(256, 1);
     const std::vector<int32_t> first_history = { 11, 22, 33, 44 };
 
@@ -162,6 +213,46 @@ int main() {
                "partial copy left a stale decode tail");
     }
 
-    std::printf("ok: two sequences, %zu states, first-decode decode buffers byte-identical\n", states.size());
+    // The reverse transition uses the same min/zero-tail rule.
+    std::vector<uint8_t> rev_dec(12), rev_pre(24, 0xee);
+    for (size_t i = 0; i < rev_dec.size(); ++i) {
+        rev_dec[i] = (uint8_t) (0x40 + i);
+    }
+    const extent reverse_partial = { "reverse-partial", 3, rev_pre.size(), rev_dec.size() };
+    copy_decode_to_prefill(reverse_partial, rev_dec.data(), rev_pre.data(), false, no_ops);
+    for (int l = 0; l < 3; ++l) {
+        expect(std::memcmp(rev_pre.data() + (size_t) l * 8, rev_dec.data() + (size_t) l * 4, 4) == 0,
+               "reverse partial copy lost the decode bytes");
+        expect(std::all_of(rev_pre.begin() + (size_t) l * 8 + 4, rev_pre.begin() + (size_t) l * 8 + 8,
+                           [](uint8_t v) { return v == 0; }),
+               "reverse partial copy left a stale prefill tail");
+    }
+
+    check_parts(0, 256, { { batch_part_kind::prefill, 0, 256 } });
+    check_parts(0, 512, { { batch_part_kind::prefill, 0, 256 }, { batch_part_kind::prefill, 256, 256 } });
+    check_parts(256, 256, { { batch_part_kind::prefill, 256, 256 } });
+    check_parts(0, 300, { { batch_part_kind::prefill, 0, 256 }, { batch_part_kind::decode, 256, 44 } });
+    check_parts(300, 212, { { batch_part_kind::decode, 300, 212 } });
+    check_parts(300, 300, { { batch_part_kind::decode, 300, 300 } });
+    check_parts(256, 255, { { batch_part_kind::decode, 256, 255 } });
+    check_parts(100, 700, {
+        { batch_part_kind::decode, 100, 156 },
+        { batch_part_kind::prefill, 256, 256 },
+        { batch_part_kind::prefill, 512, 256 },
+        { batch_part_kind::decode, 768, 32 },
+    });
+    check_parts(257, 600, {
+        { batch_part_kind::decode, 257, 255 },
+        { batch_part_kind::prefill, 512, 256 },
+        { batch_part_kind::decode, 768, 89 },
+    });
+    check_parts(0, 1024, {
+        { batch_part_kind::prefill, 0, 256 },
+        { batch_part_kind::prefill, 256, 256 },
+        { batch_part_kind::prefill, 512, 256 },
+        { batch_part_kind::prefill, 768, 256 },
+    });
+
+    std::printf("ok: two sequences, %zu states, both copy directions, page-aligned batch splits\n", states.size());
     return 0;
 }

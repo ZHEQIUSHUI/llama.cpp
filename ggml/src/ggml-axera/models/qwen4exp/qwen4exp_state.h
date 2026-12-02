@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace axera {
 namespace qwen4exp_state {
@@ -38,6 +39,29 @@ void reset(void * p, size_t bytes, const range_ops & ops);
 // sequence having been decoded or on how a partial layer was left before.
 void copy_prefill_to_decode(const extent & e, void * pre, void * dec, bool invalidate_prefill,
                             const range_ops & ops);
+
+// The reverse transition: a batch may resume at a non-zero cell after a decode
+// tail, then cross a page boundary and use prefill again.  Copy the decode
+// state back into the prefill buffers using the same layer-wise min/zero-tail
+// rule.
+void copy_decode_to_prefill(const extent & e, void * dec, void * pre, bool invalidate_decode,
+                            const range_ops & ops);
+
+enum class batch_part_kind {
+    prefill,
+    decode,
+};
+
+struct batch_part {
+    batch_part_kind kind = batch_part_kind::decode;
+    int64_t         start = 0;
+    int             rows  = 0;
+};
+
+// Split one host batch into page-aligned 256-row prefill calls and the decode
+// rows needed to reach the next page boundary / consume the short tail.  The
+// result is fully determined by (c0, rows); it is independent of runtime state.
+std::vector<batch_part> plan_batch(int64_t c0, int rows);
 
 struct decode_scalars {
     int32_t prefix         = 0;

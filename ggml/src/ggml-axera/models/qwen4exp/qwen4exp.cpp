@@ -163,6 +163,12 @@ static void q8_row(const uint8_t * src, int64_t n, ggml_bf16_t * dst) {
 }
 
 class qwen4exp final : public model {
+    enum class state_side {
+        none,
+        prefill,
+        decode,
+    };
+
   public:
     explicit qwen4exp(const manifest & m) : man(m) {}
     ggml_status compute(ggml_cgraph * g) override;
@@ -216,6 +222,7 @@ class qwen4exp final : public model {
     bool                 ple_pages_queued = false;
     uint64_t             sequence_id = 0;
     bool                 sequence_decode_dumped = false;
+    state_side           state_owner = state_side::none;
 
     void init(const std::map<std::string, ggml_tensor *> & t);
     void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen);
@@ -224,6 +231,7 @@ class qwen4exp final : public model {
     void load_weights();
     void reset_state();
     void copy_prefill_to_decode(bool invalidate_prefill);
+    void copy_decode_to_prefill(bool invalidate_decode);
     void gather_ngram(const int32_t * tokens, int T, int64_t c0);
     void gather_token_rows(const int32_t * tokens, int T);
     void fill_rope(int64_t p, int n, int pooled, bool is_pre);
@@ -232,7 +240,7 @@ class qwen4exp final : public model {
     void run(const kernel & k, bool is_pre);
     void run_layered_call(const qwen4exp_layers::plan & p, layered_runtime & rt, bool decode,
                           const qwen4exp_layers::call & c, int res_in, int res_out);
-    void run_layered_prefill(int64_t c0, int T);
+    void run_layered_prefill(int64_t c0, int T, int64_t src_row);
     void run_layered_decode(int64_t c0, int src_row);
     void dump_sequence_decode_state(int64_t c0);
     void publish(const axera_cmm & out, int out_row, ggml_tensor * logits, int graph_row, int64_t cell);
@@ -500,6 +508,7 @@ void qwen4exp::reset_state() {
     for (auto & [n, c] : state_pre) reset_one(c, state_pre_b[n]);
     tok_hist.clear();
     cell = 0;
+    state_owner = state_side::none;
 }
 
 void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
@@ -515,6 +524,25 @@ void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
         const qwen4exp_state::extent e = { n, qwen4exp_state::layers(n), state_pre_b[n], state_dec_b[n] };
         try {
             qwen4exp_state::copy_prefill_to_decode(e, c->vir, it->second->vir, invalidate_prefill, ops);
+        } catch (const std::invalid_argument & err) {
+            GGML_ABORT("axera qwen4exp: %s\n", err.what());
+        }
+    }
+}
+
+void qwen4exp::copy_decode_to_prefill(bool invalidate_decode) {
+    for (const auto & [n, c] : state_dec) {
+        auto it = state_pre.find(n);
+        if (it == state_pre.end()) {
+            GGML_ABORT("axera qwen4exp: prefill state has no %s\n", n.c_str());
+        }
+        const qwen4exp_state::range_ops ops = {
+            [&c](void * p, size_t n) { invalidate_range(c, p, n); },
+            [&it](void * p, size_t n) { flush_range(it->second, p, n); },
+        };
+        const qwen4exp_state::extent e = { n, qwen4exp_state::layers(n), state_pre_b[n], state_dec_b[n] };
+        try {
+            qwen4exp_state::copy_decode_to_prefill(e, c->vir, it->second->vir, invalidate_decode, ops);
         } catch (const std::invalid_argument & err) {
             GGML_ABORT("axera qwen4exp: %s\n", err.what());
         }
@@ -692,7 +720,7 @@ void qwen4exp::run_layered_call(const qwen4exp_layers::plan & p, layered_runtime
     }
 }
 
-void qwen4exp::run_layered_prefill(int64_t c0, int T) {
+void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row) {
     if (T != PREFILL_ROWS) {
         GGML_ABORT("axera qwen4exp: layered prefill needs %d rows, got %d\n", PREFILL_ROWS, T);
     }
@@ -714,9 +742,10 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T) {
 
     float * seed = (float *) layered_rt.res[0]->vir;
     const size_t n = (size_t) layered_plan.rows * BRANCHES * HIDDEN;
-    GGML_ASSERT(xb.size() >= n);
+    GGML_ASSERT((size_t) src_row * BRANCHES * HIDDEN + n <= xb.size());
+    const ggml_bf16_t * src = xb.data() + (size_t) src_row * BRANCHES * HIDDEN;
     for (size_t i = 0; i < n; ++i) {
-        seed[i] = ggml_bf16_to_fp32(xb[i]);
+        seed[i] = ggml_bf16_to_fp32(src[i]);
     }
     flush_range(layered_rt.res[0], seed, n * sizeof(float));
 
@@ -1159,34 +1188,8 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         graph_to_out[out_rows[r]] = r;
     }
 
-    int64_t done = 0;
-    if (c0 == 0 && T >= PREFILL_ROWS) {
-        fill_dynamic(true, 0, PREFILL_ROWS, pos.data(), true);
-        axera_timer tf("qwen4exp prefill256");
-        if (layered) {
-            run_layered_prefill(0, PREFILL_ROWS);
-        } else {
-            run(*pre, true);
-        }
-        tf.stop();
-        if (dec || layered_dec) {
-            copy_prefill_to_decode(layered);
-        }
-        for (int r = 0; r < PREFILL_ROWS; ++r) {
-            if (graph_to_out[r] >= 0) {
-                publish(layered ? layered_rt.logits : out_pre, r, logits, graph_to_out[r], r);
-            }
-        }
-        cell = done = PREFILL_ROWS;
-    }
-    if (done < T && !dec && !layered_dec) {
-        GGML_LOG_ERROR("axera qwen4exp: the manifest has neither decode_layers nor a fused decode kernel for rows %lld..%d\n",
-                       (long long) done, T);
-        return GGML_STATUS_FAILED;
-    }
-
     std::vector<int32_t> one_pos(1);
-    for (int64_t r = done; r < T; ++r) {
+    auto decode_row = [&](int64_t r) {
         one_pos[0] = pos[r];
         // The decode call consumes row r of the already gathered batches.
         fill_dynamic(false, pos[r], 1, one_pos.data(), false, r);
@@ -1218,9 +1221,79 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             }
         }
         cell = pos[r] + 1;
+    };
+
+    if (layered) {
+        std::vector<qwen4exp_state::batch_part> parts;
+        try {
+            parts = qwen4exp_state::plan_batch(c0, T);
+        } catch (const std::invalid_argument & err) {
+            GGML_ABORT("axera qwen4exp: %s\n", err.what());
+        }
+        for (const qwen4exp_state::batch_part & part : parts) {
+            const int64_t off = part.start - c0;
+            if (part.kind == qwen4exp_state::batch_part_kind::prefill) {
+                if (state_owner == state_side::decode) {
+                    copy_decode_to_prefill(true);
+                }
+                state_owner = state_side::prefill;
+                fill_dynamic(true, part.start, part.rows, pos.data() + off, true, off);
+                axera_timer tf("qwen4exp prefill256");
+                run_layered_prefill(part.start, part.rows, off);
+                tf.stop();
+                for (int r = 0; r < part.rows; ++r) {
+                    if (graph_to_out[off + r] >= 0) {
+                        publish(layered_rt.logits, r, logits, graph_to_out[off + r], part.start + r);
+                    }
+                }
+                cell = part.start + part.rows;
+                continue;
+            }
+            if (!dec && !layered_dec) {
+                GGML_LOG_ERROR("axera qwen4exp: the manifest has neither decode_layers nor a fused decode kernel for rows %lld..%lld\n",
+                               (long long) part.start, (long long) (part.start + part.rows));
+                return GGML_STATUS_FAILED;
+            }
+            if (state_owner == state_side::prefill) {
+                copy_prefill_to_decode(true);
+            }
+            state_owner = state_side::decode;
+            for (int64_t r = off; r < off + part.rows; ++r) {
+                decode_row(r);
+            }
+        }
+    } else {
+        int64_t done = 0;
+        if (c0 == 0 && T >= PREFILL_ROWS) {
+            fill_dynamic(true, 0, PREFILL_ROWS, pos.data(), true);
+            axera_timer tf("qwen4exp prefill256");
+            run(*pre, true);
+            tf.stop();
+            if (dec) {
+                copy_prefill_to_decode(false);
+            }
+            for (int r = 0; r < PREFILL_ROWS; ++r) {
+                if (graph_to_out[r] >= 0) {
+                    publish(out_pre, r, logits, graph_to_out[r], r);
+                }
+            }
+            cell = done = PREFILL_ROWS;
+        }
+        if (done < T && !dec) {
+            GGML_LOG_ERROR("axera qwen4exp: the manifest has no fused decode kernel for rows %lld..%d\n",
+                           (long long) done, T);
+            return GGML_STATUS_FAILED;
+        }
+        for (int64_t r = done; r < T; ++r) {
+            decode_row(r);
+        }
     }
     const char * state_dir = std::getenv("GGML_AXERA_Q38FN_STATE_DIR");
     if (state_dir) {
+        if (state_owner == state_side::prefill && (dec || layered_dec)) {
+            copy_prefill_to_decode(false);
+            state_owner = state_side::decode;
+        }
         for (auto & [n, c] : state_dec) {
             const size_t bytes = state_dec_b[n];
             invalidate_range(c, c->vir, bytes);
