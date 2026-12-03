@@ -41,6 +41,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -243,7 +244,11 @@ class qwen4exp final : public model {
     void run(const kernel & k, bool is_pre);
     void run_layered_call(const qwen4exp_layers::plan & p, layered_runtime & rt, bool decode,
                           const qwen4exp_layers::call & c, int res_in, int res_out);
-    void run_layered_prefill(int64_t c0, int T, int64_t src_row, const int32_t * positions);
+    // need_head(page) / on_head(page): layer-first only; page counts 256-row pages from c0. With need_head set the
+    // head runs for exactly the pages it asks for and on_head is called right after each (one logits buffer).
+    void run_layered_prefill(int64_t c0, int T, int64_t src_row, const int32_t * positions,
+                             const std::function<bool(int)> & need_head = {},
+                             const std::function<void(int)> & on_head = {});
     void run_layered_decode(int64_t c0, int src_row);
     void dump_sequence_decode_state(int64_t c0);
     void publish(const axera_cmm & out, int out_row, ggml_tensor * logits, int graph_row, int64_t cell);
@@ -924,7 +929,9 @@ void qwen4exp::run_layered_call(const qwen4exp_layers::plan & p, layered_runtime
     }
 }
 
-void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int32_t * positions) {
+void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int32_t * positions,
+                                   const std::function<bool(int)> & need_head,
+                                   const std::function<void(int)> & on_head) {
     if (c0 % PAGE != 0) {
         GGML_ABORT("axera qwen4exp: layered prefill starts at cell %lld, not a page boundary\n", (long long) c0);
     }
@@ -950,6 +957,9 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
         }
         const int total = T / PREFILL_ROWS;
         int done = 0;
+        qwen4exp_layers::plan all_heads = layered_plan;
+        all_heads.head_pages = "all";
+        const qwen4exp_layers::plan & path_plan = need_head ? all_heads : layered_plan;
         while (done < total) {
             const int remaining = total - done;
             int chunk = 0;
@@ -975,7 +985,7 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             flush_range(layered_rt.res[0], seed, n * sizeof(float));
 
             const std::vector<qwen4exp_layers::group_visit> path =
-                qwen4exp_layers::layer_first_path(layered_plan, chunk);
+                qwen4exp_layers::layer_first_path(path_plan, chunk);
             for (const qwen4exp_layers::group_visit & v : path) {
                 if (v.moe) {
                     set_i32("layer_index", v.layer);
@@ -983,6 +993,10 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     continue;
                 }
                 const qwen4exp_layers::call & c = *v.step;
+                const bool is_head = c.kernel == qwen4exp_layers::kind::head;
+                if (is_head && need_head && !need_head(done + v.page)) {
+                    continue;
+                }
                 if (c.layer >= 0) {
                     set_i32("layer_index", c.layer);
                 }
@@ -996,6 +1010,9 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 set_f32("state_active", qwen4exp_state::state_active(page_c0));
                 fill_dynamic(true, page_c0, PREFILL_ROWS, positions + (page_c0 - c0), true, page_src);
                 run_layered_group_step(layered_plan, layered_rt, v, chunk);
+                if (is_head && on_head) {
+                    on_head(done + v.page);
+                }
             }
             done += chunk;
         }
@@ -1538,16 +1555,35 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 }
                 state_owner = state_side::prefill;
                 axera_timer tf("qwen4exp prefill256");
-                run_layered_prefill(part.start, part.rows, off, pos.data() + off);
-                tf.stop();
-                // ABI v2 layer-first runs head only for the last page of each
-                // group ("head_pages":"last"), so only those rows are fresh.
-                const int head_first = layered_plan.layer_first
-                    ? std::max(0, part.rows - PREFILL_ROWS) : 0;
-                for (int r = head_first; r < part.rows; ++r) {
-                    if (graph_to_out[off + r] >= 0) {
-                        publish(layered_rt.logits, r - head_first, logits,
-                                graph_to_out[off + r], part.start + r);
+                if (layered_plan.layer_first) {
+                    // The head runs for every page that has a requested row (all of them for perplexity, the last
+                    // one for generation); its one-page logits buffer is published before the next head call.
+                    auto need_head = [&](int page) {
+                        for (int r = 0; r < PREFILL_ROWS; ++r) {
+                            if (graph_to_out[off + (int64_t) page * PREFILL_ROWS + r] >= 0) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    auto on_head = [&](int page) {
+                        const int64_t first = (int64_t) page * PREFILL_ROWS;
+                        for (int r = 0; r < PREFILL_ROWS; ++r) {
+                            if (graph_to_out[off + first + r] >= 0) {
+                                publish(layered_rt.logits, r, logits, graph_to_out[off + first + r],
+                                        part.start + first + r);
+                            }
+                        }
+                    };
+                    run_layered_prefill(part.start, part.rows, off, pos.data() + off, need_head, on_head);
+                    tf.stop();
+                } else {
+                    run_layered_prefill(part.start, part.rows, off, pos.data() + off);
+                    tf.stop();
+                    for (int r = 0; r < part.rows; ++r) {
+                        if (graph_to_out[off + r] >= 0) {
+                            publish(layered_rt.logits, r, logits, graph_to_out[off + r], part.start + r);
+                        }
                     }
                 }
                 cell = part.start + part.rows;
