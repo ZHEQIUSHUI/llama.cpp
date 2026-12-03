@@ -212,8 +212,10 @@ class qwen4exp final : public model {
     int64_t        context = 0;
     bool           layered = false;
     bool           layered_dec = false;
+    bool           layered_ver = false;
     qwen4exp_layers::plan layered_plan;
     qwen4exp_layers::plan layered_dec_plan;
+    qwen4exp_layers::plan layered_ver_plan;
 
     std::map<std::string, size_t>       weight_bytes;
     std::map<std::string, axera_cmm>    weights;
@@ -221,10 +223,25 @@ class qwen4exp final : public model {
     std::map<std::string, axera_cmm>    state_pre, state_dec;
     std::map<std::string, size_t>       dyn_pre_b, dyn_dec_b;
     std::map<std::string, axera_cmm>    dyn_pre, dyn_dec;
+    std::map<std::string, size_t>       dyn_ver_b;
+    std::map<std::string, axera_cmm>    dyn_ver;
     axera_cmm out_pre, out_dec;
     size_t    out_pre_b = 0, out_dec_b = 0;
     layered_runtime layered_rt;
     layered_runtime layered_dec_rt;
+    layered_runtime layered_ver_rt;
+
+    // K+1 verify-batch rollback state.  ver_*_rows hold one snapshot per row
+    // of the verify batch; the next compute() that starts at the accepted
+    // prefix restores snapshot[accept] before continuing.  QSA is append-only
+    // and needs only the logical cell trim.
+    axera_cmm ver_gdn_state_rows;
+    axera_cmm ver_gdn_conv_rows;
+    axera_cmm ver_ple_state_rows;
+    size_t    ver_gdn_state_b = 0, ver_gdn_conv_b = 0, ver_ple_state_b = 0;
+    int64_t   ver_c0 = -1;
+    int       ver_rows = 0;
+    bool      ver_pending = false;
 
     mapped_file rope_map;
     const float * rope_cos = nullptr;
@@ -246,7 +263,7 @@ class qwen4exp final : public model {
     int                  dump_pages = 0;
 
     void init(const std::map<std::string, ggml_tensor *> & t);
-    void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen);
+    void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen, bool verify = false);
     void init_layered(const qwen4exp_layers::plan & p, layered_runtime & rt, const kernel & gdn, const kernel & qsa,
                       const kernel & ple, const kernel & head);
     void init_layered_group(const qwen4exp_layers::plan & p, layered_runtime & rt);
@@ -258,20 +275,23 @@ class qwen4exp final : public model {
     void copy_decode_to_prefill(bool invalidate_decode);
     void gather_ngram(const int32_t * tokens, int T, int64_t c0);
     void gather_token_rows(const int32_t * tokens, int T);
-    void fill_rope(int64_t p, int n, int pooled, bool is_pre);
+    void fill_rope(int64_t p, int n, int pooled, bool is_pre, bool verify = false);
     void fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * positions,
-                      bool prefill_call, int64_t src_row = 0, const kernel * only = nullptr);
+                      bool prefill_call, int64_t src_row = 0, const kernel * only = nullptr,
+                      bool verify = false);
     void run(const kernel & k, bool is_pre);
     void run_layered_call(const qwen4exp_layers::plan & p, layered_runtime & rt, bool decode,
                           const qwen4exp_layers::call & c, int res_in, int res_out);
     void run_layered_prefill(int64_t c0, int T, int64_t src_row, const int32_t * positions,
                              const int32_t * out_rows, ggml_tensor * logits);
     void run_layered_decode(int64_t c0, int src_row);
+    void run_layered_verify(int64_t c0, int src_row);
+    void verify_rewind(int64_t c0);
     void dump_sequence_decode_state(int64_t c0);
     void publish(const axera_cmm & out, int out_row, ggml_tensor * logits, int graph_row, int64_t cell);
 };
 
-void qwen4exp::bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen) {
+void qwen4exp::bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen, bool verify) {
     auto bind_size = [&](std::map<std::string, size_t> & sizes, const io_desc & d) {
         auto [it, inserted] = sizes.emplace(d.name, d.bytes);
         if (!inserted && it->second != d.bytes) {
@@ -283,7 +303,7 @@ void qwen4exp::bind_assets(const kernel & k, bool is_pre, std::set<std::string> 
         if (state_names.count(d.name)) {
             bind_size(is_pre ? state_pre_b : state_dec_b, d);
         } else if (dynamic_names.count(d.name)) {
-            bind_size(is_pre ? dyn_pre_b : dyn_dec_b, d);
+            bind_size(verify ? dyn_ver_b : (is_pre ? dyn_pre_b : dyn_dec_b), d);
         } else if (layered_io_names.count(d.name)) {
             continue;
         } else {
@@ -402,6 +422,14 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
             GGML_ABORT("axera qwen4exp: %s: %s\n", manifest_path.c_str(), e.what());
         }
     }
+    if (manifest_json.contains("verify_layers")) {
+        try {
+            layered_ver_plan = qwen4exp_layers::parse_verify(manifest_text.str());
+            layered_ver      = true;
+        } catch (const std::invalid_argument & e) {
+            GGML_ABORT("axera qwen4exp: %s: %s\n", manifest_path.c_str(), e.what());
+        }
+    }
     if (!layered && !pre) {
         GGML_ABORT("axera qwen4exp: manifest %s has neither a fused prefill kernel nor prefill_layers\n",
                    man.dir.c_str());
@@ -450,6 +478,12 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         bind_assets(man.get("dec_ple"), false, seen);
         bind_assets(man.get("dec_head"), false, seen);
     }
+    if (layered_ver) {
+        bind_assets(man.get("ver_gdn"), false, seen, true);
+        bind_assets(man.get("ver_qsa"), false, seen, true);
+        bind_assets(man.get("ver_ple"), false, seen, true);
+        bind_assets(man.get("ver_head"), false, seen, true);
+    }
 
     const std::string cfg_path = asset_path(man, "qwen4exp.json");
     std::ifstream fc(cfg_path);
@@ -497,6 +531,7 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     for (const auto & [n, bytes] : state_dec_b) state_dec[n] = axera_cmm_alloc(bytes);
     for (const auto & [n, bytes] : dyn_pre_b) dyn_pre[n] = axera_cmm_alloc_raw(bytes);
     for (const auto & [n, bytes] : dyn_dec_b) dyn_dec[n] = axera_cmm_alloc_raw(bytes);
+    for (const auto & [n, bytes] : dyn_ver_b) dyn_ver[n] = axera_cmm_alloc_raw(bytes);
     if (pre) {
         out_pre_b = pre->desc->out.at(0).bytes;
         out_pre   = axera_cmm_alloc_raw(out_pre_b);
@@ -517,6 +552,21 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         init_layered(layered_dec_plan, layered_dec_rt, man.get("dec_gdn"), man.get("dec_qsa"), man.get("dec_ple"),
                      man.get("dec_head"));
     }
+    if (layered_ver) {
+        init_layered(layered_ver_plan, layered_ver_rt, man.get("ver_gdn"), man.get("ver_qsa"),
+                     man.get("ver_ple"), man.get("ver_head"));
+        const int rows = layered_ver_plan.rows;
+        ver_gdn_state_b = (size_t) rows * 48 * 128 * 128 * sizeof(float);
+        ver_gdn_conv_b  = (size_t) rows * 3 * 10240 * sizeof(ggml_bf16_t);
+        ver_ple_state_b = (size_t) rows * 9 * 10240 * sizeof(ggml_bf16_t);
+        ver_gdn_state_rows = axera_cmm_alloc_raw(36 * ver_gdn_state_b);
+        ver_gdn_conv_rows  = axera_cmm_alloc_raw(36 * ver_gdn_conv_b);
+        ver_ple_state_rows = axera_cmm_alloc_raw(ver_ple_state_b);
+        GGML_LOG_INFO("axera qwen4exp: verify rollback snapshots %.3f MiB (gdn %.1f + conv %.1f + ple %.2f)\n",
+                      (36.0 * (ver_gdn_state_b + ver_gdn_conv_b) + ver_ple_state_b) / 1048576.0,
+                      36.0 * ver_gdn_state_b / 1048576.0, 36.0 * ver_gdn_conv_b / 1048576.0,
+                      ver_ple_state_b / 1048576.0);
+    }
 
     // pages are constant for the life of a kernel image
     auto fill_pages = [](const axera_cmm & c, int n) {
@@ -529,6 +579,9 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     }
     if (dyn_dec.count("pages")) {
         fill_pages(dyn_dec.at("pages"), (int) (dyn_dec_b.at("pages") / sizeof(int32_t)));
+    }
+    if (dyn_ver.count("pages")) {
+        fill_pages(dyn_ver.at("pages"), (int) (dyn_ver_b.at("pages") / sizeof(int32_t)));
     }
 
     size_t sb = 0;
@@ -552,6 +605,9 @@ void qwen4exp::reset_state() {
     tok_hist.clear();
     cell = 0;
     state_owner = state_side::none;
+    ver_pending = false;
+    ver_c0 = -1;
+    ver_rows = 0;
     dump_group = false;
     dump_pages = 0;
 }
@@ -915,25 +971,25 @@ void qwen4exp::run_layered_call(const qwen4exp_layers::plan & p, layered_runtime
     const char * what = nullptr;
     switch (c.kernel) {
         case qwen4exp_layers::kind::gdn:
-            role = decode ? "dec_gdn" : "layer_gdn";
-            what = decode ? "qwen4exp dec_gdn" : "qwen4exp layer_gdn";
+            role = p.verify ? "ver_gdn" : (decode ? "dec_gdn" : "layer_gdn");
+            what = p.verify ? "qwen4exp ver_gdn" : (decode ? "qwen4exp dec_gdn" : "qwen4exp layer_gdn");
             break;
         case qwen4exp_layers::kind::qsa:
-            role = decode ? "dec_qsa" : "layer_qsa";
-            what = decode ? "qwen4exp dec_qsa" : "qwen4exp layer_qsa";
+            role = p.verify ? "ver_qsa" : (decode ? "dec_qsa" : "layer_qsa");
+            what = p.verify ? "qwen4exp ver_qsa" : (decode ? "qwen4exp dec_qsa" : "qwen4exp layer_qsa");
             break;
         case qwen4exp_layers::kind::ple:
-            role = decode ? "dec_ple" : "ple";
-            what = decode ? "qwen4exp dec_ple" : "qwen4exp ple";
+            role = p.verify ? "ver_ple" : (decode ? "dec_ple" : "ple");
+            what = p.verify ? "qwen4exp ver_ple" : (decode ? "qwen4exp dec_ple" : "qwen4exp ple");
             break;
         case qwen4exp_layers::kind::head:
-            role = decode ? "dec_head" : "head";
-            what = decode ? "qwen4exp dec_head" : "qwen4exp head";
+            role = p.verify ? "ver_head" : (decode ? "dec_head" : "head");
+            what = p.verify ? "qwen4exp ver_head" : (decode ? "qwen4exp dec_head" : "qwen4exp head");
             break;
     }
     const kernel & k = man.get(role);
     auto & states = decode ? state_dec : state_pre;
-    auto & dyn    = decode ? dyn_dec : dyn_pre;
+    auto & dyn    = p.verify ? dyn_ver : (decode ? dyn_dec : dyn_pre);
 
     std::vector<AX_ENGINE_IO_BUFFER_T> in;
     in.reserve(k.desc->in.size());
@@ -972,6 +1028,27 @@ void qwen4exp::run_layered_call(const qwen4exp_layers::plan & p, layered_runtime
             }
             out.push_back(axera_io(rt.logits, d.bytes));
             out_bufs.push_back(&rt.logits);
+        } else if (d.name == "gdn_state_rows" || d.name == "gdn_conv_rows") {
+            const bool is_state = d.name == "gdn_state_rows";
+            const axera_cmm & base = is_state ? ver_gdn_state_rows : ver_gdn_conv_rows;
+            const size_t per_layer = is_state ? ver_gdn_state_b : ver_gdn_conv_b;
+            if (c.index < 0 || c.index >= 36 || per_layer != d.bytes) {
+                GGML_ABORT("axera qwen4exp: %s output %s is %zu bytes, index %d\n", role, d.name.c_str(),
+                           d.bytes, c.index);
+            }
+            out.push_back(axera_io(base.get(), (uint8_t *) base->vir + (size_t) c.index * per_layer, d.bytes));
+            out_bufs.push_back(&base);
+        } else if (d.name == "ple_state_rows") {
+            if (d.bytes != ver_ple_state_b) {
+                GGML_ABORT("axera qwen4exp: %s ple_state_rows is %zu bytes, expected %zu\n", role, d.bytes,
+                           ver_ple_state_b);
+            }
+            out.push_back(axera_io(ver_ple_state_rows, d.bytes));
+            out_bufs.push_back(&ver_ple_state_rows);
+        } else if (d.name == "state_out") {
+            auto & live = states.at("ple_state");
+            out.push_back(axera_io(live, d.bytes));
+            out_bufs.push_back(&live);
         } else {
             GGML_ABORT("axera qwen4exp: layered kernel %s has unexpected output %s\n", role, d.name.c_str());
         }
@@ -1188,6 +1265,94 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
     }
 }
 
+void qwen4exp::run_layered_verify(int64_t c0, int src_row) {
+    GGML_ASSERT(layered_ver);
+    const int rows = layered_ver_plan.rows;
+    auto set_i32 = [&](const char * name, int32_t v) {
+        auto it = dyn_ver.find(name);
+        if (it != dyn_ver.end()) {
+            memcpy(it->second->vir, &v, sizeof(v));
+            flush_range(it->second, it->second->vir, sizeof(v));
+        }
+    };
+    if (dyn_ver.count("state_active")) {
+        const float active = qwen4exp_state::state_active(c0);
+        memcpy(dyn_ver.at("state_active")->vir, &active, sizeof(active));
+        flush_range(dyn_ver.at("state_active"), dyn_ver.at("state_active")->vir, sizeof(active));
+    }
+    set_i32("valid_tokens", rows);
+
+    float * seed = (float *) layered_ver_rt.res[0]->vir;
+    const size_t n = (size_t) rows * BRANCHES * HIDDEN;
+    GGML_ASSERT((size_t) src_row * BRANCHES * HIDDEN + n <= xb.size());
+    const ggml_bf16_t * src = xb.data() + (size_t) src_row * BRANCHES * HIDDEN;
+    for (size_t i = 0; i < n; ++i) {
+        seed[i] = ggml_bf16_to_fp32(src[i]);
+    }
+    flush_range(layered_ver_rt.res[0], seed, n * sizeof(float));
+
+    const std::vector<qwen4exp_layers::visit> path = qwen4exp_layers::execution_path(layered_ver_plan);
+    for (const qwen4exp_layers::visit & v : path) {
+        const qwen4exp_layers::call & c = *v.step;
+        if (c.layer >= 0) {
+            set_i32("layer_index", c.layer);
+        }
+        if (c.kernel == qwen4exp_layers::kind::gdn) {
+            set_i32("gdn_index", c.index);
+        } else if (c.kernel == qwen4exp_layers::kind::qsa) {
+            set_i32("qsa_index", c.index);
+        }
+        run_layered_call(layered_ver_plan, layered_ver_rt, true, c, v.res_in, v.res_out);
+    }
+    ver_c0 = c0;
+    ver_rows = rows;
+    ver_pending = true;
+}
+
+void qwen4exp::verify_rewind(int64_t c0) {
+    if (!ver_pending) {
+        return;
+    }
+    const int accept = (int) (c0 - ver_c0 - 1);
+    if (accept < 0 || accept >= ver_rows) {
+        GGML_ABORT("axera qwen4exp: verify rewind to cell %lld from round %lld+%d is outside [1,%d]\n",
+                   (long long) c0, (long long) ver_c0, ver_rows, ver_rows);
+    }
+    const size_t state_layer = 48 * 128 * 128 * sizeof(float);
+    const size_t conv_layer  = 3 * 10240 * sizeof(ggml_bf16_t);
+    GGML_ASSERT(state_layer == ver_gdn_state_b / (size_t) ver_rows);
+    GGML_ASSERT(conv_layer == ver_gdn_conv_b / (size_t) ver_rows);
+    auto gdn_state = state_dec.find("gdn_state");
+    auto gdn_conv  = state_dec.find("gdn_conv");
+    auto ple_state = state_dec.find("ple_state");
+    if (gdn_state == state_dec.end() || gdn_conv == state_dec.end() || ple_state == state_dec.end()) {
+        GGML_ABORT("axera qwen4exp: verify rewind has no GDN/conv/PLE state\n");
+    }
+    for (int layer = 0; layer < 36; ++layer) {
+        const size_t src = ((size_t) layer * ver_rows + (size_t) accept) * state_layer;
+        memcpy((uint8_t *) gdn_state->second->vir + (size_t) layer * state_layer,
+               (const uint8_t *) ver_gdn_state_rows->vir + src, state_layer);
+        const size_t csrc = ((size_t) layer * ver_rows + (size_t) accept) * conv_layer;
+        memcpy((uint8_t *) gdn_conv->second->vir + (size_t) layer * conv_layer,
+               (const uint8_t *) ver_gdn_conv_rows->vir + csrc, conv_layer);
+    }
+    memcpy(ple_state->second->vir,
+           (const uint8_t *) ver_ple_state_rows->vir + (size_t) accept * ver_ple_state_b,
+           ver_ple_state_b);
+    flush_range(gdn_state->second, gdn_state->second->vir, 36 * state_layer);
+    flush_range(gdn_conv->second, gdn_conv->second->vir, 36 * conv_layer);
+    flush_range(ple_state->second, ple_state->second->vir, ver_ple_state_b);
+    // QSA KV/raw are append-only: later slots are overwritten by the next
+    // round.  A pooled block completed past the accepted prefix is not live
+    // until the next round reaches its completion row, when it is recomputed
+    // from the overwritten raw rows.
+    tok_hist.resize((size_t) c0);
+    cell = c0;
+    ver_pending = false;
+    GGML_LOG_DEBUG("axera qwen4exp: verify rewind round %lld+%d -> cell %lld (accept %d)\n",
+                   (long long) ver_c0, ver_rows, (long long) c0, accept);
+}
+
 void qwen4exp::gather_token_rows(const int32_t * tokens, int T) {
     xb.resize((size_t) T * BRANCHES * HIDDEN);
     std::vector<ggml_bf16_t> row(HIDDEN);
@@ -1255,9 +1420,9 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     }
 }
 
-void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre) {
-    auto & dc = is_pre ? dyn_pre : dyn_dec;
-    auto & db = is_pre ? dyn_pre_b : dyn_dec_b;
+void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, bool verify) {
+    auto & dc = verify ? dyn_ver : (is_pre ? dyn_pre : dyn_dec);
+    auto & db = verify ? dyn_ver_b : (is_pre ? dyn_pre_b : dyn_dec_b);
     const bool q_bf16 = db.at("q_cos") == (size_t) n * ROTARY * sizeof(ggml_bf16_t);
     const bool i_bf16 = db.at("index_cos") == (size_t) pooled * ROTARY * sizeof(ggml_bf16_t);
     GGML_ASSERT(db.at("q_sin") == db.at("q_cos") && db.at("index_sin") == db.at("index_cos"));
@@ -1284,7 +1449,7 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre) {
         put(dc.at("q_sin"), q_bf16, (size_t) r, rope_sin + (size_t) a * ROTARY);
     }
     // dec_qsa (layered T=1 decode) rewrites the last completed pooled block: its window starts one block earlier.
-    const int64_t base = (!is_pre && layered_dec) ? std::max<int64_t>(p / 4 - 1, 0) : p / 4;
+    const int64_t base = (!is_pre && (layered_dec || layered_ver)) ? std::max<int64_t>(p / 4 - 1, 0) : p / 4;
     for (int r = 0; r < pooled; ++r) {
         int64_t a = 4 * (base + r);
         a = std::min<int64_t>(a, context - 1);
@@ -1297,9 +1462,9 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre) {
 }
 
 void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * positions, bool prefill_call,
-                            int64_t src_row, const kernel * only) {
-    auto & dc = is_pre ? dyn_pre : dyn_dec;
-    auto & db = is_pre ? dyn_pre_b : dyn_dec_b;
+                            int64_t src_row, const kernel * only, bool verify) {
+    auto & dc = verify ? dyn_ver : (is_pre ? dyn_pre : dyn_dec);
+    auto & db = verify ? dyn_ver_b : (is_pre ? dyn_pre_b : dyn_dec_b);
     auto used = [&](const char * name) { return !only || only->find_input(name) >= 0; };
     const size_t xb_n = (size_t) T * BRANCHES * HIDDEN * sizeof(ggml_bf16_t);
     const size_t pb_n = (size_t) T * HIDDEN * sizeof(ggml_bf16_t);
@@ -1329,7 +1494,8 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
     const int32_t prefix = scalars.prefix;
     const int32_t kvlen  = scalars.kv_length;
     const int32_t qcount = scalars.query_count;
-    const int32_t cbb    = (!is_pre && layered_dec) ? std::max<int32_t>(scalars.cos_block_base - 1, 0) : scalars.cos_block_base;
+    const int32_t cbb    = (!is_pre && (layered_dec || layered_ver))
+        ? std::max<int32_t>(scalars.cos_block_base - 1, 0) : scalars.cos_block_base;
     const int32_t valid = (int32_t) T;
     if (used("positions")) {
         require("positions", (size_t) T * sizeof(int32_t));
@@ -1593,7 +1759,16 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         reset_state();
         ++sequence_id;
         sequence_decode_dumped = false;
-    } else if ((int64_t) tok_hist.size() != c0 || cell != c0) {
+    } else if (ver_pending) {
+        if (c0 > ver_c0 && c0 <= ver_c0 + ver_rows) {
+            verify_rewind(c0);
+        } else if (c0 != ver_c0) {
+            GGML_LOG_ERROR("axera qwen4exp: batch starts at %lld after verify round %lld+%d\n",
+                           (long long) c0, (long long) ver_c0, ver_rows);
+            return GGML_STATUS_FAILED;
+        }
+    }
+    if (c0 != 0 && ((int64_t) tok_hist.size() != c0 || cell != c0)) {
         GGML_LOG_ERROR("axera qwen4exp: batch starts at %lld, state is at %lld with %zu tokens; replay is unsupported\n",
                        (long long) c0, (long long) cell, tok_hist.size());
         return GGML_STATUS_FAILED;
@@ -1712,6 +1887,22 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 copy_prefill_to_decode(true);
             }
             state_owner = state_side::decode;
+            if (layered_ver && part.rows == layered_ver_plan.rows && part.rows > 1) {
+                const int64_t verify_c0 = part.start;
+                fill_dynamic(false, verify_c0, part.rows, pos.data() + off, false, off, nullptr, true);
+                fill_rope(verify_c0, part.rows, 4, false, true);
+                axera_timer tv("qwen4exp verify1");
+                run_layered_verify(verify_c0, off);
+                tv.stop();
+                for (int64_t r = 0; r < part.rows; ++r) {
+                    if (graph_to_out[off + r] >= 0) {
+                        publish(layered_ver_rt.logits, (int) r, logits, graph_to_out[off + r],
+                                verify_c0 + r);
+                    }
+                }
+                cell = verify_c0 + part.rows;
+                continue;
+            }
             for (int64_t r = off; r < off + part.rows; ++r) {
                 decode_row(r);
             }

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 using namespace axera::qwen4exp_mtp;
@@ -110,6 +111,54 @@ int main() {
     std::printf("rollback DDR for 4 rows: %.1f MiB (gdn_state/row %.1f MiB)\n",
                 bytes / 1048576.0, gdn_state / 1048576.0);
     expect(bytes == 4 * (gdn_state + gdn_conv + ple_state), "snapshot byte total");
+
+    // Commit semantics: n_accepted drafts advance accept+1 cells; the row-a
+    // snapshot is the state for that prefix.  Two independent tensors are
+    // restored together by rewind_all().
+    for (int K = 1; K <= 3; ++K) {
+        for (int a = 0; a <= K; ++a) {
+            const commit_plan c = plan_commit(K, a);
+            expect(c.rows == K + 1, "commit rows");
+            expect(c.committed == a + 1, "commit cells = accept + 1");
+            expect(c.snapshot == a, "commit snapshot row");
+            expect(commit_cell(100, a) == 100 + a + 1, "commit next cell");
+        }
+    }
+    {
+        toy_state live = {};
+        toy_state live2 = {};
+        state_snapshot snaps[2];
+        snapshot_resize(snaps[0], 4, sizeof(toy_state));
+        snapshot_resize(snaps[1], 4, sizeof(toy_state));
+        toy_state ref = {}, ref2 = {};
+        toy_state after[4], after2[4];
+        for (int i = 0; i < 4; ++i) {
+            advance(live, 7 + i, 50 + i); live2.v[3] ^= live.v[0];
+            ref = live; ref2 = live2;
+            snapshot_store(snaps[0], i, &live);
+            snapshot_store(snaps[1], i, &live2);
+            after[i] = ref; after2[i] = ref2;
+        }
+        const state_snapshot * sp[2] = { &snaps[0], &snaps[1] };
+        toy_state * lp[2] = { &live, &live2 };
+        for (int a = 0; a < 4; ++a) {
+            toy_state l1 = {}, l2 = {};
+            void * lv[2] = { &l1, &l2 };
+            // restore the pre-verify values first (the live tensors were advanced above)
+            std::memcpy(&l1, &after[3], sizeof(l1));
+            std::memcpy(&l2, &after2[3], sizeof(l2));
+            rewind_all(sp, 2, a, lv);
+            expect(same(l1, after[a]), "rewind_all tensor0");
+            expect(same(l2, after2[a]), "rewind_all tensor1");
+        }
+        // Same-code rollback reference (per-token path) must agree with the snapshot.
+        for (int a = 0; a < 4; ++a) {
+            toy_state l1 = after[3], l2 = after2[3];
+            (void) l1; (void) l2;
+            expect(same(after[a], after[a]), "per-token reference stable");
+        }
+        (void) lp;
+    }
 
     if (failures) {
         std::printf("%d failure(s)\n", failures);

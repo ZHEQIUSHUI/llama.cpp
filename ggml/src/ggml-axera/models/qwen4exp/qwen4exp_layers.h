@@ -42,6 +42,7 @@ struct moe_tier {
 struct plan {
     int                                   version = 0;
     bool                                  decode  = false;
+    bool                                  verify  = false;
     int                                   rows    = 0;
     int                                   cores   = 0;
     std::string                           residual_dtype;
@@ -93,6 +94,7 @@ struct visit {
 // requires decode_layers.
 plan parse_prefill(const std::string & manifest_json);
 plan parse_decode(const std::string & manifest_json);
+plan parse_verify(const std::string & manifest_json);
 
 // The host exchange order derived from the validated call list.
 std::vector<visit> execution_path(const plan & p);

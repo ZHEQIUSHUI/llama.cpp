@@ -2615,7 +2615,9 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * x,
                     ggml_tensor * w_norm,
                     ggml_tensor * w_down,
+                    ggml_tensor * w_down_s,
                     ggml_tensor * w_up,
+                    ggml_tensor * w_up_s,
                     ggml_tensor * w_inject,
                     ggml_tensor ** inject,
                             int   il);

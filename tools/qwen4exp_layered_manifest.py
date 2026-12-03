@@ -17,7 +17,7 @@ from pathlib import Path
 
 DTYPE = {"f32": 3, "i32": 6, "bf16": 9, "u8": 2}
 DTYPE_NUM = {
-    "float32": 3, "int32": 6, "bfloat16": 9,
+    "float32": 3, "int32": 6, "float8_e8m0fnu": 8, "bfloat16": 9,
     "float8_e4m3fn": 11, "float4_e2m1fn_x2": 15,
 }
 HC = (
@@ -49,14 +49,15 @@ POSITIONAL = {
     "prefix", "kv_length", "query_count", "cache_location", "pages",
     "q_cos", "q_sin", "index_cos", "index_sin", "cos_block_base",
     "valid_tokens", "layer_index", "gdn_index", "qsa_index", "state_active",
+    "gdn_state_rows", "gdn_conv_rows", "ple_state_rows", "state_out",
 }
 
 
-def call_list(decode: bool = False) -> list[dict]:
-    gdn = "dec_gdn" if decode else "layer_gdn"
-    qsa = "dec_qsa" if decode else "layer_qsa"
-    ple = "dec_ple" if decode else "ple"
-    head = "dec_head" if decode else "head"
+def call_list(decode: bool = False, verify: bool = False) -> list[dict]:
+    gdn = "ver_gdn" if verify else ("dec_gdn" if decode else "layer_gdn")
+    qsa = "ver_qsa" if verify else ("dec_qsa" if decode else "layer_qsa")
+    ple = "ver_ple" if verify else ("dec_ple" if decode else "ple")
+    head = "ver_head" if verify else ("dec_head" if decode else "head")
     calls: list[dict] = [{"kernel": gdn, "layer": 0, "index": 0}, {"kernel": ple}]
     for layer in range(1, 48):
         if layer % 4 == 3:
@@ -68,7 +69,7 @@ def call_list(decode: bool = False) -> list[dict]:
 
 
 def layered_section(rows: int, decode: bool, layer_first_pages: int = 0,
-                    head_pages: str = "last") -> dict:
+                    head_pages: str = "last", verify: bool = False) -> dict:
     if layer_first_pages and decode:
         raise SystemExit("layer-first scheduling is prefill-only")
     group = rows * layer_first_pages if layer_first_pages else rows
@@ -91,7 +92,7 @@ def layered_section(rows: int, decode: bool, layer_first_pages: int = 0,
             "head_mixed": {"dtype": "bf16", "shape": [rows, 2560]},
             "res_mid": {"dtype": "f32", "shape": [group, 4, 2560]},
         },
-        "calls": call_list(decode),
+        "calls": call_list(decode, verify),
     }
     if layer_first_pages:
         section.update({
@@ -140,7 +141,7 @@ def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool,
     scalar = entry("layer_index", "i32", [1], shared)
     valid = entry("valid_tokens", "i32", [1], shared)
 
-    if role in ("layer_gdn", "dec_gdn"):
+    if role in ("layer_gdn", "dec_gdn", "ver_gdn"):
         ins = [res_in, scalar, entry("gdn_index", "i32", [1], shared)]
         if not decode:
             ins.append(valid)
@@ -150,8 +151,13 @@ def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool,
         ])
         weights = sorted(set(HC) | set(GDN) | set(MOE))
         outs = [entry("res_out", "f32", [rows, 4, 2560], shared)]
-    elif role in ("layer_qsa", "dec_qsa"):
-        pooled = 4 if decode else (rows + 3) // 4
+        if role == "ver_gdn":
+            outs += [
+                entry("gdn_state_rows", "f32", [rows, 1, 48, 128, 128], shared),
+                entry("gdn_conv_rows", "bf16", [rows, 1, 3, 10240], shared),
+            ]
+    elif role in ("layer_qsa", "dec_qsa", "ver_qsa"):
+        pooled = 4 if (decode or role == "ver_qsa") else (rows + 3) // 4
         ins = [
             res_in, scalar, entry("qsa_index", "i32", [1], shared),
             entry("positions", "i32", [rows], shared), entry("prefix", "i32", [1], shared),
@@ -195,11 +201,16 @@ def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool,
             ]
             weights = sorted(set(HC) | set(QSA))
         outs = [res_mid_out]
-    elif role in ("ple", "dec_ple"):
+    elif role in ("ple", "dec_ple", "ver_ple"):
         ins = [res_in, entry("ple_embd", "bf16", [1, rows, 2560], shared)]
         weights = sorted(PLE)
         outs = [entry("res_out", "f32", [rows, 4, 2560], shared)]
-    elif role in ("head", "dec_head"):
+        if role == "ver_ple":
+            outs += [
+                entry("ple_state_rows", "bf16", [1, rows, 9, 10240], shared),
+                entry("state_out", "bf16", [1, 9, 10240], shared),
+            ]
+    elif role in ("head", "dec_head", "ver_head"):
         ins = [res_in, entry("mixed", "bf16", [rows, 2560], shared)]
         weights = sorted(HEAD)
         outs = [entry("logits", "f32", [rows, 248320], shared)]
@@ -239,6 +250,8 @@ def main() -> None:
     ap.add_argument("--decode-file", help="decode axmodel relative to the output manifest")
     ap.add_argument("--keep-fused-prefill", action="store_true")
     ap.add_argument("--no-decode-layers", action="store_true", help="omit decode_layers and the dec_* roles")
+    ap.add_argument("--verify-layers", action="store_true",
+                    help="emit verify_layers and the ver_* 4-row roles")
     ap.add_argument("--allow-missing", action="store_true")
     ap.add_argument("--compile-report", type=Path,
                     help="use this compile_report.json as the authoritative weight/state IO list")
@@ -272,6 +285,14 @@ def main() -> None:
         for role in ("dec_gdn", "dec_qsa", "dec_ple", "dec_head"):
             out["kernels"][role] = make_role(
                 role, shared, 1, True, compiled=report.get(role)
+            )
+            path = args.kernels_dir / out["kernels"][role]["file"]
+            if not args.allow_missing and not path.exists():
+                raise SystemExit(f"missing compiled kernel {path}")
+    if args.verify_layers:
+        for role in ("ver_gdn", "ver_qsa", "ver_ple", "ver_head"):
+            out["kernels"][role] = make_role(
+                role, shared, 4, True, compiled=report.get(role)
             )
             path = args.kernels_dir / out["kernels"][role]["file"]
             if not args.allow_missing and not path.exists():
@@ -313,11 +334,15 @@ def main() -> None:
         out["prefill_layers"]["moe"] = moe_tiers
     if not args.no_decode_layers:
         out["decode_layers"] = layered_section(1, True)
+    if args.verify_layers:
+        out["verify_layers"] = layered_section(4, True, verify=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(out, indent=1) + "\n")
     calls = f"{len(out['prefill_layers']['calls'])} prefill calls"
     if "decode_layers" in out:
         calls += f", {len(out['decode_layers']['calls'])} decode calls"
+    if "verify_layers" in out:
+        calls += f", {len(out['verify_layers']['calls'])} verify calls"
     print(f"wrote {args.output}: {calls}, kernels {', '.join(out['kernels'])}")
 
 

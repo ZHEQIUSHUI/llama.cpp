@@ -86,5 +86,41 @@ inline size_t rollback_ddr_bytes(int rows, const std::vector<size_t> & per_row_b
     return total;
 }
 
+// One commit after a verify batch.  A round of K drafts advances the sequence
+// by n_accepted + 1 cells: row 0 is the token sampled before the round and the
+// n_accepted drafts still match, while the bonus token is row n_accepted's
+// argmax (consumed by the next round).  The recurrent state that belongs to
+// that prefix is the one exported after row n_accepted.
+struct commit_plan {
+    int     rows        = 0;  // verify rows = K + 1
+    int     accept      = 0;  // accepted drafts, 0..K
+    int     committed   = 0;  // cells to append now = accept + 1
+    int     snapshot    = 0;  // per-row state snapshot to restore
+};
+
+inline commit_plan plan_commit(int K, int accept) {
+    commit_plan c;
+    c.rows      = K + 1;
+    c.accept    = accept < 0 ? 0 : (accept > K ? K : accept);
+    c.committed = c.accept + 1;
+    c.snapshot  = c.accept;
+    return c;
+}
+
+inline int64_t commit_cell(int64_t c0, int accept) {
+    return c0 + (int64_t) accept + 1;
+}
+
+// Restore every mutable state tensor from the same per-row snapshot.  QSA's
+// paged KV/raw cache is append-only and needs no byte copy: the next round
+// overwrites the rejected slots starting at commit_cell(), and the logical
+// prefix/kv_length trim is the only QSA state change.
+inline void rewind_all(const state_snapshot * const * snapshots, int n_tensors,
+                       int keep_row, void * const * live) {
+    for (int i = 0; i < n_tensors; ++i) {
+        snapshot_rollback(*snapshots[i], keep_row, live[i]);
+    }
+}
+
 }  // namespace qwen4exp_mtp
 }  // namespace axera

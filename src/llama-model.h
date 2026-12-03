@@ -240,6 +240,8 @@ struct llama_layer_nextn {
     struct ggml_tensor * hc_head_norm          = nullptr;
     struct ggml_tensor * hc_head_down          = nullptr;
     struct ggml_tensor * hc_head_up            = nullptr;
+    struct ggml_tensor * hc_head_down_s        = nullptr;
+    struct ggml_tensor * hc_head_up_s          = nullptr;
 };
 
 struct llama_layer_switch_lora {
@@ -607,20 +609,28 @@ struct llama_layer {
     // MSA
     struct ggml_tensor * index_q_proj = nullptr;
     struct ggml_tensor * index_k_proj = nullptr;
+    struct ggml_tensor * index_q_proj_s = nullptr;
+    struct ggml_tensor * index_k_proj_s = nullptr;
     struct ggml_tensor * index_q_norm = nullptr;
     struct ggml_tensor * index_k_norm = nullptr;
 
     struct ggml_tensor * hc_attn_norm   = nullptr;
     struct ggml_tensor * hc_attn_down   = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;
+    struct ggml_tensor * hc_attn_down_s = nullptr;
+    struct ggml_tensor * hc_attn_up_s   = nullptr;
     struct ggml_tensor * hc_attn_inject = nullptr;
     struct ggml_tensor * hc_ffn_norm    = nullptr;
     struct ggml_tensor * hc_ffn_down    = nullptr;
     struct ggml_tensor * hc_ffn_up      = nullptr;
+    struct ggml_tensor * hc_ffn_down_s  = nullptr;
+    struct ggml_tensor * hc_ffn_up_s    = nullptr;
     struct ggml_tensor * hc_ffn_inject  = nullptr;
 
     struct ggml_tensor * ple_key        = nullptr;
     struct ggml_tensor * ple_value      = nullptr;
+    struct ggml_tensor * ple_key_s      = nullptr;
+    struct ggml_tensor * ple_value_s    = nullptr;
     struct ggml_tensor * ple_norm_key   = nullptr;
     struct ggml_tensor * ple_norm_query = nullptr;
     struct ggml_tensor * ple_norm_conv  = nullptr;
@@ -773,6 +783,8 @@ struct llama_model {
     struct ggml_tensor * hc_head_norm = nullptr;
     struct ggml_tensor * hc_head_down = nullptr;
     struct ggml_tensor * hc_head_up   = nullptr;
+    struct ggml_tensor * hc_head_down_s = nullptr;
+    struct ggml_tensor * hc_head_up_s   = nullptr;
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 

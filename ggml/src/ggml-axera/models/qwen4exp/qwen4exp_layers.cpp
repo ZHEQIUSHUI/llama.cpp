@@ -101,7 +101,15 @@ void require_scratch(const plan & p, const std::string & name, const char * dtyp
     }
 }
 
-const char * kernel_name(kind k, bool decode) {
+const char * kernel_name(kind k, bool decode, bool verify = false) {
+    if (verify) {
+        switch (k) {
+            case kind::gdn: return "ver_gdn";
+            case kind::qsa: return "ver_qsa";
+            case kind::ple: return "ver_ple";
+            case kind::head: return "ver_head";
+        }
+    }
     switch (k) {
         case kind::gdn: return decode ? "dec_gdn" : "layer_gdn";
         case kind::qsa: return decode ? "dec_qsa" : "layer_qsa";
@@ -111,11 +119,11 @@ const char * kernel_name(kind k, bool decode) {
     return "?";
 }
 
-kind parse_kind(const std::string & s, size_t at, const char * section, bool decode) {
-    const char * gdn = decode ? "dec_gdn" : "layer_gdn";
-    const char * qsa = decode ? "dec_qsa" : "layer_qsa";
-    const char * ple = decode ? "dec_ple" : "ple";
-    const char * head = decode ? "dec_head" : "head";
+kind parse_kind(const std::string & s, size_t at, const char * section, bool decode, bool verify) {
+    const char * gdn = verify ? "ver_gdn" : (decode ? "dec_gdn" : "layer_gdn");
+    const char * qsa = verify ? "ver_qsa" : (decode ? "dec_qsa" : "layer_qsa");
+    const char * ple = verify ? "ver_ple" : (decode ? "dec_ple" : "ple");
+    const char * head = verify ? "ver_head" : (decode ? "dec_head" : "head");
     if (s == gdn) {
         return kind::gdn;
     }
@@ -169,8 +177,8 @@ size_t dtype_bytes(const std::string & dtype) {
 
 namespace {
 
-plan parse_plan(const std::string & manifest_json, bool decode) {
-    const char * section = decode ? "decode_layers" : "prefill_layers";
+plan parse_plan(const std::string & manifest_json, bool decode, bool verify = false) {
+    const char * section = verify ? "verify_layers" : (decode ? "decode_layers" : "prefill_layers");
     json root;
     try {
         root = json::parse(manifest_json);
@@ -183,18 +191,19 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
     const json & j = *object(root, section, section, "");
 
     plan p;
-    p.decode  = decode;
+    p.decode  = decode || verify;
+    p.verify  = verify;
     p.version = (int) integer(j, "version", section, "");
     p.rows    = (int) integer(j, "rows", section, "");
     p.cores   = (int) integer(j, "cores", section, "");
-    if (decode) {
+    if (decode || verify) {
         if (p.version != 1) {
-            fail(section, "version", "expected 1 for decode_layers");
+            fail(section, "version", "expected 1 for decode/verify layers");
         }
     } else if (p.version != 1 && p.version != 2) {
         fail(section, "version", "expected 1 or 2 for prefill_layers");
     }
-    const int want_rows = decode ? 1 : 256;
+    const int want_rows = verify ? 4 : (decode ? 1 : 256);
     if (p.rows != want_rows) {
         fail(section, "rows", "expected " + std::to_string(want_rows));
     }
@@ -302,7 +311,8 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
             fail(section, "calls[" + std::to_string(i) + "]", "must be an object");
         }
         call c;
-        c.kernel = parse_kind(string(cj, "kernel", section, "calls[" + std::to_string(i) + "]"), i, section, decode);
+        c.kernel = parse_kind(string(cj, "kernel", section, "calls[" + std::to_string(i) + "]"), i,
+                              section, decode, verify);
         if (c.kernel == kind::gdn || c.kernel == kind::qsa) {
             c.layer = (int) integer(cj, "layer", section, "calls[" + std::to_string(i) + "]");
             c.index = (int) integer(cj, "index", section, "calls[" + std::to_string(i) + "]");
@@ -319,11 +329,11 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
         if (p.calls[i].kernel != want[i].kernel || p.calls[i].layer != want[i].layer ||
             p.calls[i].index != want[i].index) {
             std::ostringstream ss;
-            ss << "entry " << i << " is " << kernel_name(p.calls[i].kernel, decode);
+            ss << "entry " << i << " is " << kernel_name(p.calls[i].kernel, decode, verify);
             if (p.calls[i].layer >= 0) {
                 ss << " layer " << p.calls[i].layer << " index " << p.calls[i].index;
             }
-            ss << ", expected " << kernel_name(want[i].kernel, decode);
+            ss << ", expected " << kernel_name(want[i].kernel, decode, verify);
             if (want[i].layer >= 0) {
                 ss << " layer " << want[i].layer << " index " << want[i].index;
             }
@@ -334,9 +344,11 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
     if (!root.contains("kernels") || !root.at("kernels").is_object()) {
         fail(section, "", "manifest has no kernels object");
     }
-    const std::array<const char *, 4> roles = decode
-        ? std::array<const char *, 4>{ "dec_gdn", "dec_qsa", "dec_ple", "dec_head" }
-        : std::array<const char *, 4>{ "layer_gdn", "layer_qsa", "ple", "head" };
+    const std::array<const char *, 4> roles = verify
+        ? std::array<const char *, 4>{ "ver_gdn", "ver_qsa", "ver_ple", "ver_head" }
+        : decode
+            ? std::array<const char *, 4>{ "dec_gdn", "dec_qsa", "dec_ple", "dec_head" }
+            : std::array<const char *, 4>{ "layer_gdn", "layer_qsa", "ple", "head" };
     for (const char * role : roles) {
         if (!root.at("kernels").contains(role)) {
             if (p.layer_first && (!decode) && std::string(role) == "layer_gdn") {
@@ -372,6 +384,10 @@ plan parse_prefill(const std::string & manifest_json) {
 
 plan parse_decode(const std::string & manifest_json) {
     return parse_plan(manifest_json, true);
+}
+
+plan parse_verify(const std::string & manifest_json) {
+    return parse_plan(manifest_json, true, true);
 }
 
 std::vector<visit> execution_path(const plan & p) {

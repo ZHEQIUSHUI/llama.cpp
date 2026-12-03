@@ -186,6 +186,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_norm = create_tensor(tn(LLM_TENSOR_HC_HEAD_NORM, "weight"), { n_embd, hc }, trunk_flags | TENSOR_ALLOW_RESHAPE);
     hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
+    if (hc_head_down && hc_head_down->type == GGML_TYPE_NVFP4) {
+        hc_head_down_s = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "scale"), {1}, TENSOR_NOT_REQUIRED);
+    }
+    if (hc_head_up && hc_head_up->type == GGML_TYPE_NVFP4) {
+        hc_head_up_s = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP, "scale"), {1}, TENSOR_NOT_REQUIRED);
+    }
 
     output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
     if (output == NULL) {
@@ -237,6 +243,18 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         layer.hc_ffn_down    = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN,    "weight", il), { hc_dim, hc_lr }, flags);
         layer.hc_ffn_up      = create_tensor(tn(LLM_TENSOR_HC_FFN_UP,      "weight", il), { hc_lr, hc_dim }, flags);
         layer.hc_ffn_inject  = create_tensor(tn(LLM_TENSOR_HC_FFN_INJECT,  "weight", il), { hc_dim, hc }, flags);
+        if (layer.hc_attn_down && layer.hc_attn_down->type == GGML_TYPE_NVFP4) {
+            layer.hc_attn_down_s = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+        }
+        if (layer.hc_attn_up && layer.hc_attn_up->type == GGML_TYPE_NVFP4) {
+            layer.hc_attn_up_s = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+        }
+        if (layer.hc_ffn_down && layer.hc_ffn_down->type == GGML_TYPE_NVFP4) {
+            layer.hc_ffn_down_s = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+        }
+        if (layer.hc_ffn_up && layer.hc_ffn_up->type == GGML_TYPE_NVFP4) {
+            layer.hc_ffn_up_s = create_tensor(tn(LLM_TENSOR_HC_FFN_UP, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+        }
 
         if (!hparams.is_recr(il)) {
             // full attention: wq holds [q|gate] interleaved per head
@@ -249,6 +267,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             const int64_t idx_dim = hparams.indexer_head_size;
             layer.index_q_proj = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", il), { n_embd, hparams.indexer_n_head * idx_dim }, flags);
             layer.index_k_proj = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", il), { n_embd, idx_dim }, flags);
+            if (layer.index_q_proj && layer.index_q_proj->type == GGML_TYPE_NVFP4) {
+                layer.index_q_proj_s = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+            }
+            if (layer.index_k_proj && layer.index_k_proj->type == GGML_TYPE_NVFP4) {
+                layer.index_k_proj_s = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+            }
             layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", il), { idx_dim }, flags);
             layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il), { idx_dim }, flags);
         } else {
@@ -262,16 +286,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,   "weight", il), { head_v_dim }, flags);
             layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,    "weight", il), { value_dim, n_embd }, flags);
         }
-
         if (hparams.is_ple(il)) {
             layer.ple_key        = create_tensor(tn(LLM_TENSOR_PLE_KEY,        "weight", il), { n_embd, hc_dim }, flags);
             layer.ple_value      = create_tensor(tn(LLM_TENSOR_PLE_VALUE,      "weight", il), { n_embd, n_embd }, flags);
+            if (layer.ple_key && layer.ple_key->type == GGML_TYPE_NVFP4) {
+                layer.ple_key_s = create_tensor(tn(LLM_TENSOR_PLE_KEY, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+            }
+            if (layer.ple_value && layer.ple_value->type == GGML_TYPE_NVFP4) {
+                layer.ple_value_s = create_tensor(tn(LLM_TENSOR_PLE_VALUE, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+            }
             layer.ple_norm_key   = create_tensor(tn(LLM_TENSOR_PLE_NORM_KEY,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
             layer.ple_norm_query = create_tensor(tn(LLM_TENSOR_PLE_NORM_QUERY, "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
             layer.ple_norm_conv  = create_tensor(tn(LLM_TENSOR_PLE_NORM_CONV,  "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
             layer.ple_conv1d     = create_tensor(tn(LLM_TENSOR_PLE_CONV1D,     "weight", il), { hparams.ple_conv_kernel, hc_dim }, flags);
         }
-
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
         create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
@@ -298,6 +326,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
+        if (nextn.hc_head_down && nextn.hc_head_down->type == GGML_TYPE_NVFP4) {
+            nextn.hc_head_down_s = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+        }
+        if (nextn.hc_head_up && nextn.hc_head_up->type == GGML_TYPE_NVFP4) {
+            nextn.hc_head_up_s = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP, "scale", il), {1}, TENSOR_NOT_REQUIRED);
+        }
     }
 }
 
@@ -314,7 +348,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor *  x,
         ggml_tensor *  w_norm,
         ggml_tensor *  w_down,
+        ggml_tensor *  w_down_s,
         ggml_tensor *  w_up,
+        ggml_tensor *  w_up_s,
         ggml_tensor *  w_inject,
         ggml_tensor ** inject,
         int            il) {
@@ -328,9 +364,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
-    ggml_tensor * lo = build_lora_mm(w_down, xn);
+    ggml_tensor * lo = build_lora_mm(w_down, xn, w_down_s);
     lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
-    ggml_tensor * gate = build_lora_mm(w_up, lo);
+    ggml_tensor * gate = build_lora_mm(w_up, lo, w_up_s);
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
@@ -457,7 +493,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         ggml_tensor * cur = build_hc_mix(res_hc,
                 model.layers[il].hc_attn_norm,
                 model.layers[il].hc_attn_down,
+            model.layers[il].hc_attn_down_s,
                 model.layers[il].hc_attn_up,
+            model.layers[il].hc_attn_up_s,
                 model.layers[il].hc_attn_inject,
                 &inject, il);
 
@@ -484,7 +522,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         cur = build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,
                 model.layers[il].hc_ffn_down,
+                model.layers[il].hc_ffn_down_s,
                 model.layers[il].hc_ffn_up,
+                model.layers[il].hc_ffn_up_s,
                 model.layers[il].hc_ffn_inject,
                 &inject, il);
 
@@ -510,7 +550,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
     // the final mixer is the output norm: there is no separate one
     ggml_tensor * cur = build_hc_mix(res_hc,
-            model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+            model.hc_head_norm, model.hc_head_down, model.hc_head_down_s,
+            model.hc_head_up, model.hc_head_up_s,
             nullptr, nullptr, -1);
 
     cb(cur, "result_norm", -1);
@@ -589,11 +630,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     cb(res_hc, "mtp_eh_proj", il);
 
     ggml_tensor * inject = nullptr;
-    ggml_tensor * cur = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, &inject, il);
+    ggml_tensor * cur = build_hc_mix(res_hc,
+            layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_down_s,
+            layer.hc_attn_up, layer.hc_attn_up_s, layer.hc_attn_inject, &inject, il);
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
-    cur    = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, &inject, il);
+    cur    = build_hc_mix(res_hc,
+            layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_down_s,
+            layer.hc_ffn_up, layer.hc_ffn_up_s, layer.hc_ffn_inject, &inject, il);
     cur    = build_layer_ffn(cur, il);
     res_hc = build_hc_combine(res_hc, cur, inject, il);
 
@@ -605,7 +650,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
     cur = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
-            layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
+            layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_down_s,
+            layer.nextn.hc_head_up, layer.nextn.hc_head_up_s,
             nullptr, nullptr, il);
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
@@ -757,7 +803,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
 
     // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
-    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
+    ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur, model.layers[il].index_k_proj_s);
     cb(k_raw, "indexer_k_raw", il);
 
     ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
@@ -794,7 +840,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
+    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur, model.layers[il].index_q_proj_s);
     q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
     q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
     q = ggml_rope_multi(ctx0, q, inp_pos, nullptr,
@@ -1377,8 +1423,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
-    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb);
-    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb);
+    ggml_tensor * key   = build_lora_mm(model.layers[il].ple_key,   emb, model.layers[il].ple_key_s);
+    ggml_tensor * value = build_lora_mm(model.layers[il].ple_value, emb, model.layers[il].ple_value_s);
 
     // both norms group over one hc stream, with a [n_embd, hc] weight
     auto grouped_norm = [&](ggml_tensor * x, ggml_tensor * w) {
