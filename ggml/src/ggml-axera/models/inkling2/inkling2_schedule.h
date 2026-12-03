@@ -141,6 +141,46 @@ inline int64_t cell_pos(int64_t j, int64_t base, bool full, int cl, int ctx) {
     return j + (int64_t) cl * ((base - 1 - j) / cl);
 }
 
+// ABI v2.1 history-window helpers.  The effective history of a page at `base` is what the full-bank
+// table would leave visible to the first row: every earlier position for global layers, and the last
+// CL-1 local positions (dist < CL; the cell at dist == CL is already outside the sliding window).
+inline int64_t history_len(bool full, int64_t base, int cl, int ctx) {
+    if (base <= 0) return 0;
+    return full ? std::min<int64_t>(base, ctx) : std::min<int64_t>(base, std::max<int64_t>(0, cl - 1));
+}
+
+// Pick the smallest window that covers `need`; fall back to the full-bank tier (hist=0).  Returns -1
+// when the list has neither a large enough window nor a full-bank tier: no runtime fallback.
+inline int choose_hist_tier(const std::vector<int> & hists, int64_t need) {
+    int best = -1;
+    for (int h : hists) {
+        if (h > 0 && h >= need && (best < 0 || h < best)) best = h;
+    }
+    if (best > 0) return best;
+    for (int h : hists) {
+        if (h == 0) return 0;
+    }
+    return -1;
+}
+
+// First physical cell of a window inside a mirrored (2*cells) slot.  The window is oldest -> newest
+// and starts at absolute position base-need, so valid history occupies columns 0 .. need-1.
+inline int window_start_cell(int64_t base, int64_t need, int cells) {
+    int64_t first = base - need;
+    if (first < 0) first = 0;
+    return (int) (first % cells);
+}
+
+inline size_t kv_slot_stride(int cells, bool mirror) {
+    return (size_t) cells * (mirror ? 2u : 1u);
+}
+
+// The v2.1 kernel still declares the old [cells,NKV,HD] IO, but reads only the first HIST cells.  A
+// mirrored bank makes any window a contiguous view; start+cells always fits because start < cells.
+inline size_t kv_window_offset_cells(int slot, int cells, int start, bool mirror) {
+    return (size_t) slot * kv_slot_stride(cells, mirror) + (size_t) start;
+}
+
 // One MoE batch: consecutive pages of one app.  `pages` is the number of real pages; the host pads
 // moe_in to `rows` (= moe_rows[variant]) rows with zero before the call.
 struct group_plan {

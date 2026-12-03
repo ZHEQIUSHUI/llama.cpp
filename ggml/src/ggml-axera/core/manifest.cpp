@@ -6,8 +6,10 @@
 #include <atomic>
 #include <thread>
 
+#include <algorithm>
 #include <map>
 #include <set>
+#include <utility>
 
 #include <sys/stat.h>
 #include <cstdint>
@@ -642,12 +644,52 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
         d.version       = l.value("version", 1);
         d.page_rows     = l.at("page_rows").get<int>();
         if (l.contains("attn_roles") && !l.at("attn_roles").empty()) {
-            d.attn_roles = l.at("attn_roles").get<std::map<std::string, std::string>>();
-            for (const auto & [key, role] : d.attn_roles) {
+            for (const auto & [key, value] : l.at("attn_roles").items()) {
                 if (key != "l" && key != "lm" && key != "g" && key != "gm") {
                     GGML_ABORT("axera: %s/manifest.json: layered attn_roles key %s is not one of l/lm/g/gm\n",
                                dir.c_str(), key.c_str());
                 }
+                std::vector<attn_role_tier> tiers;
+                if (value.is_string()) {
+                    // v2.0 form: one full-bank role, no history window information.
+                    tiers.push_back({0, value.get<std::string>()});
+                } else if (value.is_array()) {
+                    // v2.1 form: [{hist: N, role: "..."}, ...]; hist=0 is the full bank.
+                    for (const auto & e : value) {
+                        if (!e.is_object() || !e.contains("hist") || !e.contains("role")) {
+                            GGML_ABORT("axera: %s/manifest.json: attn_roles.%s entries need hist and role\n",
+                                       dir.c_str(), key.c_str());
+                        }
+                        attn_role_tier t;
+                        t.hist = e.at("hist").get<int>();
+                        t.role = e.at("role").get<std::string>();
+                        if (t.hist < 0) {
+                            GGML_ABORT("axera: %s/manifest.json: attn_roles.%s has a negative hist %d\n",
+                                       dir.c_str(), key.c_str(), t.hist);
+                        }
+                        if (t.role.empty()) {
+                            GGML_ABORT("axera: %s/manifest.json: attn_roles.%s has an empty role\n",
+                                       dir.c_str(), key.c_str());
+                        }
+                        tiers.push_back(std::move(t));
+                    }
+                } else {
+                    GGML_ABORT("axera: %s/manifest.json: attn_roles.%s must be a role or a tier array\n",
+                               dir.c_str(), key.c_str());
+                }
+                if (tiers.empty()) {
+                    GGML_ABORT("axera: %s/manifest.json: attn_roles.%s has no tiers\n", dir.c_str(), key.c_str());
+                }
+                std::sort(tiers.begin(), tiers.end(), [](const attn_role_tier & a, const attn_role_tier & b) {
+                    return std::make_pair(a.hist == 0, a.hist) < std::make_pair(b.hist == 0, b.hist);
+                });
+                for (size_t i = 1; i < tiers.size(); ++i) {
+                    if (tiers[i - 1].hist == tiers[i].hist) {
+                        GGML_ABORT("axera: %s/manifest.json: attn_roles.%s repeats hist %d\n",
+                                   dir.c_str(), key.c_str(), tiers[i].hist);
+                    }
+                }
+                d.attn_roles[key] = std::move(tiers);
             }
         } else {
             d.attn_front = l.at("attn_front").get<std::string>();
@@ -682,7 +724,9 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
         const std::vector<std::string> roles = [&] {
             std::vector<std::string> v;
             if (!d.attn_roles.empty()) {
-                for (const auto & [key, role] : d.attn_roles) v.push_back(role);
+                for (const auto & [key, tiers] : d.attn_roles) {
+                    for (const attn_role_tier & t : tiers) v.push_back(t.role);
+                }
             } else {
                 v.push_back(d.attn_front);
             }

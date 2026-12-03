@@ -59,6 +59,12 @@ struct kernel_desc {
     std::vector<pack_member>      members;
 };
 
+// ABI v2.1: one compile-time history window of an attention role key.  hist=0 is the full-bank fallback.
+struct attn_role_tier {
+    int         hist = 0;
+    std::string role;
+};
+
 // Optional per-role prefill schedule.  Absence keeps the fused whole-model path.
 struct layered_desc {
     bool                     present = false;
@@ -67,7 +73,9 @@ struct layered_desc {
     std::string              attn_front;  // v1.3: one whole-bank attention role
     // v2.0: four single-layer/single-slot roles selected by full_layer x use_messages (l/lm/g/gm).
     // Non-empty selects the v2.0 attention path; attn_front is then unused.
-    std::map<std::string, std::string> attn_roles;
+    // v2.1: each key lists one or more history windows; hist=0 is the full-bank fallback.  The old
+    // map<key,role> form parses as one hist=0 tier per key and keeps the compact KV layout.
+    std::map<std::string, std::vector<attn_role_tier>> attn_roles;
     std::string              attn_post;
     std::vector<std::string> moe;
     std::vector<int>         moe_rows;

@@ -17,6 +17,11 @@ the ``[24,...]`` banks the host fills; each v2 role declares only one layer, so 
 its pack sizes to the full banks and attaches the template members.  The host then binds a physical
 layer's slice at call time.
 
+ABI v2.1 history windows: replace ``--attn-role`` with one ``--attn-tier KEY=HIST:ROLE`` per tier,
+for example ``--attn-tier l=256:ink_attn_l_h256 --attn-tier l=0:ink_attn_l``.  hist=0 is the
+full-bank fallback.  ``--spec`` may rename a role (``--spec ink_attn_l_h256=path/to/ink_attn_l``)
+so several builds of the same role name can coexist in one package.
+
 Examples::
 
     make_inkling2_layered_manifest.py --out build_layers/pkg \\
@@ -97,6 +102,8 @@ def main() -> None:
     ap.add_argument("--attn", default="ink_attn", help="front attention role")
     ap.add_argument("--attn-role", action="append", default=[], metavar="KEY=ROLE",
                     help="v2.0 attention role key (l/lm/g/gm) -> role; repeat for each used role")
+    ap.add_argument("--attn-tier", action="append", default=[], metavar="KEY=HIST:ROLE",
+                    help="v2.1 attention tier key (l/lm/g/gm) -> hist:role; hist=0 is the full bank")
     ap.add_argument("--attn-template", default=None, metavar="PATH",
                     help="v1.3 attention role whose [24,...] packs/members expand the v2.0 single-layer roles")
     ap.add_argument("--post", default="ink_attn_post", help="post-MoE attention role")
@@ -138,6 +145,14 @@ def main() -> None:
             chosen = man.get("kernels", {})
         if not chosen:
             sys.exit(f"{path}: no kernels")
+        if len(chosen) == 1:
+            # --spec NAME=PATH names the role in the package.  This lets one package hold several
+            # builds with the same role field (e.g. ink_attn_l at hist=256 and hist=0).
+            old_role, desc = next(iter(chosen.items()))
+            if old_role != name:
+                desc = dict(desc)
+                desc["role"] = name
+            chosen = {name: desc}
         for role, desc in chosen.items():
             if role in kernels and kernels[role] != desc:
                 sys.exit(f"role {role} has two different definitions ({sources.get(role)} and {d})")
@@ -159,16 +174,49 @@ def main() -> None:
         if key in attn_roles:
             sys.exit(f"--attn-role key {key!r} given twice")
         attn_roles[key] = role
-    v2_attn = bool(attn_roles)
+    attn_tiers_in: dict[str, list[tuple[int, str]]] = {}
+    for spec in a.attn_tier:
+        if "=" not in spec:
+            sys.exit(f"--attn-tier needs KEY=HIST:ROLE, got {spec!r}")
+        key, rest = spec.split("=", 1)
+        if key not in ATTN_ROLE_KEYS:
+            sys.exit(f"--attn-tier key {key!r} is not one of {'/'.join(ATTN_ROLE_KEYS)}")
+        if ":" not in rest:
+            sys.exit(f"--attn-tier needs KEY=HIST:ROLE, got {spec!r}")
+        hist_s, role = rest.split(":", 1)
+        try:
+            hist = int(hist_s)
+        except ValueError:
+            sys.exit(f"--attn-tier hist {hist_s!r} is not an integer")
+        if hist < 0:
+            sys.exit(f"--attn-tier hist {hist} is negative")
+        tiers = attn_tiers_in.setdefault(key, [])
+        if any(h == hist for h, _ in tiers):
+            sys.exit(f"--attn-tier key {key!r} repeats hist {hist}")
+        tiers.append((hist, role))
+    if attn_roles and attn_tiers_in:
+        sys.exit("use either --attn-role (v2.0 map) or --attn-tier (v2.1 tiers), not both")
+    tiered_attn = bool(attn_tiers_in)
+    v2_attn = bool(attn_roles) or tiered_attn
     if v2_attn:
         required = {attn_role_key(app) for app in range(SLOTS)}
-        missing = sorted(required - set(attn_roles))
-        if missing:
-            sys.exit(f"--attn-role lacks the role(s) the schedule uses: {missing}")
-        for key in required:
-            need(attn_roles[key])
+        if tiered_attn:
+            missing = sorted(required - set(attn_tiers_in))
+            if missing:
+                sys.exit(f"--attn-tier lacks the role(s) the schedule uses: {missing}")
+            for key in required:
+                for hist, role in attn_tiers_in[key]:
+                    need(role)
+            attn = need(attn_tiers_in["l"][0][1])
+        else:
+            missing = sorted(required - set(attn_roles))
+            if missing:
+                sys.exit(f"--attn-role lacks the role(s) the schedule uses: {missing}")
+            for key in required:
+                need(attn_roles[key])
+            attn = need(attn_roles["l"])
         if not a.attn_template:
-            sys.exit("--attn-template is required with --attn-role")
+            sys.exit("--attn-template is required with --attn-role/--attn-tier")
         tmpl_man, _ = load_manifest(a.attn_template)
         tk = tmpl_man.get("kernels", {})
         if "ink_attn" in tk:
@@ -177,14 +225,17 @@ def main() -> None:
             tmpl = next(iter(tk.values()))
         else:
             sys.exit(f"{a.attn_template}: expected the ink_attn role")
-        for key in required:
-            desc = kernels[attn_roles[key]]
+
+        all_roles = ([role for tiers in attn_tiers_in.values() for _, role in tiers]
+                     if tiered_attn else [attn_roles[k] for k in ATTN_ROLE_KEYS if k in attn_roles])
+        for role in sorted(set(all_roles)):
+            desc = kernels[role]
             for name, per in list(desc.get("packs", {}).items()):
                 if name not in tmpl.get("packs", {}):
-                    sys.exit(f"{attn_roles[key]}: pack {name} is not in the {a.attn_template} template")
+                    sys.exit(f"{role}: pack {name} is not in the {a.attn_template} template")
                 full = int(tmpl["packs"][name])
                 if int(per) * a.layers != full:
-                    sys.exit(f"{attn_roles[key]}: pack {name} is {per} B/layer, template is {full} B "
+                    sys.exit(f"{role}: pack {name} is {per} B/layer, template is {full} B "
                              f"(not {a.layers} layers)")
                 desc["packs"][name] = full
             wants = set(desc.get("packs", {}))
@@ -193,10 +244,10 @@ def main() -> None:
             for name, full in desc["packs"].items():
                 d = inp.get(name)
                 if d is None or int(d["bytes"]) * a.layers != int(full):
-                    sys.exit(f"{attn_roles[key]}: pack {name} is not {a.layers} single-layer views")
-        attn = need(attn_roles["l"])
+                    sys.exit(f"{role}: pack {name} is not {a.layers} single-layer views")
     else:
         attn = need(a.attn)
+    attn_kernel_roles = sorted(set(all_roles)) if v2_attn else [a.attn]
     post, head = need(a.post), need(a.head)
     if a.decode:
         need(a.decode)
@@ -231,15 +282,30 @@ def main() -> None:
         sys.exit(f"context {ctx} is not a page multiple")
 
     # The front/post/head kernels must agree on the page shape and KV layout the adapter binds.
-    for role, desc in ((attn.get("role", a.attn), attn), (a.post, post), (a.head, head)):
+    for role in attn_kernel_roles:
+        desc = kernels[role]
         x = role_input(desc, "x")
         if x is not None and int(x["shape"][0]) != a.page_rows:
             sys.exit(f"{role}: x has {x['shape'][0]} rows, page is {a.page_rows}")
-    for nm in ("keys_l", "keys_g"):
-        if role_input(attn, nm) is None:
-            sys.exit(f"{attn.get('role', a.attn)}: no {nm} input")
-    if kv_cells(attn, "keys_l") != 1024:
-        sys.exit(f"{attn.get('role', a.attn)}: keys_l must hold 1024 local ring cells")
+        for nm in ("keys_l", "keys_g"):
+            if role_input(desc, nm) is None:
+                sys.exit(f"{role}: no {nm} input")
+        if kv_cells(desc, "keys_l") != 1024:
+            sys.exit(f"{role}: keys_l must hold 1024 local ring cells")
+        if kv_cells(desc, "keys_g") != ctx:
+            sys.exit(f"{role}: keys_g holds {kv_cells(desc, 'keys_g')} cells, context is {ctx}")
+    for role, desc in ((a.post, post), (a.head, head)):
+        x = role_input(desc, "x")
+        if x is not None and int(x["shape"][0]) != a.page_rows:
+            sys.exit(f"{role}: x has {x['shape'][0]} rows, page is {a.page_rows}")
+    if tiered_attn:
+        for key, tiers in attn_tiers_in.items():
+            for hist, role in tiers:
+                if hist == 0:
+                    continue
+                cells = kv_cells(kernels[role], "keys_g" if key in ("g", "gm") else "keys_l")
+                if hist > cells:
+                    sys.exit(f"{role}: hist {hist} exceeds the {cells}-cell slot bank")
 
     layered = {
         "version": 1,
@@ -253,7 +319,13 @@ def main() -> None:
         "loop": {"start_app": a.loop_start, "end_app": a.loop_end,
                  "period": a.period, "passes": a.passes},
     }
-    if v2_attn:
+    if tiered_attn:
+        layered["attn_roles"] = {
+            k: [{"hist": h, "role": r}
+                for h, r in sorted(attn_tiers_in[k], key=lambda t: (t[0] == 0, t[0]))]
+            for k in ATTN_ROLE_KEYS if k in attn_tiers_in
+        }
+    elif v2_attn:
         layered["attn_roles"] = {k: attn_roles[k] for k in ATTN_ROLE_KEYS if k in attn_roles}
     else:
         layered["attn_front"] = a.attn
@@ -288,7 +360,7 @@ def main() -> None:
         json.dump(man, f, indent=1)
     print("wrote", os.path.join(a.out, "manifest.json"),
           {r: out_kernels[r]["file"]
-           for r in (([attn_roles[k] for k in ATTN_ROLE_KEYS if k in attn_roles] if v2_attn else [a.attn])
+           for r in ((attn_kernel_roles if v2_attn else [a.attn])
                      + [a.post, a.head] + a.moe)})
 
 

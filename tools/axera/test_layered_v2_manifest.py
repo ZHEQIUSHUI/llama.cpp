@@ -148,6 +148,58 @@ def check_synthetic(td):
     assert r.returncode != 0 and "gm" in (r.stdout + r.stderr), (r.returncode, r.stdout, r.stderr)
 
 
+def check_tiers(td):
+    """v2.1: --attn-tier emits an array per key; --spec aliases let same-role builds coexist."""
+    root = os.path.join(td, "tiers")
+    os.makedirs(root, exist_ok=True)
+    tdir = write_role(root, "tmpl", {"role": "ink_attn", "file": "tmpl.axmodel",
+                                     "packs": {"dense": 8 * LAYERS},
+                                     "members": [{"name": f"l{u}_dense", "pack": "dense", "param": f"l{u}_dense",
+                                                  "kind": "", "layer": u, "offset": u * 8, "bytes": 8,
+                                                  "shape": [1, 8]} for u in range(LAYERS)],
+                                     "in": [io("x", [PAGE, H]), io("pos", [PAGE], 6),
+                                            io("keys_l", [40, 1024, 8, 128]),
+                                            io("keys_g", [8, 2048, 8, 128]), io("dense", [24, 8], 15)],
+                                     "out": [io("residual", [PAGE, H])]})
+    post = write_role(root, "post", post_kernel())
+    head = write_role(root, "head", head_kernel())
+    moes = [(256, write_role(root, "moe256", moe_kernel(256, False)), False),
+            (1024, write_role(root, "moe1024", moe_kernel(1024, True)), True)]
+    hist_tiers = [256, 1024, 0]
+    cmd = [sys.executable, GEN, "--out", os.path.join(root, "pkg"),
+           "--spec", "ink_attn_post=" + post, "--spec", "ink_head=" + head,
+           "--attn-template", tdir, "--post", "ink_attn_post", "--head", "ink_head"]
+    for key in KEYS:
+        for hist in hist_tiers:
+            desc = synthetic_role(f"ink_attn_{key}")
+            desc["file"] = f"ink_attn_{key}_h{hist}.axmodel"  # same role name, distinct artifacts
+            d = write_role(root, f"{key}_h{hist}", desc)
+            alias = f"ink_attn_{key}_h{hist}"
+            cmd += ["--spec", f"{alias}={d}", "--attn-tier", f"{key}={hist}:{alias}"]
+    for R, d, _scratch in moes:
+        cmd += ["--spec", f"ink_moe_{R}={d}", "--moe", f"ink_moe_{R}"]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    man = json.load(open(os.path.join(root, "pkg", "manifest.json")))
+    L = man["layered"]
+    assert "attn_front" not in L
+    for key in KEYS:
+        assert L["attn_roles"][key] == [
+            {"hist": 256, "role": f"ink_attn_{key}_h256"},
+            {"hist": 1024, "role": f"ink_attn_{key}_h1024"},
+            {"hist": 0, "role": f"ink_attn_{key}_h0"},
+        ], L["attn_roles"][key]
+        for hist in hist_tiers:
+            role = f"ink_attn_{key}_h{hist}"
+            d = man["kernels"][role]
+            assert d["role"] == role
+            assert d["packs"]["dense"] == 8 * LAYERS
+            assert len(d["members"]) == LAYERS
+    # Repeating one key+hist is rejected.
+    bad = cmd[:-2] + ["--attn-tier", "l=256:ink_attn_l_h256"]
+    r = subprocess.run(bad, capture_output=True, text=True)
+    assert r.returncode != 0 and "repeats hist" in (r.stdout + r.stderr), (r.returncode, r.stdout, r.stderr)
+
+
 def check_real(td):
     p = lambda *a: os.path.join(ROOT, *a)
     attn = {"l": ("ink_attn_l", p("build_layers/v2a/b256/ink_attn_l")),
@@ -229,8 +281,9 @@ def check_real(td):
 def main():
     with tempfile.TemporaryDirectory() as td:
         check_synthetic(td)
+        check_tiers(td)
         check_real(td)
-    print("test-layered-v2: ok (role table, view bounds, moe_scratch, old manifest)")
+    print("test-layered-v2: ok (role table, tiers, view bounds, moe_scratch, old manifest)")
 
 
 if __name__ == "__main__":

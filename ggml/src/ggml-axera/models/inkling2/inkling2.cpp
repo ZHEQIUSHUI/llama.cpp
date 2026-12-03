@@ -126,7 +126,12 @@ class inkling2 final : public model {
     const kernel * ap = nullptr;
     const kernel * hk = nullptr;
     bool           attn_v2 = false;
-    std::map<std::string, const kernel *> attn_kernels;  // v2.0: l/lm/g/gm -> kernel
+    struct attn_tier {
+        int            hist = 0;  // 0: full bank
+        const kernel * k    = nullptr;
+    };
+    std::map<std::string, std::vector<attn_tier>> attn_tiers;  // l/lm/g/gm -> oldest/smallest window first
+    bool           mirror_kv = false;  // v2.1 window manifests: 2*cells per slot for offset window views
     const kernel * mk = nullptr;
     std::vector<const kernel *> moe_kernels;
     int            MOE_R = 0;
@@ -168,7 +173,7 @@ class inkling2 final : public model {
     void init_layered(const std::map<std::string, ggml_tensor *> & t);
     void fill_weights(const std::map<std::string, ggml_tensor *> & t);
     std::vector<const kernel *> layered_weight_kernels() const;
-    const kernel * attn_kernel_for(int app) const;
+    attn_tier attn_tier_for(int app, int64_t base) const;
     void fill_one(const std::string & name, size_t bytes, uint8_t * dst,
                   const std::map<std::string, ggml_tensor *> & t);
     void clear_state();
@@ -200,6 +205,8 @@ class inkling2 final : public model {
     void commit(bool pre, int n);
     void build_mask_prefill(std::vector<int32_t> & ridx, std::vector<float> & mask, const int32_t * pos, int n,
                             bool full, int64_t base);
+    void build_mask_window(std::vector<int32_t> & ridx, std::vector<float> & mask, int n, bool full, int64_t base,
+                           int hist, int64_t need);
     void build_mask_decode(std::vector<int32_t> & ridx, std::vector<float> & mask, int32_t pos, bool full);
     void publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T, int first_row);
     void publish_logits(ggml_cgraph * g, ggml_tensor * logits, axera_cmm & src, int T, int first_row);
@@ -400,7 +407,9 @@ std::vector<const kernel *> inkling2::layered_weight_kernels() const {
         if (k && std::find(v.begin(), v.end(), k) == v.end()) v.push_back(k);
     };
     add(af);
-    for (const auto & [key, k] : attn_kernels) add(k);
+    for (const auto & [key, tiers] : attn_tiers) {
+        for (const attn_tier & t : tiers) add(t.k);
+    }
     add(ap);
     add(hk);
     add(pk);
@@ -409,11 +418,25 @@ std::vector<const kernel *> inkling2::layered_weight_kernels() const {
     return v;
 }
 
-const kernel * inkling2::attn_kernel_for(int app) const {
-    if (!attn_v2) return af;
-    auto it = attn_kernels.find(sched::attn_role_key(app));
-    GGML_ASSERT(it != attn_kernels.end());
-    return it->second;
+inkling2::attn_tier inkling2::attn_tier_for(int app, int64_t base) const {
+    if (!attn_v2) return {0, af};
+    const sched::app_info ai = sched::get_app(app);
+    const std::string     key = sched::attn_role_key(app);
+    auto                  it  = attn_tiers.find(key);
+    GGML_ASSERT(it != attn_tiers.end());
+    const int64_t need = sched::history_len(ai.full, base, CL, CTX);
+    for (const attn_tier & t : it->second) {
+        if (t.hist > 0 && t.hist >= need) return t;
+    }
+    for (const attn_tier & t : it->second) {
+        if (t.hist == 0) return t;
+    }
+    std::string have;
+    for (const attn_tier & t : it->second) {
+        have += (have.empty() ? "" : ",") + (t.hist ? std::to_string(t.hist) : std::string("full"));
+    }
+    GGML_ABORT("axera inkling2: app %d (%s) needs history %lld but has no window or full-bank tier (tiers: %s)\n",
+               app, key.c_str(), (long long) need, have.c_str());
 }
 
 void inkling2::fill_weights(const std::map<std::string, ggml_tensor *> & t) {
@@ -579,23 +602,30 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
         GGML_ABORT("axera inkling2: layered manifest geometry is not the RL1 schedule\n");
     }
     attn_v2 = !L.attn_roles.empty();
-    attn_kernels.clear();
+    attn_tiers.clear();
+    mirror_kv = false;
     if (attn_v2) {
-        // Pick the role the fixed schedule asks for.  A listed role that no app uses need not be
-        // loaded; a role that is used but absent from the manifest is a hard error (no fallback).
-        std::set<std::string> used;
+        // A key the fixed schedule uses must exist; a key no app uses need not be loaded.  A used
+        // key without a large enough window and without a full-bank tier is a hard error (no fallback).
         for (int app = 0; app < SLOTS; ++app) {
             const std::string key = sched::attn_role_key(app);
             if (!L.attn_roles.count(key)) {
                 GGML_ABORT("axera inkling2: layered attn_roles lacks the %s role used by app %d\n",
                            key.c_str(), app);
             }
-            used.insert(key);
         }
-        for (const std::string & key : used) {
-            attn_kernels[key] = &man.get(L.attn_roles.at(key));
+        for (const auto & [key, descs] : L.attn_roles) {
+            std::vector<attn_tier> tiers;
+            for (const attn_role_tier & d : descs) {
+                tiers.push_back({d.hist, &man.get(d.role)});
+                if (d.hist > 0) mirror_kv = true;
+            }
+            std::sort(tiers.begin(), tiers.end(), [](const attn_tier & a, const attn_tier & b) {
+                return std::make_pair(a.hist == 0, a.hist) < std::make_pair(b.hist == 0, b.hist);
+            });
+            attn_tiers[key] = std::move(tiers);
         }
-        af = attn_kernels.count("l") ? attn_kernels.at("l") : attn_kernels.begin()->second;
+        af = attn_tiers.count("l") ? attn_tiers.at("l").front().k : attn_tiers.begin()->second.front().k;
         // The four roles differ only in their (single-layer) weight inputs.  Every runtime input and
         // every output the host binds must agree, and every weight pack must be exactly the 24
         // single-layer views the host offsets into.
@@ -605,26 +635,30 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
             "blocks_in", "block_count", "messages", "prev_blocks", "prev_count", "prev_hidden",
             "message_q",
         };
-        for (const auto & [key, k] : attn_kernels) {
-            for (const char * nm : shared_in) {
-                const io_desc * ref = find_io(af->desc->in, nm);
-                const io_desc * got = find_io(k->desc->in, nm);
-                if (!ref || !got || ref->bytes != got->bytes || ref->shape != got->shape) {
-                    GGML_ABORT("axera inkling2: attn role %s disagrees on input %s\n", key.c_str(), nm);
+        for (const auto & [key, tiers] : attn_tiers) {
+            for (const attn_tier & t : tiers) {
+                const kernel * k = t.k;
+                for (const char * nm : shared_in) {
+                    const io_desc * ref = find_io(af->desc->in, nm);
+                    const io_desc * got = find_io(k->desc->in, nm);
+                    if (!ref || !got || ref->bytes != got->bytes || ref->shape != got->shape) {
+                        GGML_ABORT("axera inkling2: attn role %s disagrees on input %s\n",
+                                   k->desc->role.c_str(), nm);
+                    }
                 }
-            }
-            for (const io_desc & ref : af->desc->out) {
-                const io_desc * got = find_io(k->desc->out, ref.name);
-                if (!got || ref.bytes != got->bytes || ref.shape != got->shape) {
-                    GGML_ABORT("axera inkling2: attn role %s disagrees on output %s\n",
-                               key.c_str(), ref.name.c_str());
+                for (const io_desc & ref : af->desc->out) {
+                    const io_desc * got = find_io(k->desc->out, ref.name);
+                    if (!got || ref.bytes != got->bytes || ref.shape != got->shape) {
+                        GGML_ABORT("axera inkling2: attn role %s disagrees on output %s\n",
+                                   k->desc->role.c_str(), ref.name.c_str());
+                    }
                 }
-            }
-            for (const auto & [name, bytes] : k->desc->packs) {
-                const io_desc * d = find_io(k->desc->in, name);
-                if (!d || (size_t) LAYERS * d->bytes != bytes) {
-                    GGML_ABORT("axera inkling2: attn role %s pack %s is not %d single-layer views\n",
-                               key.c_str(), name.c_str(), LAYERS);
+                for (const auto & [name, bytes] : k->desc->packs) {
+                    const io_desc * d = find_io(k->desc->in, name);
+                    if (!d || (size_t) LAYERS * d->bytes != bytes) {
+                        GGML_ABORT("axera inkling2: attn role %s pack %s is not %d single-layer views\n",
+                                   k->desc->role.c_str(), name.c_str(), LAYERS);
+                    }
                 }
             }
         }
@@ -680,6 +714,21 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
         GGML_ABORT("axera inkling2: manifest context %lld differs from the layered KV cells %d\n",
                    (long long) man.context, CTX);
     }
+    if (attn_v2) {
+        for (const auto & [key, tiers] : attn_tiers) {
+            const int cells = (key == "g" || key == "gm") ? CTX : CL;
+            for (const attn_tier & t : tiers) {
+                if (t.hist > cells) {
+                    GGML_ABORT("axera inkling2: attn role %s has hist %d but its slot bank holds %d cells\n",
+                               t.k->desc->role.c_str(), t.hist, cells);
+                }
+            }
+        }
+    }
+    if (mirror_kv && dk) {
+        GGML_ABORT("axera inkling2: history-window tiers use a mirrored KV bank; the layered decode tail "
+                   "kernel is not supported with this manifest (remove decode or use a full-bank package)\n");
+    }
 
     MOE_MAX_R = 0;
     for (int r : L.moe_rows) MOE_MAX_R = std::max(MOE_MAX_R, r);
@@ -720,10 +769,12 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
         for (const io_desc & d : dk->desc->out) alloc_io(dout, d);
     }
 
-    kvk_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t));
-    kvv_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * CL * sizeof(ggml_bf16_t));
-    kvk_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * CTX * sizeof(ggml_bf16_t));
-    kvv_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * CTX * sizeof(ggml_bf16_t));
+    const size_t local_stride  = sched::kv_slot_stride(CL, mirror_kv);
+    const size_t global_stride = sched::kv_slot_stride(CTX, mirror_kv);
+    kvk_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * local_stride * sizeof(ggml_bf16_t));
+    kvv_l = axera_cmm_alloc_bank((size_t) 40 * KVCH * local_stride * sizeof(ggml_bf16_t));
+    kvk_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * global_stride * sizeof(ggml_bf16_t));
+    kvv_g = axera_cmm_alloc_bank((size_t) 8 * KVCH * global_stride * sizeof(ggml_bf16_t));
     kc  = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * 1024 * sizeof(float));
     vc  = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * 1024 * sizeof(float));
     pca = axera_cmm_alloc_bank((size_t) SLOTS * (KW - 1) * H * sizeof(float));
@@ -889,6 +940,38 @@ void inkling2::build_mask_prefill(std::vector<int32_t> & ridx, std::vector<float
             if (pj < 0) continue;
             const int64_t dist = pt - pj;
             if (dist < 0 || (!full && dist >= 1024)) continue;
+            ri[j] = (int32_t) std::min<int64_t>(dist, 1024);
+            mk[j] = 0.0f;
+        }
+        for (int t = 0; t <= i; ++t) {
+            ri[Cc + t] = (int32_t) (i - t);
+            mk[Cc + t] = 0.0f;
+        }
+    }
+}
+
+// ABI v2.1: the kernel reads rel_idx/mask columns [0,hist) plus the page's last T columns.  The
+// mirrored KV view starts at position base-need, so valid history is columns 0..need-1 in
+// oldest->newest order; the rest of the window is masked.  At base=0 every history column is invalid.
+void inkling2::build_mask_window(std::vector<int32_t> & ridx, std::vector<float> & mask, int n, bool full,
+                                 int64_t base, int hist, int64_t need) {
+    const int    Cc = full ? CTX : CL;
+    const int    W  = Cc + n;
+    const char * ne = std::getenv("INKLING2_MASK_NEG");
+    const float  neg = ne ? (float) atof(ne) : -INFINITY;
+    ridx.assign((size_t) n * W, 1024);
+    mask.assign((size_t) n * W, neg);
+    const int64_t first = base - need;
+    for (int i = 0; i < n; ++i) {
+        const int64_t pt = base + i;
+        int32_t * ri = ridx.data() + (size_t) i * W;
+        float *   mk = mask.data() + (size_t) i * W;
+        for (int j = 0; j < hist; ++j) {
+            if (j >= need) continue;  // columns past the real history stay masked
+            const int64_t pj   = first + j;
+            const int64_t dist = pt - pj;
+            if (dist <= 0) continue;
+            if (!full && dist >= CL) continue;
             ri[j] = (int32_t) std::min<int64_t>(dist, 1024);
             mk[j] = 0.0f;
         }
@@ -1162,7 +1245,12 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
     const int layer = ai.layer;
     const int pass  = ai.pass;
     const int slot  = ai.slot;
-    const kernel * k = attn_kernel_for(app);
+    const attn_tier tier = attn_tier_for(app, base);
+    const kernel *  k    = tier.k;
+    const int       hist = tier.hist;
+    const int       cells = ai.full ? CTX : CL;
+    const int64_t   need  = sched::history_len(ai.full, base, CL, CTX);
+    const int       wstart = hist > 0 ? sched::window_start_cell(base, need, cells) : 0;
     const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
     const size_t page_span = (size_t) 8 * page_rows;
     const size_t page_off  = (size_t) page * page_rows;
@@ -1173,8 +1261,13 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
 
     std::vector<int32_t> rl, rg;
     std::vector<float>   ml, mg;
-    build_mask_prefill(rl, ml, posv.data(), WP, false, base);
-    build_mask_prefill(rg, mg, posv.data(), WP, true, base);
+    if (hist > 0) {
+        build_mask_window(rl, ml, WP, false, base, hist, need);
+        build_mask_window(rg, mg, WP, true, base, hist, need);
+    } else {
+        build_mask_prefill(rl, ml, posv.data(), WP, false, base);
+        build_mask_prefill(rg, mg, posv.data(), WP, true, base);
+    }
     auto put_table = [&](axera_cmm & c, const void * p, size_t n, const char * name) {
         const io_desc * d = find_io(k->desc->in, name);
         GGML_ASSERT(d && d->bytes == n);
@@ -1234,7 +1327,11 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
             // The active bank uses the app's KV rank.  The other bank is not read by this role, but
             // still needs a valid view; slot 0 keeps it in bounds (as the rl3a harness does).
             const bool used = (local_bank == !ai.full);
-            const size_t off = (size_t) (used ? sched::kv_index(app) : 0) * d.bytes;
+            const int      cells_d = (int) d.shape[0];
+            const int      start   = used ? wstart : 0;
+            const size_t   cell_b  = (size_t) KVCH * sizeof(ggml_bf16_t);
+            const size_t   off     = sched::kv_window_offset_cells(used ? sched::kv_index(app) : 0, cells_d,
+                                                                   start, mirror_kv) * cell_b;
             GGML_ASSERT(off + d.bytes <= bank->size);
             return io_view(bank, off, d.bytes);
         }
@@ -1287,7 +1384,10 @@ bool inkling2::call_attn(int app, int page, int pages, int64_t base) {
         else GGML_ABORT("axera inkling2: unknown %s output %s\n", k->desc->role.c_str(), d.name.c_str());
     }
     {
-        axera_timer tm(k->desc->role.c_str());
+        char prof[128];
+        if (hist > 0) snprintf(prof, sizeof(prof), "%s[hist=%d]", k->desc->role.c_str(), hist);
+        else          snprintf(prof, sizeof(prof), "%s[hist=full]", k->desc->role.c_str());
+        axera_timer tm(prof);
         k->run(iv, ov, k->desc->role.c_str());
     }
     commit_attn(app, base, WP);
@@ -1445,6 +1545,9 @@ void inkling2::commit_attn(int app, int64_t cell0, int rows) {
     const int  kvi   = sched::kv_index(app);  // the bank's own slot order (40 local / 8 global), not the conv slot
     axera_cmm & kb = full ? kvk_g : kvk_l;
     axera_cmm & vb = full ? kvv_g : kvv_l;
+    axera_timer tm_commit(mirror_kv ? "ink kv mirror copy+flush" : nullptr);
+    const size_t slot_stride = sched::kv_slot_stride(cells, mirror_kv);
+    const size_t slot_base   = (size_t) kvi * slot_stride;
 
     const io_desc * kd = find_io(af->desc->out, "new_k");
     GGML_ASSERT(kd && kd->shape.size() == 3);
@@ -1462,9 +1565,14 @@ void inkling2::commit_attn(int app, int64_t cell0, int rows) {
         const int64_t cell = (cell0 + t) % cells;
         for (int h = 0; h < NKV; ++h) {
             const size_t so = head_major ? ((size_t) h * WP + t) * HD : ((size_t) t * NKV + h) * HD;
-            const size_t doff = ((size_t) kvi * cells + cell) * KVCH + (size_t) h * HD;
+            const size_t doff = (slot_base + (size_t) cell) * KVCH + (size_t) h * HD;
             memcpy(dk_ + doff, sk + so, (size_t) HD * sizeof(ggml_bf16_t));
             memcpy(dv_ + doff, sv + so, (size_t) HD * sizeof(ggml_bf16_t));
+            if (mirror_kv) {
+                const size_t moff = doff + (size_t) cells * KVCH;
+                memcpy(dk_ + moff, sk + so, (size_t) HD * sizeof(ggml_bf16_t));
+                memcpy(dv_ + moff, sv + so, (size_t) HD * sizeof(ggml_bf16_t));
+            }
         }
     }
     // Flush the written cells (a local ring may wrap once).
@@ -1472,10 +1580,15 @@ void inkling2::commit_attn(int app, int64_t cell0, int rows) {
     int done = 0;
     while (done < rows) {
         const int run = (int) std::min<int64_t>(rows - done, cells - c0);
-        const size_t off = ((size_t) kvi * cells + c0) * KVCH * sizeof(ggml_bf16_t);
+        const size_t off = (slot_base + (size_t) c0) * KVCH * sizeof(ggml_bf16_t);
         const size_t n   = (size_t) run * KVCH * sizeof(ggml_bf16_t);
         kb->flush((char *) kb->vir + off, n);
         vb->flush((char *) vb->vir + off, n);
+        if (mirror_kv) {
+            const size_t moff = off + (size_t) cells * KVCH * sizeof(ggml_bf16_t);
+            kb->flush((char *) kb->vir + moff, n);
+            vb->flush((char *) vb->vir + moff, n);
+        }
         done += run;
         c0 = 0;
     }

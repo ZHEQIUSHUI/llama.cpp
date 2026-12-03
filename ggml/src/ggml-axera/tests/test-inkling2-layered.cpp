@@ -273,6 +273,95 @@ static void test_v2_kv_views() {
     for (bool b : global) CHECK(b);
 }
 
+// ABI v2.1: the smallest sufficient window wins; hist=0 is the full-bank fallback.  The table is
+// page p (base p*256) x role kind (l/lm local, g/gm global).
+static void test_history_tiers() {
+    const int64_t bases[8] = {0, 256, 512, 768, 1024, 1280, 1536, 1792};
+    const std::vector<int> rich = {256, 1024, 0};
+    // local, global
+    const int want_rich[8][2] = {{256, 256}, {256, 256}, {1024, 1024}, {1024, 1024},
+                                 {1024, 1024}, {1024, 0}, {1024, 0}, {1024, 0}};
+    for (int p = 0; p < 8; ++p) {
+        for (int full = 0; full < 2; ++full) {
+            const int64_t need = history_len(full != 0, bases[p], 1024, 2048);
+            const int got = choose_hist_tier(rich, need);
+            CHECK(got == want_rich[p][full]);
+        }
+    }
+    CHECK(history_len(false, 1024, 1024, 2048) == 1023);
+    CHECK(history_len(true, 1024, 1024, 2048) == 1024);
+    CHECK(history_len(false, 0, 1024, 2048) == 0);
+
+    // The pkg_lay4 tier set: 256 + full bank.  Pages 2..7 exceed 256 for both kinds.
+    const std::vector<int> pkg = {256, 0};
+    const int want_pkg[8] = {256, 256, 0, 0, 0, 0, 0, 0};
+    for (int p = 0; p < 8; ++p) {
+        for (int full = 0; full < 2; ++full) {
+            const int64_t need = history_len(full != 0, bases[p], 1024, 2048);
+            CHECK(choose_hist_tier(pkg, need) == want_pkg[p]);
+        }
+    }
+    // No full-bank tier and too little history is a hard failure (-1), not an implicit fallback.
+    CHECK(choose_hist_tier({256}, 256) == 256);
+    CHECK(choose_hist_tier({256}, 257) == -1);
+    CHECK(choose_hist_tier({256, 1024}, 1025) == -1);
+}
+
+// A small ring/mirror model: the window (oldest->newest) is contiguous in the mirror and every
+// valid element equals the full-bank ring cell that holds the same position.
+static void test_window_mirror() {
+    const int cells = 8;
+    std::vector<int64_t> ring(cells, -1), mirror(2 * cells, -1);
+    for (int64_t base = 0; base <= 24; ++base) {
+        for (int hist : {4, 8}) {
+            const int64_t need = history_len(false, base, cells, 2 * cells);
+            if (need > hist) continue;
+            const int start = window_start_cell(base, need, cells);
+            CHECK(start >= 0 && start < cells);
+            for (int j = 0; j < need; ++j) {
+                const int64_t p = base - need + j;
+                CHECK(p >= 0 && p < base);
+                CHECK(mirror[start + j] == p);
+                CHECK(mirror[start + j] == ring[p % cells]);
+            }
+        }
+        // The ring cell for every absolute position still matches cell_pos() after wrap.
+        for (int j = 0; j < cells; ++j) {
+            CHECK(ring[j] == cell_pos(j, base, false, cells, 2 * cells));
+        }
+        const int c = (int) (base % cells);
+        ring[c] = base;
+        mirror[c] = base;
+        mirror[c + cells] = base;
+    }
+}
+
+// The declared [cells,NKV,HD] view is at a non-zero offset for window tiers; start + cells must stay
+// inside the slot's 2*cells mirror, and the kernel's HIST read must stay inside the declared view.
+static void test_window_view_bounds() {
+    for (int cells : {8, 1024}) {
+        for (int slot = 0; slot < 4; ++slot) {
+            for (int64_t base = 0; base <= 8 * (int64_t) cells; base += cells / 4) {
+                for (int full = 0; full < 2; ++full) {
+                    const int64_t need = history_len(full != 0, base, cells, 2 * cells);
+                    for (int hist : {1, cells / 2, cells}) {
+                        if (hist <= 0 || hist < need || hist > cells) continue;
+                        const int start = window_start_cell(base, need, cells);
+                        const size_t off = kv_window_offset_cells(slot, cells, start, true);
+                        CHECK(off >= (size_t) slot * 2 * cells);
+                        CHECK(off + cells <= (size_t) (slot + 1) * 2 * cells);
+                        CHECK(off + hist <= (size_t) (slot + 1) * 2 * cells);
+                    }
+                }
+            }
+            // Without a window the whole slot is the view.
+            const size_t off = kv_window_offset_cells(slot, cells, 0, false);
+            CHECK(off == (size_t) slot * cells);
+            CHECK(off + cells <= (size_t) (slot + 1) * cells);
+        }
+    }
+}
+
 // v3 MoE declares an output-only moe_scratch; one buffer sized for the widest variant is reused.
 static void test_moe_scratch() {
     const size_t page = (size_t) 256 * 2304 * sizeof(uint16_t);
@@ -300,11 +389,15 @@ int main() {
     test_call_order(16);
     test_attn_roles();
     test_v2_kv_views();
+    test_history_tiers();
+    test_window_mirror();
+    test_window_view_bounds();
     test_moe_scratch();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
     }
-    printf("test-inkling2-layered: ok (app table, KV ring, MoE grouping, call order, attn roles, v2 views, moe scratch)\n");
+    printf("test-inkling2-layered: ok (app table, KV ring, MoE grouping, call order, attn roles, v2 views, "
+           "history tiers, window mirror, view bounds, moe scratch)\n");
     return 0;
 }
