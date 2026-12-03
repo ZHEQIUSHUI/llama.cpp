@@ -418,7 +418,10 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
     if (hash_this) {
         io_hash("pre");
     }
-    axera_thermal_guard();
+    {
+        axera_timer guard("kernel: thermal guard");
+        axera_thermal_guard();
+    }
     tpre.stop();
     bool done = false;
     if (axera_npu_async() && !async_refused) {

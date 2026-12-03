@@ -107,6 +107,14 @@ std::vector<group_visit> layer_first_path(const plan & p, int pages);
 // has no such tier.
 std::string moe_role_for(const plan & p, int pages);
 
+// Pages whose rows contain at least one requested logits row.  ``out_rows``
+// maps every row of the ``pages``-page group to its caller output row, or to
+// -1 when the caller does not need logits for that row.  A null map means
+// every row is requested.  Layer-first prefill runs the 256-row ``head`` kernel
+// on exactly these pages; the caller publishes the page before the next one
+// runs, because one page of logits (about 254 MiB) is reused in place.
+std::vector<int> logit_pages(const plan & p, int pages, const int32_t * out_rows, int rows);
+
 size_t dtype_bytes(const std::string & dtype);
 
 }  // namespace qwen4exp_layers

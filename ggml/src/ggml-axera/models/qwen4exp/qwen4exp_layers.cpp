@@ -402,6 +402,30 @@ std::string moe_role_for(const plan & p, int pages) {
     return std::string();
 }
 
+std::vector<int> logit_pages(const plan & p, int pages, const int32_t * out_rows, int rows) {
+    if (!p.layer_first) {
+        throw std::invalid_argument("logit_pages: plan is not layer-first");
+    }
+    if (pages <= 0 || pages > p.max_pages) {
+        throw std::invalid_argument("logit_pages: pages outside [1, max_pages]");
+    }
+    if (rows < pages * p.page_rows) {
+        throw std::invalid_argument("logit_pages: group has fewer rows than its pages");
+    }
+    std::vector<int> out;
+    for (int page = 0; page < pages; ++page) {
+        const int first = page * p.page_rows;
+        bool needed = false;
+        for (int r = 0; r < p.page_rows && !needed; ++r) {
+            needed = !out_rows || out_rows[first + r] >= 0;
+        }
+        if (needed) {
+            out.push_back(page);
+        }
+    }
+    return out;
+}
+
 std::vector<group_visit> layer_first_path(const plan & p, int pages) {
     if (!p.layer_first) {
         throw std::invalid_argument("layer_first_path: plan is not layer-first");
