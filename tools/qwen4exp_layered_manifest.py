@@ -15,11 +15,16 @@ import json
 from pathlib import Path
 
 
-DTYPE = {"f32": 3, "i32": 6, "bf16": 9}
+DTYPE = {"f32": 3, "i32": 6, "bf16": 9, "u8": 2}
+DTYPE_NUM = {
+    "float32": 3, "int32": 6, "bfloat16": 9,
+    "float8_e4m3fn": 11, "float4_e2m1fn_x2": 15,
+}
 HC = (
     "hc_attn_norm", "hc_attn_down", "hc_attn_up", "hc_attn_inject",
     "hc_ffn_norm", "hc_ffn_down", "hc_ffn_up", "hc_ffn_inject",
 )
+HC_FFN = ("hc_ffn_norm", "hc_ffn_down", "hc_ffn_up", "hc_ffn_inject")
 GDN = (
     "gdn_w_q", "gdn_w_k", "gdn_w_v", "gdn_w_z", "gdn_w_a", "gdn_w_b",
     "gdn_w_o", "gdn_w_q_conv", "gdn_w_k_conv", "gdn_w_v_conv",
@@ -62,41 +67,77 @@ def call_list(decode: bool = False) -> list[dict]:
     return calls
 
 
-def layered_section(rows: int, decode: bool) -> dict:
-    return {
-        "version": 1,
+def layered_section(rows: int, decode: bool, layer_first_pages: int = 0,
+                    head_pages: str = "last") -> dict:
+    if layer_first_pages and decode:
+        raise SystemExit("layer-first scheduling is prefill-only")
+    group = rows * layer_first_pages if layer_first_pages else rows
+    section = {
+        "version": 2 if layer_first_pages else 1,
         "rows": rows,
         "cores": 4,
         "residual": {
             "dtype": "f32",
-            "shape": [rows, 4, 2560],
+            "shape": [group, 4, 2560],
             "buffers": ["res0", "res1"],
             "mid": "res_mid",
         },
         "scratch": {
             "mixed_attn": {"dtype": "bf16", "shape": [rows, 2560]},
             "injection_attn": {"dtype": "bf16", "shape": [rows, 4]},
-            "mixed_ffn": {"dtype": "bf16", "shape": [rows, 2560]},
-            "injection_ffn": {"dtype": "bf16", "shape": [rows, 4]},
-            "moe_out": {"dtype": "bf16", "shape": [rows, 2560]},
+            "mixed_ffn": {"dtype": "bf16", "shape": [group, 2560]},
+            "injection_ffn": {"dtype": "bf16", "shape": [group, 4]},
+            "moe_out": {"dtype": "bf16", "shape": [group, 2560]},
             "head_mixed": {"dtype": "bf16", "shape": [rows, 2560]},
-            "res_mid": {"dtype": "f32", "shape": [rows, 4, 2560]},
+            "res_mid": {"dtype": "f32", "shape": [group, 4, 2560]},
         },
         "calls": call_list(decode),
     }
+    if layer_first_pages:
+        section.update({
+            "page_rows": rows,
+            "max_pages": layer_first_pages,
+            "moe": [{"pages": layer_first_pages, "kernel": f"pre_moe_{group}"}],
+            "head_pages": head_pages,
+        })
+        section["scratch"]["moe_scratch"] = {
+            "dtype": "bf16", "shape": [4, group + 1, 2560],
+        }
+        if group == 4096:
+            m_stride = (group // 32 + 1) * 32
+            section["scratch"]["route_token"] = {
+                "dtype": "u8", "shape": [4, 512 // 4 + 1, m_stride],
+            }
+            section["scratch"]["route_weight"] = {
+                "dtype": "bf16", "shape": [4, 512 // 4 + 1, m_stride],
+            }
+    return section
 
 
 def entry(name: str, dtype: str, shape: list[int], shared: dict[str, dict], force: bool = False) -> dict:
     if name in shared and not force and name not in POSITIONAL:
         return dict(shared[name])
-    width = {"f32": 4, "i32": 4, "bf16": 2}[dtype]
+    width = {"f32": 4, "i32": 4, "bf16": 2, "u8": 1}[dtype]
     n = width
     for dim in shape:
         n *= dim
     return {"name": name, "bytes": n, "dtype": DTYPE[dtype], "shape": shape}
 
 
-def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool) -> dict:
+def compiled_entry(entry: dict) -> dict:
+    dtype = str(entry["dtype"]).removeprefix("torch.")
+    if dtype not in DTYPE_NUM:
+        raise SystemExit(f"compile report has unsupported dtype {dtype} for {entry['name']}")
+    return {
+        "name": entry["name"],
+        "bytes": int(entry["bytes"]),
+        "dtype": DTYPE_NUM[dtype],
+        "shape": [int(v) for v in entry["shape"]],
+    }
+
+
+def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool,
+              compiled: dict | None = None) -> dict:
     res_in = entry("res_in", "f32", [rows, 4, 2560], shared)
     res_mid = entry("res_mid", "f32", [rows, 4, 2560], shared)
     mixed_a = entry("mixed_attn", "bf16", [rows, 2560], shared)
@@ -135,6 +176,33 @@ def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool) -> di
         ins.extend([res_mid, mixed_a, inj_a, mixed_f, inj_f, moe_out])
         weights = sorted(set(HC) | set(QSA) | set(MOE))
         outs = [entry("res_out", "f32", [rows, 4, 2560], shared)]
+    elif role in ("pre_gdn", "pre_qsa"):
+        res_mid_out = entry("res_mid", "f32", [rows, 4, 2560], shared, True)
+        if role == "pre_gdn":
+            ins = [
+                res_in, scalar, entry("gdn_index", "i32", [1], shared),
+                valid, entry("state_active", "f32", [1], shared),
+                mixed_a, inj_a, mixed_f, inj_f,
+            ]
+            weights = sorted(set(HC) | set(GDN))
+        else:
+            ins = [
+                res_in, scalar, entry("qsa_index", "i32", [1], shared),
+                entry("positions", "i32", [rows], shared),
+                entry("prefix", "i32", [1], shared),
+                entry("kv_length", "i32", [1], shared),
+                entry("query_count", "i32", [1], shared),
+                entry("cache_location", "i32", [2], shared),
+                entry("pages", "i32", [32], shared),
+                entry("q_cos", "bf16", [rows, 32], shared, True),
+                entry("q_sin", "bf16", [rows, 32], shared, True),
+                entry("index_cos", "bf16", [(rows + 3) // 4, 32], shared, True),
+                entry("index_sin", "bf16", [(rows + 3) // 4, 32], shared, True),
+                entry("cos_block_base", "i32", [1], shared), valid,
+                mixed_a, inj_a, mixed_f, inj_f,
+            ]
+            weights = sorted(set(HC) | set(QSA))
+        outs = [res_mid_out]
     elif role in ("ple", "dec_ple"):
         ins = [res_in, entry("ple_embd", "bf16", [1, rows, 2560], shared)]
         weights = sorted(PLE)
@@ -143,13 +211,37 @@ def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool) -> di
         ins = [res_in, entry("mixed", "bf16", [rows, 2560], shared)]
         weights = sorted(HEAD)
         outs = [entry("logits", "f32", [rows, 248320], shared)]
+    elif role in ("pre_moe_256", "pre_moe_1024", "pre_moe_4096"):
+        rows = int(role.rsplit("_", 1)[1])
+        ins = [
+            entry("res_mid", "f32", [rows, 4, 2560], shared, True),
+            entry("layer_index", "i32", [1], shared),
+            entry("mixed_ffn", "bf16", [rows, 2560], shared, True),
+            entry("injection_ffn", "bf16", [rows, 4], shared, True),
+            entry("moe_scratch", "bf16", [4, rows + 1, 2560], shared, True),
+            entry("moe_out", "bf16", [rows, 2560], shared, True),
+        ]
+        if rows == 4096:
+            # The expert-sharded kernel takes its per-core route maps as IO DDR.
+            m_stride = (rows // 32 + 1) * 32
+            ins.extend([
+                entry("route_token", "u8", [4, 512 // 4 + 1, m_stride], shared, True),
+                entry("route_weight", "bf16", [4, 512 // 4 + 1, m_stride], shared, True),
+            ])
+        weights = sorted(set(HC_FFN) | set(MOE))
+        outs = [entry("res_out", "f32", [rows, 4, 2560], shared, True)]
     else:
         raise KeyError(role)
 
-    for name in weights:
-        if name not in shared:
-            raise SystemExit(f"fused manifest has no descriptor for weight/state {name}")
-        ins.append(dict(shared[name]))
+    if compiled is not None:
+        # The compile report is the authoritative post-NVFP4 IO list: it
+        # includes the extra *_scale/*_scale2 banks and the packed FP4 shapes.
+        ins.extend(compiled_entry(item) for item in compiled.get("inputs", []))
+    else:
+        for name in weights:
+            if name not in shared:
+                raise SystemExit(f"fused manifest has no descriptor for weight/state {name}")
+            ins.append(dict(shared[name]))
     return {"file": f"{role}.axmodel", "in": ins, "out": outs}
 
 
@@ -163,11 +255,19 @@ def main() -> None:
     ap.add_argument("--keep-fused-prefill", action="store_true")
     ap.add_argument("--no-decode-layers", action="store_true", help="omit decode_layers and the dec_* roles")
     ap.add_argument("--allow-missing", action="store_true")
+    ap.add_argument("--compile-report", type=Path,
+                    help="use this compile_report.json as the authoritative weight/state IO list")
+    ap.add_argument("--no-fused", action="store_true",
+                    help="omit the old fused decode/prefill roles (required with new dense NVFP4 banks)")
+    ap.add_argument("--layer-first-pages", type=int, default=0,
+                    help="emit ABI v2 layer-first prefill with this many 256-row pages")
+    ap.add_argument("--head-pages", choices=("last", "all"), default="last")
     args = ap.parse_args()
 
     fused = json.loads(args.fused_manifest.read_text())
     shared_list = fused["kernels"]["prefill"]["in"] + fused["kernels"]["prefill"]["out"]
     shared = {item["name"]: item for item in shared_list}
+    report = json.loads(args.compile_report.read_text()) if args.compile_report else {}
     out = {
         "format": 1,
         "model": "qwen4exp",
@@ -177,25 +277,55 @@ def main() -> None:
         "kernels": {},
     }
     for role in ("layer_gdn", "layer_qsa", "ple", "head"):
-        out["kernels"][role] = make_role(role, shared, 256, False)
+        out["kernels"][role] = make_role(
+            role, shared, 256, False, compiled=report.get(role)
+        )
         path = args.kernels_dir / out["kernels"][role]["file"]
         if not args.allow_missing and not path.exists():
             raise SystemExit(f"missing compiled kernel {path}")
     if not args.no_decode_layers:
         for role in ("dec_gdn", "dec_qsa", "dec_ple", "dec_head"):
-            out["kernels"][role] = make_role(role, shared, 1, True)
+            out["kernels"][role] = make_role(
+                role, shared, 1, True, compiled=report.get(role)
+            )
             path = args.kernels_dir / out["kernels"][role]["file"]
             if not args.allow_missing and not path.exists():
                 raise SystemExit(f"missing compiled kernel {path}")
 
-    if "decode" in fused["kernels"]:
+    if not args.no_fused and "decode" in fused["kernels"]:
         dec = dict(fused["kernels"]["decode"])
         if args.decode_file:
             dec["file"] = args.decode_file
         out["kernels"]["decode"] = dec
-    if args.keep_fused_prefill and "prefill" in fused["kernels"]:
+    if not args.no_fused and args.keep_fused_prefill and "prefill" in fused["kernels"]:
         out["kernels"]["prefill"] = fused["kernels"]["prefill"]
-    out["prefill_layers"] = layered_section(256, False)
+    if args.layer_first_pages:
+        group = 256 * args.layer_first_pages
+        if group not in (256, 1024, 4096):
+            raise SystemExit("layer-first pages must give a 256/1024/4096-row MoE batch")
+        for role in ("pre_gdn", "pre_qsa"):
+            out["kernels"][role] = make_role(role, shared, 256, False)
+            path = args.kernels_dir / out["kernels"][role]["file"]
+            if not args.allow_missing and not path.exists():
+                raise SystemExit(f"missing compiled kernel {path}")
+        # Emit every MoE tier whose axmodel exists so the host can pick the
+        # largest tier that fits a batch chunk.
+        tiers = []
+        for pages in (1, 4, 16):
+            if pages > args.layer_first_pages:
+                break
+            role = f"pre_moe_{256 * pages}"
+            if not (args.kernels_dir / f"{role}.axmodel").exists():
+                continue
+            out["kernels"][role] = make_role(role, shared, 256, False)
+            tiers.append({"pages": pages, "kernel": role})
+        if not any(t["pages"] == args.layer_first_pages for t in tiers):
+            raise SystemExit(f"missing requested {f'pre_moe_{group}.axmodel'}")
+        moe_tiers = tiers
+    out["prefill_layers"] = layered_section(
+        256, False, args.layer_first_pages, args.head_pages)
+    if args.layer_first_pages:
+        out["prefill_layers"]["moe"] = moe_tiers
     if not args.no_decode_layers:
         out["decode_layers"] = layered_section(1, True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
