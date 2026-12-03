@@ -25,6 +25,7 @@ from sgl_kernel_axera.quantization import quantize_nvfp4
 
 
 NV = QT.NVFP4
+MX8 = QT.MXFP8
 Q8 = QT.Q8_0
 F32 = QT.F32
 BF16 = QT.BF16
@@ -148,6 +149,34 @@ def quant_slice(x: np.ndarray) -> tuple[np.ndarray, np.float32, float]:
     return out, gs, rmse
 
 
+def quant_slice_mxfp8(x: np.ndarray) -> tuple[np.ndarray, float]:
+    """[N,K] F32 -> OCP MXFP8 blocks (E4M3 + one E8M0 scale per 32 inputs).
+
+    The scale rule matches ``axera_quantize_row_mxfp8_f32`` in
+    ``ggml/src/ggml-axera/core/mx.h``: e = ceil(log2(amax / 448)).
+    """
+    n, k = x.shape
+    if n == 0 or k % 32:
+        raise ValueError(f"MXFP8 slice must be [N, K % 32 == 0], got {x.shape}")
+    blocks = np.ascontiguousarray(x, dtype=np.float32).reshape(n, k // 32, 32)
+    amax = np.abs(blocks).max(axis=-1)
+    amax = np.maximum(amax, np.float32(2.0**-126))
+    e = np.ceil(np.log2(amax / np.float32(448.0))).astype(np.int32)
+    e = np.clip(e, -127, 127)
+    eb = (e + 127).astype(np.uint8)
+    scaled = blocks * np.exp2(-e.astype(np.float32))[:, :, None]
+    codes = torch.from_numpy(scaled).to(torch.float8_e4m3fn).view(torch.uint8).numpy()
+    out = np.concatenate((eb[:, :, None], codes), axis=2).reshape(n, k // 32 * 33)
+
+    decoded = torch.from_numpy(codes).view(torch.float8_e4m3fn).to(torch.float32).numpy()
+    pred = (decoded * np.exp2(e.astype(np.float32))[:, :, None]).reshape(n, k)
+    rmse = float(
+        np.sqrt(np.mean((pred.astype(np.float64) - x.astype(np.float64)) ** 2))
+        / max(np.sqrt(np.mean(x.astype(np.float64) ** 2)), 1e-30)
+    )
+    return out, rmse
+
+
 def is_expert(name: str) -> bool:
     return name.endswith((".ffn_gate_up_exps.weight", ".ffn_down_exps.weight"))
 
@@ -217,6 +246,14 @@ class Report:
             "source": source,
         }
 
+    def dense_fp8(self, name: str, group: str, rmse: float, source: str) -> None:
+        self.tensors[name] = {
+            "kind": "mxfp8_dense",
+            "group": group,
+            "rel_rmse": float(rmse),
+            "source": source,
+        }
+
     def copied(self, name: str, kind: str) -> None:
         self.tensors[name] = {"kind": kind, "source": "copied"}
 
@@ -273,6 +310,16 @@ def add_dense(w: gguf.GGUFWriter, t: gguf.ReaderTensor, group: str,
     rep.dense(t.name, group, rmse, scale, t.tensor_type.name)
 
 
+def add_dense_fp8(w: gguf.GGUFWriter, t: gguf.ReaderTensor, group: str,
+                  rep: Report) -> None:
+    x = bf16_bytes_to_f32(t.data)
+    if x.ndim != 2:
+        raise ValueError(f"{t.name}: expected 2D dense tensor, got {x.shape}")
+    out, rmse = quant_slice_mxfp8(np.ascontiguousarray(x))
+    w.add_tensor(t.name, out, raw_dtype=MX8)
+    rep.dense_fp8(t.name, group, rmse, t.tensor_type.name)
+
+
 def copy_tensor(w: gguf.GGUFWriter, t: gguf.ReaderTensor, src: str) -> None:
     out = LazyFileTensor(src, t.data_offset, t.n_bytes, t.data.shape, t.data.dtype)
     w.add_tensor(t.name, out, raw_dtype=t.tensor_type)
@@ -292,8 +339,12 @@ def parse_dense_groups(value: str) -> set[str]:
 
 
 def convert(src: str, dst: str, report_path: str | None, chunk_rows: int,
-            dense_groups: set[str]) -> None:
+            dense_groups: set[str], dense_fp8_groups: set[str],
+            copy_src: str | None = None) -> None:
     r = gguf.GGUFReader(src)
+    copy_reader = (
+        gguf.GGUFReader(copy_src) if copy_src and copy_src != src else None
+    )
     arch = r.fields["general.architecture"].contents()
     w = gguf.GGUFWriter(dst, arch, use_temp_file=False)
     w.data_alignment = int(r.alignment)
@@ -315,6 +366,28 @@ def convert(src: str, dst: str, report_path: str | None, chunk_rows: int,
     started = time.time()
     total = len(r.tensors)
     by_name = {t.name: t for t in r.tensors}
+    copy_by_name = (
+        {t.name: t for t in copy_reader.tensors} if copy_reader else None
+    )
+
+    def copy_pair(t: gguf.ReaderTensor) -> tuple[gguf.ReaderTensor, str]:
+        if copy_by_name is None:
+            return t, src
+        alt = copy_by_name.get(t.name)
+        if alt is None:
+            raise ValueError(f"{t.name}: missing from copy source {copy_src}")
+        if (
+            alt.tensor_type != t.tensor_type
+            or int(alt.n_bytes) != int(t.n_bytes)
+            or tuple(alt.data.shape) != tuple(t.data.shape)
+        ):
+            raise ValueError(
+                f"{t.name}: copy source layout mismatch "
+                f"({alt.tensor_type.name} {alt.data.shape} {alt.n_bytes} vs "
+                f"{t.tensor_type.name} {t.data.shape} {t.n_bytes})"
+            )
+        return alt, copy_src
+
     for i, t in enumerate(r.tensors):
         group = dense_group(t.name)
         if t.name.endswith(".scale"):
@@ -325,11 +398,13 @@ def convert(src: str, dst: str, report_path: str | None, chunk_rows: int,
                 add_expert(w, t, rep)
                 kind = "nvfp4"
             elif t.tensor_type == NV:
-                copy_tensor(w, t, src)
+                copy_t, copy_path = copy_pair(t)
+                copy_tensor(w, copy_t, copy_path)
                 sidecar = by_name.get(scale_name(t.name))
                 if sidecar is None:
                     raise ValueError(f"{t.name}: missing NVFP4 scale sidecar")
-                copy_tensor(w, sidecar, src)
+                sidecar, sidecar_path = copy_pair(sidecar)
+                copy_tensor(w, sidecar, sidecar_path)
                 kind = "nvfp4-copy"
             else:
                 raise ValueError(f"{t.name}: expected BF16/NVFP4 expert, got {t.tensor_type.name}")
@@ -339,11 +414,19 @@ def convert(src: str, dst: str, report_path: str | None, chunk_rows: int,
                 rep.embedding(t.name, int(t.data.shape[0]), "bf16")
                 kind = "q8_0"
             elif t.tensor_type == Q8:
-                copy_tensor(w, t, src)
+                copy_t, copy_path = copy_pair(t)
+                copy_tensor(w, copy_t, copy_path)
                 rep.copied(t.name, "q8_0")
                 kind = "q8_0-copy"
             else:
                 raise ValueError(f"{t.name}: expected BF16/Q8_0 embedding, got {t.tensor_type.name}")
+        elif group is not None and group in dense_fp8_groups:
+            if t.tensor_type != BF16:
+                raise ValueError(f"{t.name}: expected BF16 dense source, got {t.tensor_type.name}")
+            if len(t.data.shape) != 2 or int(t.data.shape[1]) % 32:
+                raise ValueError(f"{t.name}: dense MXFP8 needs [N, K%32], got {t.data.shape}")
+            add_dense_fp8(w, t, group, rep)
+            kind = f"mxfp8-dense:{group}"
         elif group is not None and group in dense_groups:
             if t.tensor_type != BF16:
                 raise ValueError(f"{t.name}: expected BF16 dense source, got {t.tensor_type.name}")
@@ -352,12 +435,24 @@ def convert(src: str, dst: str, report_path: str | None, chunk_rows: int,
             add_dense(w, t, group, rep)
             kind = f"nvfp4-dense:{group}"
         else:
-            copy_tensor(w, t, src)
+            # A dense group that is deliberately left out of both quantised
+            # sets is a BF16 keep: copy it from the primary source.  Everything
+            # else (experts, norms, embeddings) is identical in the copy
+            # source and can be streamed from there.
+            if group is not None:
+                copy_t, copy_path = t, src
+            else:
+                copy_t, copy_path = copy_pair(t)
+            copy_tensor(w, copy_t, copy_path)
             if t.tensor_type == NV:
                 sidecar = by_name.get(scale_name(t.name))
                 if sidecar is None:
                     raise ValueError(f"{t.name}: missing NVFP4 scale sidecar")
-                copy_tensor(w, sidecar, src)
+                if group is not None:
+                    sidecar, sidecar_path = sidecar, src
+                else:
+                    sidecar, sidecar_path = copy_pair(sidecar)
+                copy_tensor(w, sidecar, sidecar_path)
             if group is not None:
                 rep.copied(t.name, f"bf16:{group}")
             kind = t.tensor_type.name
@@ -374,8 +469,10 @@ def convert(src: str, dst: str, report_path: str | None, chunk_rows: int,
             json.dump(
                 {
                     "source": src,
+                    "copy_source": copy_src,
                     "chunk_rows": chunk_rows,
                     "dense_groups": sorted(dense_groups),
+                    "dense_fp8_groups": sorted(dense_fp8_groups),
                     "elapsed_s": time.time() - started,
                     "tensors": rep.tensors,
                 },
@@ -393,16 +490,30 @@ def main() -> None:
     ap.add_argument("--chunk-rows", type=int, default=4_000_000)
     ap.add_argument(
         "--dense-groups", default="none",
-        help="comma-separated gdn,qsa,hc,ple,shared,lm_head; 'all' or 'none'",
+        help="NVFP4 dense groups (gdn,qsa,hc,ple,shared,lm_head); 'all' or 'none'",
+    )
+    ap.add_argument(
+        "--dense-fp8-groups", default="none",
+        help="MXFP8 dense groups (gdn,qsa,hc,ple,shared,lm_head); 'all' or 'none'",
+    )
+    ap.add_argument(
+        "--copy-source", default=None,
+        help="optional second GGUF to stream unchanged tensors from; dense "
+             "groups still read from src, kept-BF16 groups still read from src",
     )
     a = ap.parse_args()
     if a.chunk_rows <= 0:
         ap.error("--chunk-rows must be positive")
     try:
         dense_groups = parse_dense_groups(a.dense_groups)
+        dense_fp8_groups = parse_dense_groups(a.dense_fp8_groups)
     except ValueError as exc:
         ap.error(str(exc))
-    convert(a.src, a.dst, a.report, a.chunk_rows, dense_groups)
+    overlap = dense_groups & dense_fp8_groups
+    if overlap:
+        ap.error(f"dense group in both NVFP4 and FP8: {sorted(overlap)}")
+    convert(a.src, a.dst, a.report, a.chunk_rows, dense_groups,
+            dense_fp8_groups, a.copy_source)
 
 
 if __name__ == "__main__":

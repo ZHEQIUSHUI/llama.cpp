@@ -416,6 +416,30 @@ void quantize_row_nvfp4_ref(const float * GGML_RESTRICT x, block_nvfp4 * GGML_RE
     }
 }
 
+void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < qk; j++) {
+            amax = fmaxf(amax, fabsf(x[i*qk + j]));
+        }
+        amax = fmaxf(amax, ldexpf(1.0f, -126));
+        int e = (int) ceilf(log2f(amax / 448.0f));
+        e = e < -127 ? -127 : (e > 127 ? 127 : e);
+        y[i].e = (uint8_t) (e + 127);
+
+        const float inv = ldexpf(1.0f, -e);
+        for (int j = 0; j < qk; j++) {
+            y[i].qs[j] = ggml_fp32_to_e4m3(x[i*qk + j] * inv);
+        }
+    }
+}
+
 void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK1_0;
 
@@ -607,6 +631,21 @@ void dequantize_row_nvfp4(const block_nvfp4 * GGML_RESTRICT x, float * GGML_REST
                 yb[j + 0       ] = v0*d;
                 yb[j + qk_sub/2] = v1*d;
             }
+        }
+    }
+}
+
+void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_MXFP8;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_E8M0_TO_FP32(x[i].e);
+        for (int j = 0; j < qk; j++) {
+            y[i*qk + j] = ggml_e4m3_to_fp32(x[i].qs[j]) * d;
         }
     }
 }
@@ -5536,6 +5575,12 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_NVFP4:
             {
                 // UE4M3 scales are uint8_t — all byte values are valid
+                GGML_UNUSED(data);
+                GGML_UNUSED(nb);
+            } break;
+        case GGML_TYPE_MXFP8:
+            {
+                // E8M0 scales are uint8_t except 0xFF (NaN); E4M3 bytes are unchecked.
                 GGML_UNUSED(data);
                 GGML_UNUSED(nb);
             } break;
