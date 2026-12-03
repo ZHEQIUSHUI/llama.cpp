@@ -353,6 +353,11 @@ def convert(src: str, dst: str, report_path: str | None, chunk_rows: int,
             kind = f"nvfp4-dense:{group}"
         else:
             copy_tensor(w, t, src)
+            if t.tensor_type == NV:
+                sidecar = by_name.get(scale_name(t.name))
+                if sidecar is None:
+                    raise ValueError(f"{t.name}: missing NVFP4 scale sidecar")
+                copy_tensor(w, sidecar, src)
             if group is not None:
                 rep.copied(t.name, f"bf16:{group}")
             kind = t.tensor_type.name
