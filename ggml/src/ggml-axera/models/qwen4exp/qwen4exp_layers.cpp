@@ -158,6 +158,9 @@ size_t dtype_bytes(const std::string & dtype) {
     if (dtype == "bf16") {
         return 2;
     }
+    if (dtype == "u8") {
+        return 1;
+    }
     if (dtype == "fp8") {
         return 1;
     }
@@ -184,8 +187,12 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
     p.version = (int) integer(j, "version", section, "");
     p.rows    = (int) integer(j, "rows", section, "");
     p.cores   = (int) integer(j, "cores", section, "");
-    if (p.version != 1) {
-        fail(section, "version", "expected 1");
+    if (decode) {
+        if (p.version != 1) {
+            fail(section, "version", "expected 1 for decode_layers");
+        }
+    } else if (p.version != 1 && p.version != 2) {
+        fail(section, "version", "expected 1 or 2 for prefill_layers");
     }
     const int want_rows = decode ? 1 : 256;
     if (p.rows != want_rows) {
@@ -195,15 +202,55 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
         fail(section, "cores", "expected 4");
     }
 
+    int group_rows = p.rows;
+    if (p.version == 2) {
+        p.layer_first = true;
+        p.page_rows   = (int) integer(j, "page_rows", section, "");
+        p.max_pages   = (int) integer(j, "max_pages", section, "");
+        if (p.page_rows != 256) {
+            fail(section, "page_rows", "expected 256");
+        }
+        if (p.max_pages != 1 && p.max_pages != 4 && p.max_pages != 16) {
+            fail(section, "max_pages", "expected 1, 4 or 16");
+        }
+        group_rows = p.page_rows * p.max_pages;
+        p.head_pages = string(j, "head_pages", section, "");
+        if (p.head_pages != "last" && p.head_pages != "all") {
+            fail(section, "head_pages", "expected 'last' or 'all'");
+        }
+        if (!j.contains("moe") || !j.at("moe").is_array() || j.at("moe").empty()) {
+            fail(section, "moe", "must be a non-empty array of {pages,kernel}");
+        }
+        for (size_t i = 0; i < j.at("moe").size(); ++i) {
+            const json & m = j.at("moe").at(i);
+            if (!m.is_object()) {
+                fail(section, "moe[" + std::to_string(i) + "]", "must be an object");
+            }
+            moe_tier t;
+            const int pages = (int) integer(m, "pages", section, "moe[" + std::to_string(i) + "]");
+            t.role = string(m, "kernel", section, "moe[" + std::to_string(i) + "]");
+            if (pages != 1 && pages != 4 && pages != 16) {
+                fail(section, "moe[" + std::to_string(i) + "].pages", "expected 1, 4 or 16");
+            }
+            t.rows = pages * p.page_rows;
+            const std::string want = "pre_moe_" + std::to_string(t.rows);
+            if (t.role != want) {
+                fail(section, "moe[" + std::to_string(i) + "].kernel", "expected " + want);
+            }
+            p.moe_tiers.push_back(std::move(t));
+        }
+    }
+
     const json & residual = *object(j, "residual", section, "residual");
     p.residual_dtype = string(residual, "dtype", section, "residual");
     p.residual_shape = shape(residual, section, "residual");
     if (p.residual_dtype != "f32") {
         fail(section, "residual.dtype", "expected f32");
     }
-    const std::vector<int64_t> want_residual = { p.rows, 4, 2560 };
+    const std::vector<int64_t> want_residual = { group_rows, 4, 2560 };
     if (p.residual_shape != want_residual) {
-        fail(section, "residual.shape", decode ? "expected [1,4,2560]" : "expected [256,4,2560]");
+        fail(section, "residual.shape", decode ? "expected [1,4,2560]"
+             : p.layer_first ? "expected [page_rows*max_pages,4,2560]" : "expected [256,4,2560]");
     }
     p.residual_bytes = dtype_bytes(p.residual_dtype);
     for (int64_t d : p.residual_shape) {
@@ -234,13 +281,16 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
         p.scratch.push_back(std::move(t));
     }
 
-    require_scratch(p, p.residual_mid, "f32", section, { p.rows, 4, 2560 });
+    require_scratch(p, p.residual_mid, "f32", section, { group_rows, 4, 2560 });
     require_scratch(p, "mixed_attn", "bf16", section, { p.rows, 2560 });
     require_scratch(p, "injection_attn", "bf16", section, { p.rows, 4 });
-    require_scratch(p, "mixed_ffn", "bf16", section, { p.rows, 2560 });
-    require_scratch(p, "injection_ffn", "bf16", section, { p.rows, 4 });
-    require_scratch(p, "moe_out", "bf16", section, { p.rows, 2560 });
+    require_scratch(p, "mixed_ffn", "bf16", section, { group_rows, 2560 });
+    require_scratch(p, "injection_ffn", "bf16", section, { group_rows, 4 });
+    require_scratch(p, "moe_out", "bf16", section, { group_rows, 2560 });
     require_scratch(p, "head_mixed", "bf16", section, { p.rows, 2560 });
+    if (p.layer_first) {
+        require_scratch(p, "moe_scratch", "bf16", section, { 4, group_rows + 1, 2560 });
+    }
 
     if (!j.contains("calls") || !j.at("calls").is_array()) {
         fail(section, "calls", "must be an array");
@@ -289,7 +339,26 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
         : std::array<const char *, 4>{ "layer_gdn", "layer_qsa", "ple", "head" };
     for (const char * role : roles) {
         if (!root.at("kernels").contains(role)) {
+            if (p.layer_first && (!decode) && std::string(role) == "layer_gdn") {
+                continue;  // v2 layer-first uses pre_gdn/pre_qsa instead
+            }
+            if (p.layer_first && (!decode) && std::string(role) == "layer_qsa") {
+                continue;
+            }
             fail(section, "", std::string("manifest kernels has no ") + role);
+        }
+    }
+    if (p.layer_first) {
+        const std::array<const char *, 2> mixers = { "pre_gdn", "pre_qsa" };
+        for (const char * role : mixers) {
+            if (!root.at("kernels").contains(role)) {
+                fail(section, "", std::string("manifest kernels has no ") + role);
+            }
+        }
+        for (const moe_tier & t : p.moe_tiers) {
+            if (!root.at("kernels").contains(t.role)) {
+                fail(section, "", std::string("manifest kernels has no ") + t.role);
+            }
         }
     }
     return p;
@@ -319,6 +388,62 @@ std::vector<visit> execution_path(const plan & p) {
             std::swap(cur, next);
         }
         out.push_back(v);
+    }
+    return out;
+}
+
+std::string moe_role_for(const plan & p, int pages) {
+    const int rows = pages * p.page_rows;
+    for (const moe_tier & t : p.moe_tiers) {
+        if (t.rows == rows) {
+            return t.role;
+        }
+    }
+    return std::string();
+}
+
+std::vector<group_visit> layer_first_path(const plan & p, int pages) {
+    if (!p.layer_first) {
+        throw std::invalid_argument("layer_first_path: plan is not layer-first");
+    }
+    if (pages <= 0 || pages > p.max_pages) {
+        throw std::invalid_argument("layer_first_path: pages outside [1, max_pages]");
+    }
+    if (moe_role_for(p, pages).empty()) {
+        throw std::invalid_argument("layer_first_path: manifest has no MoE tier for " +
+                                    std::to_string(pages) + " pages");
+    }
+    std::vector<group_visit> out;
+    out.reserve(p.calls.size() * (size_t) pages + 48);
+    int cur = 0, next = 1;
+    auto push = [&](const call * step, bool moe, int layer, int page) {
+        group_visit v;
+        v.step    = step;
+        v.moe     = moe;
+        v.layer   = layer;
+        v.page    = page;
+        v.res_in  = cur;
+        v.res_out = next;
+        out.push_back(v);
+    };
+    for (const call & c : p.calls) {
+        if (c.kernel == kind::gdn || c.kernel == kind::qsa) {
+            for (int page = 0; page < pages; ++page) {
+                push(&c, false, c.layer, page);
+            }
+            push(nullptr, true, c.layer, -1);
+            std::swap(cur, next);
+        } else if (c.kernel == kind::ple) {
+            for (int page = 0; page < pages; ++page) {
+                push(&c, false, -1, page);
+            }
+            std::swap(cur, next);
+        } else if (c.kernel == kind::head) {
+            const int first = p.head_pages == "last" ? pages - 1 : 0;
+            for (int page = first; page < pages; ++page) {
+                push(&c, false, -1, page);
+            }
+        }
     }
     return out;
 }

@@ -34,6 +34,11 @@ struct call {
     int  index  = -1;
 };
 
+struct moe_tier {
+    int         rows = 0;   // pages * page_rows
+    std::string role;       // pre_moe_256/1024/4096
+};
+
 struct plan {
     int                                   version = 0;
     bool                                  decode  = false;
@@ -44,8 +49,33 @@ struct plan {
     std::vector<std::string>              residual_buffers;
     std::string                           residual_mid;
     size_t                                residual_bytes = 0;
+
+    // ABI v2 layer-first prefill.  ``page_rows`` is the mixer page (256); the
+    // residual ping-pong buffers hold ``max_pages`` contiguous pages so one
+    // MoE call can consume a whole group.  v1 prefill/decode leave
+    // ``layer_first`` false.
+    bool                                  layer_first = false;
+    int                                   page_rows   = 0;
+    int                                   max_pages   = 0;
+    std::string                           head_pages  = "last";
+    std::vector<moe_tier>                 moe_tiers;
+
     std::vector<tensor>                   scratch;
     std::vector<call>                     calls;
+};
+
+// One step of the layer-first schedule.  ``step == nullptr && moe`` is a
+// trailing MoE call for ``layer``; otherwise it is the mixer/PLE/head ``step``
+// for page ``page``.  Mixer steps read the residual page ``res_in`` and write
+// res_mid; PLE steps read ``res_in`` and write ``res_out``; a MoE step writes
+// the whole ``res_out`` buffer.  Head steps only read ``res_in``.
+struct group_visit {
+    const call * step    = nullptr;
+    bool         moe     = false;
+    int          layer   = -1;
+    int          page    = -1;
+    int          res_in  = 0;
+    int          res_out = 1;
 };
 
 // One scheduled kernel and the residual buffers it reads/writes.  A head call
@@ -66,6 +96,16 @@ plan parse_decode(const std::string & manifest_json);
 
 // The host exchange order derived from the validated call list.
 std::vector<visit> execution_path(const plan & p);
+
+// ABI v2 layer-first order for one MoE group of ``pages`` 256-row pages.  For
+// every layer it emits the P mixer calls in page order, then one MoE call.
+// PLE is emitted for every page between layer 0 and layer 1.  Head is emitted
+// for the last page (``head_pages == "last"``) or every page ("all").
+std::vector<group_visit> layer_first_path(const plan & p, int pages);
+
+// The MoE role that serves exactly ``pages`` pages, or "" when the manifest
+// has no such tier.
+std::string moe_role_for(const plan & p, int pages);
 
 size_t dtype_bytes(const std::string & dtype);
 

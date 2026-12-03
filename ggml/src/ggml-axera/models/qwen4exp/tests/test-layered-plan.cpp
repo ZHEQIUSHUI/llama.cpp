@@ -158,6 +158,112 @@ static void check_plan(const plan & p, bool decode) {
     }
 }
 
+
+static std::string make_layer_first_manifest(int pages) {
+    const int group = pages * 256;
+    std::ostringstream s;
+    auto role = [&](const char * name, const std::string & body) {
+        s << R"(")" << name << R"(":{)" << body << "},";
+    };
+    s << R"({"kernels":{)";
+    for (const char * name : { "pre_gdn", "pre_qsa", "pre_moe_256", "pre_moe_1024",
+                               "pre_moe_4096", "layer_gdn", "layer_qsa", "ple", "head" }) {
+        s << R"(")" << name << R"(":{},)";
+    }
+    s.seekp(-1, std::ios_base::cur);
+    s << "}," << R"("prefill_layers":{)"
+      << R"("version":2,"rows":256,"cores":4,"page_rows":256,)"
+      << R"("max_pages":)" << pages << ","
+      << R"("head_pages":"last",)"
+      << R"("moe":[{)"
+      << R"("pages":)" << pages << R"(,"kernel":"pre_moe_)" << group << R"("}],)"
+      << R"("residual":{"dtype":"f32","shape":[)" << group
+      << R"(,4,2560],"buffers":["res0","res1"],"mid":"res_mid"},)"
+      << R"("scratch":{)"
+      << R"("mixed_attn":{"dtype":"bf16","shape":[256,2560]},)"
+      << R"("injection_attn":{"dtype":"bf16","shape":[256,4]},)"
+      << R"("mixed_ffn":{"dtype":"bf16","shape":[)" << group << R"(,2560]},)"
+      << R"("injection_ffn":{"dtype":"bf16","shape":[)" << group << R"(,4]},)"
+      << R"("moe_out":{"dtype":"bf16","shape":[)" << group << R"(,2560]},)"
+      << R"("head_mixed":{"dtype":"bf16","shape":[256,2560]},)"
+      << R"("res_mid":{"dtype":"f32","shape":[)" << group << R"(,4,2560]},)"
+      << R"("moe_scratch":{"dtype":"bf16","shape":[4,)" << group + 1 << R"(,2560]})";
+    s << R"(},"calls":[)";
+
+    std::vector<std::string> calls;
+    calls.push_back("{\"kernel\":\"layer_gdn\",\"layer\":0,\"index\":0}");
+    calls.push_back("{\"kernel\":\"ple\"}");
+    for (int layer = 1; layer < 48; ++layer) {
+        std::ostringstream c;
+        if (layer % 4 == 3) {
+            c << R"({"kernel":"layer_qsa","layer":)" << layer << R"(,"index":)" << layer / 4 << "}";
+        } else {
+            c << R"({"kernel":"layer_gdn","layer":)" << layer << R"(,"index":)" << layer - layer / 4 << "}";
+        }
+        calls.push_back(c.str());
+    }
+    calls.push_back("{\"kernel\":\"head\"}");
+    for (size_t i = 0; i < calls.size(); ++i) {
+        s << (i ? "," : "") << calls[i];
+    }
+    s << "]}}";
+    return s.str();
+}
+
+static void check_layer_first(const std::string & text, int pages) {
+    const plan p = parse_prefill(text);
+    if (!p.layer_first || p.max_pages != pages || p.page_rows != 256) {
+        throw std::runtime_error("layer-first plan constants are wrong");
+    }
+    if (moe_role_for(p, pages) != "pre_moe_" + std::to_string(pages * 256)) {
+        throw std::runtime_error("layer-first MoE role is wrong");
+    }
+    if (!moe_role_for(p, pages == 1 ? 4 : 1).empty()) {
+        throw std::runtime_error("unexpected MoE role for an absent tier");
+    }
+    const std::vector<group_visit> path = layer_first_path(p, pages);
+    const size_t want = (size_t) (48 * pages + 48 + pages + 1);
+    if (path.size() != want) {
+        throw std::runtime_error("layer-first path length is wrong");
+    }
+    int cur = 0, next = 1;
+    size_t at = 0;
+    for (int layer = 0; layer < 48; ++layer) {
+        for (int page = 0; page < pages; ++page) {
+            const group_visit & v = path[at++];
+            if (v.moe || v.page != page || v.layer != layer || v.res_in != cur || v.res_out != next ||
+                v.step->layer != layer || v.step->kernel != (layer % 4 == 3 ? kind::qsa : kind::gdn)) {
+                throw std::runtime_error("mixer step order/buffer is wrong");
+            }
+        }
+        const group_visit & m = path[at++];
+        if (!m.moe || m.step != nullptr || m.layer != layer || m.res_out != next || m.page != -1) {
+            throw std::runtime_error("MoE step order/buffer is wrong");
+        }
+        std::swap(cur, next);
+        if (layer == 0) {
+            for (int page = 0; page < pages; ++page) {
+                const group_visit & v = path[at++];
+                if (v.moe || v.page != page || v.step->kernel != kind::ple || v.res_in != cur ||
+                    v.res_out != next) {
+                    throw std::runtime_error("PLE step order/buffer is wrong");
+                }
+            }
+            std::swap(cur, next);
+        }
+    }
+    const group_visit & h = path[at++];
+    if (at != path.size() || h.moe || h.step->kernel != kind::head || h.page != pages - 1 ||
+        h.res_in != cur) {
+        throw std::runtime_error("head step order/buffer is wrong");
+    }
+    try {
+        (void) layer_first_path(p, pages + 1);
+        throw std::runtime_error("layer_first_path accepted more pages than max_pages");
+    } catch (const std::invalid_argument &) {
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc > 1) {
         std::ifstream f(argv[1]);
@@ -189,6 +295,12 @@ int main(int argc, char ** argv) {
     expect_throw("missing decode_layers", R"({"kernels":{}})", true);
     expect_throw("decode section is not prefill", make_manifest(true), false);
     expect_throw("prefill section is not decode", make_manifest(false), true);
+
+    check_layer_first(make_layer_first_manifest(1), 1);
+    check_layer_first(make_layer_first_manifest(4), 4);
+    check_layer_first(make_layer_first_manifest(16), 16);
+    std::printf("ok: layer-first 1/4/16 pages: mixer pages in order, then one MoE per layer, "
+                "PLE after layer 0, head on the last page\n");
 
     std::printf("ok: prefill and decode each schedule 50 calls, 49 residual swaps, "
                 "36 GDN + 12 QSA state rows\n");

@@ -103,14 +103,6 @@ def layered_section(rows: int, decode: bool, layer_first_pages: int = 0,
         section["scratch"]["moe_scratch"] = {
             "dtype": "bf16", "shape": [4, group + 1, 2560],
         }
-        if group == 4096:
-            m_stride = (group // 32 + 1) * 32
-            section["scratch"]["route_token"] = {
-                "dtype": "u8", "shape": [4, 512 // 4 + 1, m_stride],
-            }
-            section["scratch"]["route_weight"] = {
-                "dtype": "bf16", "shape": [4, 512 // 4 + 1, m_stride],
-            }
     return section
 
 
@@ -221,13 +213,6 @@ def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool,
             entry("moe_scratch", "bf16", [4, rows + 1, 2560], shared, True),
             entry("moe_out", "bf16", [rows, 2560], shared, True),
         ]
-        if rows == 4096:
-            # The expert-sharded kernel takes its per-core route maps as IO DDR.
-            m_stride = (rows // 32 + 1) * 32
-            ins.extend([
-                entry("route_token", "u8", [4, 512 // 4 + 1, m_stride], shared, True),
-                entry("route_weight", "bf16", [4, 512 // 4 + 1, m_stride], shared, True),
-            ])
         weights = sorted(set(HC_FFN) | set(MOE))
         outs = [entry("res_out", "f32", [rows, 4, 2560], shared, True)]
     else:
