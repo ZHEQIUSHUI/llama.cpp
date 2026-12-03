@@ -76,7 +76,7 @@ const std::set<std::string> dynamic_names = {
 
 // Layered kernels receive these activations as IO slots rather than banks.
 const std::set<std::string> layered_io_names = {
-    "res_in", "res_mid", "mixed_attn", "injection_attn", "mixed_ffn", "injection_ffn", "moe_out", "mixed",
+    "res_in", "res_mid", "mixed_attn", "injection_attn", "mixed_ffn", "injection_ffn", "moe_out", "moe_scratch", "mixed",
 };
 
 struct ngram_cfg {
@@ -714,12 +714,19 @@ void qwen4exp::init_layered_group(const qwen4exp_layers::plan & p, layered_runti
     for (const qwen4exp_layers::moe_tier & t : p.moe_tiers) {
         const kernel & moe = man.get(t.role);
         const size_t rows = (size_t) t.rows;
-        check_in(moe, "res_mid", group_res);
-        check_in(moe, "mixed_ffn", group_ffn);
-        check_in(moe, "injection_ffn", group_inj);
+        const size_t tier_res = rows * BRANCHES * HIDDEN * sizeof(float);
+        const size_t tier_ffn = rows * HIDDEN * sizeof(ggml_bf16_t);
+        const size_t tier_inj = rows * BRANCHES * sizeof(ggml_bf16_t);
+        if (tier_res > group_res || tier_ffn > group_ffn || tier_inj > group_inj) {
+            GGML_ABORT("axera qwen4exp: MoE tier %s is larger than the %d-page group\n",
+                       t.role.c_str(), p.max_pages);
+        }
+        check_in(moe, "res_mid", tier_res);
+        check_in(moe, "mixed_ffn", tier_ffn);
+        check_in(moe, "injection_ffn", tier_inj);
         check_in(moe, "moe_scratch", 4 * (rows + 1) * HIDDEN * sizeof(ggml_bf16_t));
-        check_in(moe, "moe_out", rows * HIDDEN * sizeof(ggml_bf16_t));
-        check_out(moe, "res_out", group_res);
+        check_in(moe, "moe_out", tier_ffn);
+        check_out(moe, "res_out", tier_res);
     }
     const kernel & ple = man.get("ple");
     check_in(ple, "res_in", page_res);
@@ -765,25 +772,38 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
     const size_t page_res = (size_t) p.page_rows * BRANCHES * HIDDEN * sizeof(float);
     const size_t page_ffn = (size_t) p.page_rows * HIDDEN * sizeof(ggml_bf16_t);
     const size_t page_inj = (size_t) p.page_rows * BRANCHES * sizeof(ggml_bf16_t);
-    const size_t poff = (size_t) v.page * page_res;
+    const size_t poff = v.moe ? 0 : (size_t) v.page * page_res;
 
     auto at = [](const axera_cmm & c, size_t off, size_t bytes) {
         return axera_io(c.get(), (uint8_t *) c->vir + off, bytes);
+    };
+    auto checked = [&](const axera_cmm & c, const std::string & storage, size_t capacity,
+                       size_t off, size_t bytes, const char * role, const char * name) {
+        if (off > capacity || bytes > capacity - off) {
+            GGML_ABORT("axera qwen4exp: %s IO %s offsets [%zu,%zu) exceed %s (%zu bytes)\n",
+                       role, name, off, off + bytes, storage.c_str(), capacity);
+        }
+        return at(c, off, bytes);
     };
 
     std::vector<AX_ENGINE_IO_BUFFER_T> in;
     in.reserve(k.desc->in.size());
     for (const io_desc & d : k.desc->in) {
         if (d.name == "res_in") {
-            in.push_back(at(rt.res[v.res_in], poff, d.bytes));
+            in.push_back(checked(rt.res[v.res_in], "residual", p.residual_bytes, poff, d.bytes,
+                                 role.c_str(), d.name.c_str()));
         } else if (d.name == "res_mid" && v.moe) {
-            in.push_back(axera_io(rt.scratch.at("res_mid"), d.bytes));
+            in.push_back(checked(rt.scratch.at("res_mid"), "res_mid", rt.scratch_b.at("res_mid"), 0,
+                                 d.bytes, role.c_str(), d.name.c_str()));
         } else if (d.name == "mixed_ffn") {
-            in.push_back(v.moe ? axera_io(rt.scratch.at("mixed_ffn"), d.bytes)
-                               : at(rt.scratch.at("mixed_ffn"), (size_t) v.page * page_ffn, d.bytes));
+            const size_t off = v.moe ? 0 : (size_t) v.page * page_ffn;
+            in.push_back(checked(rt.scratch.at("mixed_ffn"), "mixed_ffn", rt.scratch_b.at("mixed_ffn"),
+                                 off, d.bytes, role.c_str(), d.name.c_str()));
         } else if (d.name == "injection_ffn") {
-            in.push_back(v.moe ? axera_io(rt.scratch.at("injection_ffn"), d.bytes)
-                               : at(rt.scratch.at("injection_ffn"), (size_t) v.page * page_inj, d.bytes));
+            const size_t off = v.moe ? 0 : (size_t) v.page * page_inj;
+            in.push_back(checked(rt.scratch.at("injection_ffn"), "injection_ffn",
+                                 rt.scratch_b.at("injection_ffn"), off, d.bytes,
+                                 role.c_str(), d.name.c_str()));
         } else if (state_names.count(d.name)) {
             in.push_back(axera_io(states.at(d.name), d.bytes));
         } else if (dynamic_names.count(d.name)) {
@@ -800,16 +820,13 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
     out.reserve(k.desc->out.size());
     for (const io_desc & d : k.desc->out) {
         if (d.name == "res_mid") {
-            out.push_back(at(rt.scratch.at("res_mid"), poff, d.bytes));
+            out.push_back(checked(rt.scratch.at("res_mid"), "res_mid", rt.scratch_b.at("res_mid"), poff,
+                                  d.bytes, role.c_str(), d.name.c_str()));
             out_bufs.push_back(&rt.scratch.at("res_mid"));
         } else if (d.name == "res_out") {
-            if (v.moe) {
-                out.push_back(axera_io(rt.res[v.res_out], d.bytes));
-                out_bufs.push_back(&rt.res[v.res_out]);
-            } else {
-                out.push_back(at(rt.res[v.res_out], poff, d.bytes));
-                out_bufs.push_back(&rt.res[v.res_out]);
-            }
+            out.push_back(checked(rt.res[v.res_out], "residual", p.residual_bytes, poff, d.bytes,
+                                  role.c_str(), d.name.c_str()));
+            out_bufs.push_back(&rt.res[v.res_out]);
         } else if (d.name == "logits") {
             out.push_back(axera_io(rt.logits, d.bytes));
             out_bufs.push_back(&rt.logits);

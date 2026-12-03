@@ -286,8 +286,8 @@ def main() -> None:
         out["kernels"]["prefill"] = fused["kernels"]["prefill"]
     if args.layer_first_pages:
         group = 256 * args.layer_first_pages
-        if group not in (256, 1024, 4096):
-            raise SystemExit("layer-first pages must give a 256/1024/4096-row MoE batch")
+        if group not in (256, 1024, 2048, 4096):
+            raise SystemExit("layer-first pages must give a 256/1024/2048/4096-row MoE batch")
         for role in ("pre_gdn", "pre_qsa"):
             out["kernels"][role] = make_role(role, shared, 256, False)
             path = args.kernels_dir / out["kernels"][role]["file"]
@@ -296,7 +296,7 @@ def main() -> None:
         # Emit every MoE tier whose axmodel exists so the host can pick the
         # largest tier that fits a batch chunk.
         tiers = []
-        for pages in (1, 4, 16):
+        for pages in (1, 4, 8, 16):
             if pages > args.layer_first_pages:
                 break
             role = f"pre_moe_{256 * pages}"

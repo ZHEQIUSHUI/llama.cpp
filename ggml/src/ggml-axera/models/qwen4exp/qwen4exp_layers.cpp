@@ -210,8 +210,8 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
         if (p.page_rows != 256) {
             fail(section, "page_rows", "expected 256");
         }
-        if (p.max_pages != 1 && p.max_pages != 4 && p.max_pages != 16) {
-            fail(section, "max_pages", "expected 1, 4 or 16");
+        if (p.max_pages != 1 && p.max_pages != 4 && p.max_pages != 8 && p.max_pages != 16) {
+            fail(section, "max_pages", "expected 1, 4, 8 or 16");
         }
         group_rows = p.page_rows * p.max_pages;
         p.head_pages = string(j, "head_pages", section, "");
@@ -229,8 +229,8 @@ plan parse_plan(const std::string & manifest_json, bool decode) {
             moe_tier t;
             const int pages = (int) integer(m, "pages", section, "moe[" + std::to_string(i) + "]");
             t.role = string(m, "kernel", section, "moe[" + std::to_string(i) + "]");
-            if (pages != 1 && pages != 4 && pages != 16) {
-                fail(section, "moe[" + std::to_string(i) + "].pages", "expected 1, 4 or 16");
+            if (pages != 1 && pages != 4 && pages != 8 && pages != 16) {
+                fail(section, "moe[" + std::to_string(i) + "].pages", "expected 1, 4, 8 or 16");
             }
             t.rows = pages * p.page_rows;
             const std::string want = "pre_moe_" + std::to_string(t.rows);
