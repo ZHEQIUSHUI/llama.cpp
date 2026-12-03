@@ -695,9 +695,26 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
             d.attn_front = l.at("attn_front").get<std::string>();
         }
         d.attn_post     = l.at("attn_post").get<std::string>();
+        if (l.contains("post_batch")) {
+            const auto & pb = l.at("post_batch");
+            if (!pb.is_object() || !pb.contains("pages") || !pb.contains("role")) {
+                GGML_ABORT("axera: %s/manifest.json: layered post_batch needs pages and role\n", dir.c_str());
+            }
+            d.post_batch_pages = pb.at("pages").get<int>();
+            d.post_batch       = pb.at("role").get<std::string>();
+            if (d.post_batch_pages <= 1 || d.post_batch_pages > 64 ||
+                d.post_batch_pages * d.page_rows > 4096) {
+                GGML_ABORT("axera: %s/manifest.json: layered post_batch pages %d is not in 2..%d\n",
+                           dir.c_str(), d.post_batch_pages, 4096 / d.page_rows);
+            }
+            if (d.post_batch.empty()) {
+                GGML_ABORT("axera: %s/manifest.json: layered post_batch has an empty role\n", dir.c_str());
+            }
+        }
         d.moe           = l.at("moe").get<std::vector<std::string>>();
         d.moe_rows      = l.at("moe_rows").get<std::vector<int>>();
         d.head          = l.at("head").get<std::string>();
+        d.head1         = l.value("head1", std::string());
         d.slots         = l.at("slots").get<int>();
         d.layers        = l.at("layers").get<int>();
         if (l.contains("loop")) {
@@ -731,7 +748,9 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
                 v.push_back(d.attn_front);
             }
             v.push_back(d.attn_post);
+            if (!d.post_batch.empty()) v.push_back(d.post_batch);
             v.push_back(d.head);
+            if (!d.head1.empty()) v.push_back(d.head1);
             v.insert(v.end(), d.moe.begin(), d.moe.end());
             return v;
         }();

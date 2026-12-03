@@ -108,6 +108,10 @@ def main() -> None:
                     help="v1.3 attention role whose [24,...] packs/members expand the v2.0 single-layer roles")
     ap.add_argument("--post", default="ink_attn_post", help="post-MoE attention role")
     ap.add_argument("--head", default="ink_head", help="head role")
+    ap.add_argument("--head1", default=None, metavar="ROLE",
+                    help="optional 1-row head role for generation-style prefill")
+    ap.add_argument("--post-batch", action="append", default=[], metavar="PAGES:ROLE",
+                    help="optional post role covering PAGES pages per call (page_rows*PAGES rows)")
     ap.add_argument("--moe", action="append", default=[], metavar="ROLE", help="MoE role; repeat")
     ap.add_argument("--decode", default=None, help="optional whole-model decode role for tail rows")
     ap.add_argument("--prefill", default=None, help="optional fused prefill role (kept for compatibility)")
@@ -249,6 +253,38 @@ def main() -> None:
         attn = need(a.attn)
     attn_kernel_roles = sorted(set(all_roles)) if v2_attn else [a.attn]
     post, head = need(a.post), need(a.head)
+    head1 = need(a.head1) if a.head1 else None
+    post_batch = None
+    if len(a.post_batch) > 1:
+        sys.exit("--post-batch may be given at most once")
+    if a.post_batch:
+        spec = a.post_batch[0]
+        if ":" not in spec:
+            sys.exit(f"--post-batch needs PAGES:ROLE, got {spec!r}")
+        pages_s, prole = spec.split(":", 1)
+        try:
+            pages = int(pages_s)
+        except ValueError:
+            sys.exit(f"--post-batch pages {pages_s!r} is not an integer")
+        if pages < 2:
+            sys.exit(f"--post-batch pages must be >= 2, got {pages}")
+        post_batch = (pages, need(prole))
+        want = (pages * a.page_rows, 2304)
+        for nm, desc, direction in (("moe", post_batch[1], "in"), ("residual", post_batch[1], "in"),
+                                    ("y", post_batch[1], "out")):
+            d = role_input(desc, nm)
+            if d is None or tuple(int(x) for x in d["shape"][:2]) != want:
+                sys.exit(f"{prole}: {nm} must be {want}, got {None if d is None else d['shape']}")
+    if head1 is not None:
+        x1 = role_input(head1, "x")
+        b1 = role_input(head1, "blocks")
+        l1 = next((d for d in head1.get("out", []) if d.get("name") == "logits"), None)
+        if x1 is None or tuple(int(x) for x in x1["shape"]) != (1, 2304):
+            sys.exit(f"{a.head1}: head1 x must be [1,2304]")
+        if b1 is None or tuple(int(x) for x in b1["shape"]) != (8, 1, 2304):
+            sys.exit(f"{a.head1}: head1 blocks must be [8,1,2304]")
+        if l1 is None or len(l1["shape"]) != 2 or int(l1["shape"][0]) != 1:
+            sys.exit(f"{a.head1}: head1 logits must be [1,VOCAB]")
     if a.decode:
         need(a.decode)
     if a.prefill:
@@ -319,6 +355,10 @@ def main() -> None:
         "loop": {"start_app": a.loop_start, "end_app": a.loop_end,
                  "period": a.period, "passes": a.passes},
     }
+    if post_batch:
+        layered["post_batch"] = {"pages": post_batch[0], "role": prole}
+    if a.head1:
+        layered["head1"] = a.head1
     if tiered_attn:
         layered["attn_roles"] = {
             k: [{"hist": h, "role": r}
@@ -361,7 +401,9 @@ def main() -> None:
     print("wrote", os.path.join(a.out, "manifest.json"),
           {r: out_kernels[r]["file"]
            for r in ((attn_kernel_roles if v2_attn else [a.attn])
-                     + [a.post, a.head] + a.moe)})
+                     + [a.post, a.head] + ([a.head1] if a.head1 else [])
+                     + ([a.post_batch[0].split(":", 1)[1]] if a.post_batch else [])
+                     + a.moe)})
 
 
 if __name__ == "__main__":

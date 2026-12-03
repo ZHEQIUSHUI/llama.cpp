@@ -77,9 +77,15 @@ struct layered_desc {
     // map<key,role> form parses as one hist=0 tier per key and keeps the compact KV layout.
     std::map<std::string, std::vector<attn_role_tier>> attn_roles;
     std::string              attn_post;
+    // Optional batched post: one call covers `post_batch_pages` pages (T = pages*page_rows).  Empty keeps
+    // the historical one-page ink_attn_post call.
+    std::string              post_batch;
+    int                      post_batch_pages = 0;
     std::vector<std::string> moe;
     std::vector<int>         moe_rows;
     std::string              head;
+    // Optional 1-row head for generation-style prefill (only the last requested row is computed).
+    std::string              head1;
     int                      slots = 0;
     int                      layers = 0;
     int                      loop_start_app = 6;

@@ -132,6 +132,31 @@ static void test_moe_grouping() {
         CHECK(g.size() == 1);
         CHECK(g[0].rows == 4096 && g[0].pages == 16);
     }
+    // C=8192 is the long-prompt target: 32 pages become two 16-page R4096 groups, including the
+    // group that starts at base 4096 (the old C=2048 package could not place it).
+    {
+        const auto g = plan(32, 0, 8192, rows, 16);
+        CHECK(g.size() == 2);
+        CHECK(g[0].start_page == 0  && g[0].pages == 16 && g[0].rows == 4096);
+        CHECK(g[1].start_page == 16 && g[1].pages == 16 && g[1].rows == 4096);
+    }
+    // Long-prompt tails: 20 pages = 16 (R4096) + 4 (R1024); 17 pages = 16 + 1 (R256).
+    {
+        const auto g = plan(20, 0, 8192, rows, 16);
+        CHECK(g.size() == 2);
+        CHECK(g[0].pages == 16 && g[0].rows == 4096 && g[0].start_page == 0);
+        CHECK(g[1].pages == 4  && g[1].rows == 1024 && g[1].start_page == 16);
+    }
+    {
+        const auto g = plan(17, 0, 8192, rows, 16);
+        CHECK(g.size() == 2);
+        CHECK(g[0].pages == 16 && g[0].rows == 4096);
+        CHECK(g[1].pages == 1  && g[1].rows == 256);
+    }
+    // A page group at base 4096..8192 still fits; one past the end is a hard overflow.
+    CHECK(plan(16, 4096, 8192, rows, 16).size() == 1);
+    CHECK(plan(17, 4096, 8192, rows, 16).empty());  // the extra page starts at base 8192: hard overflow
+    CHECK(plan(16, 4352, 8192, rows, 16).empty());
     // C=2048 near the end of the context: base 1024 leaves room for exactly 4 pages.
     {
         const auto g = plan(4, 1024, 2048, rows, 16);
@@ -153,6 +178,28 @@ static void test_moe_grouping() {
         const auto g = plan(1, 0, 2048, only4096, 16);
         CHECK(g.empty());
     }
+}
+
+static void test_output_and_post_helpers() {
+    // Logits rows are absolute batch rows.  A page owns a requested row only when it falls in it.
+    const std::vector<int> one = {1000};
+    CHECK(!page_has_wanted_row(one, 0, 256));
+    CHECK(page_has_wanted_row(one, 768, 256));
+    CHECK(page_has_wanted_row(one, 1024 - 24, 256));
+    CHECK(!page_has_wanted_row(one, 1024, 256));
+    CHECK(page_has_wanted_row({}, 0, 256) == false);
+    // PPL wants every row: every page is a head page.
+    std::vector<int> all;
+    for (int r = 0; r < 2048; ++r) all.push_back(r);
+    for (int p = 0; p < 8; ++p) CHECK(page_has_wanted_row(all, p * 256, 256));
+
+    // Batched post covers whole groups of `batch_pages`; the remainder stays on the 1-page role.
+    CHECK(post_batch_calls(16, 4) == 4);
+    CHECK(post_batch_calls(15, 4) == 3);
+    CHECK(post_batch_calls(4, 4) == 1);
+    CHECK(post_batch_calls(3, 4) == 0);
+    CHECK(post_batch_calls(1, 4) == 0);
+    CHECK(post_batch_calls(16, 1) == 0);
 }
 
 // One page group, exactly as run_layered_group calls it.  `ev` records the NPU call order;
@@ -384,6 +431,7 @@ int main() {
     test_app_table();
     test_kv_cells();
     test_moe_grouping();
+    test_output_and_post_helpers();
     test_call_order(1);
     test_call_order(4);
     test_call_order(16);
@@ -397,7 +445,7 @@ int main() {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
     }
-    printf("test-inkling2-layered: ok (app table, KV ring, MoE grouping, call order, attn roles, v2 views, "
-           "history tiers, window mirror, view bounds, moe scratch)\n");
+    printf("test-inkling2-layered: ok (app table, KV ring, MoE grouping, output/post helpers, call order, "
+           "attn roles, v2 views, history tiers, window mirror, view bounds, moe scratch)\n");
     return 0;
 }

@@ -73,16 +73,16 @@ def synthetic_role(role, ctx=2048, dense=8):
             "out": [io("residual", [PAGE, H]), io("moe_in", [PAGE, H])]}
 
 
-def post_kernel():
-    return {"role": "ink_attn_post", "file": "post.axmodel", "packs": {"mlp": 8}, "members": [],
-            "in": [io("moe", [PAGE, H]), io("residual", [PAGE, H]), io("pmconv", [3, H], 3)],
-            "out": [io("y", [PAGE, H]), io("new_pmconv", [3, H], 3)]}
+def post_kernel(rows=PAGE, role="ink_attn_post"):
+    return {"role": role, "file": role + ".axmodel", "packs": {"mlp": 8}, "members": [],
+            "in": [io("moe", [rows, H]), io("residual", [rows, H]), io("pmconv", [3, H], 3)],
+            "out": [io("y", [rows, H]), io("new_pmconv", [3, H], 3)]}
 
 
-def head_kernel():
-    return {"role": "ink_head", "file": "head.axmodel", "packs": {}, "members": [],
-            "in": [io("x", [PAGE, H]), io("blocks", [8, PAGE, H])],
-            "out": [io("final_hidden", [PAGE, H]), io("logits", [PAGE, 200058], 3)]}
+def head_kernel(rows=PAGE, role="ink_head"):
+    return {"role": role, "file": role + ".axmodel", "packs": {}, "members": [],
+            "in": [io("x", [rows, H]), io("blocks", [8, rows, H])],
+            "out": [io("final_hidden", [rows, H]), io("logits", [rows, 200058], 3)]}
 
 
 def moe_kernel(R, scratch):
@@ -198,6 +198,46 @@ def check_tiers(td):
     bad = cmd[:-2] + ["--attn-tier", "l=256:ink_attn_l_h256"]
     r = subprocess.run(bad, capture_output=True, text=True)
     assert r.returncode != 0 and "repeats hist" in (r.stdout + r.stderr), (r.returncode, r.stdout, r.stderr)
+
+
+def check_optional(td):
+    """RL6-M: optional post_batch=head1 roles are emitted and shape-checked."""
+    root = os.path.join(td, "optional")
+    os.makedirs(root, exist_ok=True)
+    tdir = write_role(root, "tmpl", {"role": "ink_attn", "file": "tmpl.axmodel",
+                                     "packs": {"dense": 8 * LAYERS},
+                                     "members": [{"name": f"l{u}_dense", "pack": "dense", "param": f"l{u}_dense",
+                                                  "kind": "", "layer": u, "offset": u * 8, "bytes": 8,
+                                                  "shape": [1, 8]} for u in range(LAYERS)],
+                                     "in": [io("x", [PAGE, H]), io("pos", [PAGE], 6),
+                                            io("keys_l", [40, 1024, 8, 128]),
+                                            io("keys_g", [8, 2048, 8, 128]), io("dense", [24, 8], 15)],
+                                     "out": [io("residual", [PAGE, H])]})
+    roles = {k: (f"ink_attn_{k}", write_role(root, f"a_{k}", synthetic_role(f"ink_attn_{k}"))) for k in KEYS}
+    post = write_role(root, "post", post_kernel())
+    postb = write_role(root, "post4", post_kernel(4 * PAGE, "ink_attn_post_1024"))
+    head = write_role(root, "head", head_kernel())
+    h1 = write_role(root, "head1", head_kernel(1, "ink_head_1"))
+    moes = [(256, write_role(root, "moe256", moe_kernel(256, False)), False),
+            (1024, write_role(root, "moe1024", moe_kernel(1024, True)), True),
+            (4096, write_role(root, "moe4096", moe_kernel(4096, True)), True)]
+    out = os.path.join(root, "pkg")
+    cmd = generator_args(out, roles, tdir, moes)
+    cmd += ["--spec", "ink_attn_post_1024=" + postb, "--post-batch", "4:ink_attn_post_1024",
+            "--spec", "ink_head_1=" + h1, "--head1", "ink_head_1"]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    man = json.load(open(os.path.join(out, "manifest.json")))
+    L, K = man["layered"], man["kernels"]
+    assert L["post_batch"] == {"pages": 4, "role": "ink_attn_post_1024"}, L.get("post_batch")
+    assert L["head1"] == "ink_head_1"
+    assert "ink_attn_post_1024" in K and "ink_head_1" in K
+    assert io_of(K["ink_attn_post_1024"], "moe")["shape"] == [4 * PAGE, H]
+    assert io_of(K["ink_head_1"], "x")["shape"] == [1, H]
+    # A post role whose rows do not match pages*PAGE is a hard error.
+    bad = list(cmd)
+    bad[bad.index("--post-batch") + 1] = "2:ink_attn_post"
+    r = subprocess.run(bad, capture_output=True, text=True)
+    assert r.returncode != 0 and "must be" in (r.stdout + r.stderr), (r.returncode, r.stdout, r.stderr)
 
 
 def check_real(td):

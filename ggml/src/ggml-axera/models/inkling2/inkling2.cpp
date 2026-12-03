@@ -124,7 +124,9 @@ class inkling2 final : public model {
     bool           layered = false;
     const kernel * af = nullptr;
     const kernel * ap = nullptr;
+    const kernel * apb = nullptr;  // optional batched post (T = post_batch_pages*WP)
     const kernel * hk = nullptr;
+    const kernel * hk1 = nullptr;  // optional 1-row generation head
     bool           attn_v2 = false;
     struct attn_tier {
         int            hist = 0;  // 0: full bank
@@ -160,6 +162,7 @@ class inkling2 final : public model {
     axera_cmm lnew_kconv, lnew_vconv, lnew_paconv, lnew_pmconv;
     axera_cmm lcount_in, lcount_out;
     axera_cmm lhead_final, lhead_logits, lhead_ids;
+    axera_cmm lhead_blocks1;
     axera_cmm lscalar;
     axera_cmm lpos, lrel_l, lrel_g, lmask_l, lmask_g;
     axera_cmm lmoe_scratch;                    // v3 output-only, allocated once for the widest MoE
@@ -187,7 +190,9 @@ class inkling2 final : public model {
     bool call_attn(int app, int page, int pages, int64_t base);
     bool call_moe(int app, int pages, int64_t base);
     bool call_attn_post(int app, int page, int pages, int64_t base);
+    bool call_post_batch(int app, int page, int pages, int64_t base);
     bool call_head(int page, int first_row);
+    bool call_head1(int page, int batch_row);
     void commit_attn(int app, int64_t cell, int rows);
     void commit_post(int app, int rows);
     void copy_blocks(axera_cmm & dst, axera_cmm & src, int pages, int count);
@@ -210,6 +215,7 @@ class inkling2 final : public model {
     void build_mask_decode(std::vector<int32_t> & ridx, std::vector<float> & mask, int32_t pos, bool full);
     void publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T, int first_row);
     void publish_logits(ggml_cgraph * g, ggml_tensor * logits, axera_cmm & src, int T, int first_row);
+    void collect_wanted_rows(ggml_cgraph * g, ggml_tensor * logits, std::vector<int> & wanted);
     int batch_rows = 0;  // rows of the batch being computed (publish_logits maps chunk rows into it)
 };
 
@@ -669,7 +675,9 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
         af = &man.get(L.attn_front);
     }
     ap = &man.get(L.attn_post);
+    apb = L.post_batch.empty() ? nullptr : &man.get(L.post_batch);
     hk = &man.get(L.head);
+    hk1 = L.head1.empty() ? nullptr : &man.get(L.head1);
     moe_kernels.clear();
     for (const std::string & role : L.moe) {
         moe_kernels.push_back(&man.get(role));
@@ -723,6 +731,29 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
                                t.k->desc->role.c_str(), t.hist, cells);
                 }
             }
+        }
+    }
+    if (hk1) {
+        const io_desc * x1 = find_io(hk1->desc->in, "x");
+        const io_desc * b1 = find_io(hk1->desc->in, "blocks");
+        const io_desc * l1 = find_io(hk1->desc->out, "logits");
+        if (!x1 || x1->shape.size() != 2 || x1->shape[0] != 1 || x1->shape[1] != H ||
+            !b1 || b1->shape.size() != 3 || b1->shape[0] != 8 || b1->shape[1] != 1 ||
+            !l1 || l1->shape.size() != 2 || l1->shape[0] != 1 || l1->shape[1] != VOCAB) {
+            GGML_ABORT("axera inkling2: head1 role %s does not take x[1,%d], blocks[8,1,%d], logits[1,%d]\n",
+                       hk1->desc->role.c_str(), H, H, VOCAB);
+        }
+    }
+    if (apb) {
+        const int pb = man.layered.post_batch_pages;
+        const io_desc * moe = find_io(apb->desc->in, "moe");
+        const io_desc * res = find_io(apb->desc->in, "residual");
+        const io_desc * y   = find_io(apb->desc->out, "y");
+        if (!moe || moe->shape.size() != 2 || moe->shape[0] != (int64_t) pb * WP || moe->shape[1] != H ||
+            !res || res->shape != moe->shape ||
+            !y || y->shape != moe->shape) {
+            GGML_ABORT("axera inkling2: post_batch role %s does not take %d pages of [%d,%d]\n",
+                       apb->desc->role.c_str(), pb, pb * WP, H);
         }
     }
     if (mirror_kv && dk) {
@@ -822,6 +853,7 @@ void inkling2::init_layered(const std::map<std::string, ggml_tensor *> & t) {
     lhead_final      = axera_cmm_alloc(page_bytes);
     lhead_logits     = axera_cmm_alloc((size_t) WP * VOCAB * sizeof(float));
     lhead_ids        = axera_cmm_alloc((size_t) WP * sizeof(int32_t));
+    lhead_blocks1    = hk1 ? axera_cmm_alloc((size_t) 8 * H * sizeof(ggml_bf16_t)) : axera_cmm();
     lscalar          = axera_cmm_alloc(NSCALAR * sizeof(int32_t));
     auto table_alloc = [&](const char * name) {
         const io_desc * d = find_io(af->desc->in, name);
@@ -1498,6 +1530,111 @@ bool inkling2::call_attn_post(int app, int page, int pages, int64_t base) {
     return true;
 }
 
+bool inkling2::call_post_batch(int app, int page, int pages, int64_t base) {
+    (void) base;
+    GGML_ASSERT(apb && pages > 1);
+    const sched::app_info ai = sched::get_app(app);
+    const int layer = ai.layer;
+    const int pass  = ai.pass;
+    const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t page_off  = (size_t) page * page_rows;
+    const int slot  = ai.slot;
+
+    int32_t * sc = (int32_t *) lscalar->vir;
+    memset(sc, 0, NSCALAR * sizeof(int32_t));
+    sc[scalar_slot("app_id")]     = app;
+    sc[scalar_slot("layer_id")]   = layer;
+    sc[scalar_slot("pass_id")]    = pass;
+    sc[scalar_slot("hist_mode")]  = 0;
+    sc[scalar_slot("full_layer")] = ai.full ? 1 : 0;
+    lscalar->flush(lscalar->vir, NSCALAR * sizeof(int32_t));
+
+    auto scalar = [&](const io_desc & d) {
+        const int i = scalar_slot(d.name);
+        GGML_ASSERT(i >= 0);
+        return io_view(lscalar, (size_t) i * sizeof(int32_t), sizeof(int32_t));
+    };
+    auto packed = [&](const io_desc & d) {
+        auto it = wbank.find(d.name);
+        if (it == wbank.end()) GGML_ABORT("axera inkling2: layered post-batch input %s has no pack\n", d.name.c_str());
+        return axera_io(it->second.c, d.bytes);
+    };
+    std::vector<AX_ENGINE_IO_BUFFER_T> iv, ov;
+    for (const io_desc & d : apb->desc->in) {
+        if (d.name == "moe")             iv.push_back(io_view(lmoe_out, page_off, d.bytes));
+        else if (d.name == "residual")   iv.push_back(io_view(lresid, page_off, d.bytes));
+        else if (d.name == "pmconv") {
+            iv.push_back(conv_slot_major(d) ? axera_io(pmc, d.bytes)
+                                            : io_view(pmc, (size_t) slot * conv_slot_bytes(d), d.bytes));
+        }
+        else if (scalar_slot(d.name) >= 0) iv.push_back(scalar(d));
+        else                             iv.push_back(packed(d));
+    }
+    for (const io_desc & d : apb->desc->out) {
+        if (d.name == "y")               ov.push_back(io_view(*lh_next, page_off, d.bytes));
+        else if (d.name == "new_pmconv") ov.push_back(axera_io(lnew_pmconv, d.bytes));
+        else GGML_ABORT("axera inkling2: unknown %s output %s\n", apb->desc->role.c_str(), d.name.c_str());
+    }
+    {
+        axera_timer tm(apb->desc->role.c_str());
+        apb->run(iv, ov, apb->desc->role.c_str());
+    }
+    commit_post(app, WP * pages);
+    return true;
+}
+
+bool inkling2::call_head1(int page, int row_in_page) {
+    GGML_ASSERT(hk1);
+    const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
+    const size_t page_span = (size_t) 8 * page_rows;
+    const size_t page_off  = (size_t) page * page_rows;
+    GGML_ASSERT(row_in_page >= 0 && row_in_page < WP);
+    const size_t row_off   = page_off + (size_t) row_in_page * H * sizeof(ggml_bf16_t);
+    // head1 pairs one x row with the same row of every block.  The block bank is [8][WP][H], so that
+    // row is gathered into a contiguous [8][1][H] staging buffer (36 KiB).  This must be the real
+    // requested row: the last page of a prefill is padded, so it is usually not WP-1.
+    (*lblocks_cur)->invalidate((char *) (*lblocks_cur)->vir + (size_t) page * page_span, page_span);
+    ggml_bf16_t * bd = (ggml_bf16_t *) lhead_blocks1->vir;
+    const ggml_bf16_t * bs = (const ggml_bf16_t *) ((char *) (*lblocks_cur)->vir + (size_t) page * page_span);
+    for (int b = 0; b < 8; ++b) {
+        memcpy(bd + (size_t) b * H, bs + (size_t) b * WP * H + (size_t) row_in_page * H,
+               (size_t) H * sizeof(ggml_bf16_t));
+    }
+    lhead_blocks1->flush(lhead_blocks1->vir, (size_t) 8 * H * sizeof(ggml_bf16_t));
+
+    int32_t * sc = (int32_t *) lscalar->vir;
+    memset(sc, 0, NSCALAR * sizeof(int32_t));
+    sc[scalar_slot("block_count")] = lblock_count;
+    sc[scalar_slot("rows")]        = 1;
+    lscalar->flush(lscalar->vir, NSCALAR * sizeof(int32_t));
+    auto scalar = [&](const io_desc & d) {
+        const int i = scalar_slot(d.name);
+        GGML_ASSERT(i >= 0);
+        return io_view(lscalar, (size_t) i * sizeof(int32_t), sizeof(int32_t));
+    };
+    auto packed = [&](const io_desc & d) {
+        auto it = wbank.find(d.name);
+        if (it == wbank.end()) GGML_ABORT("axera inkling2: layered head1 input %s has no pack\n", d.name.c_str());
+        return axera_io(it->second.c, d.bytes);
+    };
+    std::vector<AX_ENGINE_IO_BUFFER_T> iv, ov;
+    for (const io_desc & d : hk1->desc->in) {
+        if (d.name == "x")                iv.push_back(io_view(*lh_cur, row_off, d.bytes));
+        else if (d.name == "blocks")      iv.push_back(axera_io(lhead_blocks1, d.bytes));
+        else if (scalar_slot(d.name) >= 0) iv.push_back(scalar(d));
+        else                              iv.push_back(packed(d));
+    }
+    for (const io_desc & d : hk1->desc->out) {
+        if (d.name == "final_hidden")      ov.push_back(axera_io(lhead_final, d.bytes));
+        else if (d.name == "logits")       ov.push_back(axera_io(lhead_logits, d.bytes));
+        else if (d.name == "token_id")     ov.push_back(axera_io(lhead_ids, d.bytes));
+        else GGML_ABORT("axera inkling2: unknown %s output %s\n", hk1->desc->role.c_str(), d.name.c_str());
+    }
+    axera_timer tm(hk1->desc->role.c_str());
+    hk1->run(iv, ov, hk1->desc->role.c_str());
+    return true;
+}
+
 bool inkling2::call_head(int page, int first_row) {
     (void) first_row;
     const size_t page_rows = (size_t) WP * H * sizeof(ggml_bf16_t);
@@ -1666,8 +1803,15 @@ bool inkling2::run_layered_group(const uint16_t * x, const int32_t * pos, int g0
             call_attn(app, p, pages, base + (int64_t) p * WP);
         }
         call_moe(app, pages, base);
-        for (int p = 0; p < pages; ++p) {
-            call_attn_post(app, p, pages, base + (int64_t) p * WP);
+        int p = 0;
+        if (apb) {
+            const int pb = man.layered.post_batch_pages;
+            for (; p + pb <= pages; p += pb) {
+                if (!call_post_batch(app, p, pb, base + (int64_t) p * WP)) return false;
+            }
+        }
+        for (; p < pages; ++p) {
+            if (!call_attn_post(app, p, pages, base + (int64_t) p * WP)) return false;
         }
         std::swap(lh_cur, lh_next);
         std::swap(lblocks_cur, lblocks_next);
@@ -1704,6 +1848,8 @@ bool inkling2::run_layered(const uint16_t * x, const int32_t * pos, int n, ggml_
                            pages_total, CTX);
             return false;
         }
+        std::vector<int> wanted;
+        collect_wanted_rows(g, logits, wanted);
         for (const sched::group_plan & gp : plan) {
             const int64_t base = n0 + (int64_t) gp.start_page * WP;
             lmoe_R     = gp.rows;
@@ -1715,8 +1861,14 @@ bool inkling2::run_layered(const uint16_t * x, const int32_t * pos, int n, ggml_
             }
             for (int p = 0; p < gp.pages; ++p) {
                 const int first_row = (gp.start_page + p) * WP;
-                if (!call_head(p, first_row)) return false;
-                publish_logits(g, logits, lhead_logits, WP, first_row);
+                if (!sched::page_has_wanted_row(wanted, first_row, WP)) continue;
+                if (hk1 && wanted.size() == 1) {
+                    if (!call_head1(p, wanted[0] - first_row)) return false;
+                    publish_logits(g, logits, lhead_logits, 1, wanted[0]);
+                } else {
+                    if (!call_head(p, first_row)) return false;
+                    publish_logits(g, logits, lhead_logits, WP, first_row);
+                }
             }
         }
     }
@@ -1750,6 +1902,31 @@ bool inkling2::run_layered(const uint16_t * x, const int32_t * pos, int n, ggml_
         }
     }
     return true;
+}
+
+void inkling2::collect_wanted_rows(ggml_cgraph * g, ggml_tensor * logits, std::vector<int> & wanted) {
+    wanted.clear();
+    const int n_out = (int) logits->ne[1];
+    if (n_out == 0) return;
+    ggml_tensor * out_ids = names.find("out_ids");
+    if (!out_ids || out_ids->type != GGML_TYPE_I32 || out_ids->ne[0] != n_out || n_out >= batch_rows) {
+        out_ids = nullptr;
+        for (int i = 0; i < g->n_nodes; ++i) {
+            ggml_tensor * n = g->nodes[i];
+            if (n->op == GGML_OP_GET_ROWS && n->src[1] && n->src[1]->type == GGML_TYPE_I32 &&
+                n->src[1]->ne[0] == n_out && n->src[0]->ne[1] == batch_rows) {
+                out_ids = n->src[1];
+            }
+        }
+        if (n_out >= batch_rows) out_ids = nullptr;
+    }
+    GGML_ASSERT(out_ids || n_out == batch_rows);
+    if (out_ids) {
+        const int32_t * ids = (const int32_t *) out_ids->data;
+        for (int r = 0; r < n_out; ++r) wanted.push_back(ids[r]);
+    } else {
+        for (int r = 0; r < n_out; ++r) wanted.push_back(r);
+    }
 }
 
 void inkling2::publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T, int first_row) {

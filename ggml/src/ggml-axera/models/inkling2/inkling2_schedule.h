@@ -181,6 +181,23 @@ inline size_t kv_window_offset_cells(int slot, int cells, int start, bool mirror
     return (size_t) slot * kv_slot_stride(cells, mirror) + (size_t) start;
 }
 
+// Does the page starting at batch row `first_row` own any requested logits row?  `wanted` holds
+// absolute batch rows (from the graph's GET_ROWS ids, or every row for a PPL batch).  An empty list
+// means no head call is needed at all.
+inline bool page_has_wanted_row(const std::vector<int> & wanted, int first_row, int page_rows) {
+    for (int r : wanted) {
+        if (r >= first_row && r < first_row + page_rows) return true;
+    }
+    return false;
+}
+
+// A batched post kernel covers `batch_pages` pages at one call.  A group is split into the largest
+// whole batches that the kernel covers; the remaining 1..batch_pages-1 pages use the 1-page role.
+inline int post_batch_calls(int pages, int batch_pages) {
+    if (batch_pages <= 1 || pages <= 0) return 0;
+    return pages / batch_pages;
+}
+
 // One MoE batch: consecutive pages of one app.  `pages` is the number of real pages; the host pads
 // moe_in to `rows` (= moe_rows[variant]) rows with zero before the call.
 struct group_plan {
