@@ -31,6 +31,7 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic \
 bank=${Q38_BANK_INDEX:-$root/build/q38fn/package_sparse/qwen4exp-banks.json}
 for manifest in \
     "$root/build/q38fn_layers/v5p/manifest.json" \
-    "$root/build/q38fn_layers/v5p/manifest_p4.json"; do
+    "$root/build/q38fn_layers/v5p/manifest_p4.json" \
+    "$root/build/q38fn_layers/v6p/manifest.json"; do
     "$real" "$manifest" "$bank"
 done

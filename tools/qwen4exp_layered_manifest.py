@@ -203,7 +203,7 @@ def make_role(role: str, shared: dict[str, dict], rows: int, decode: bool,
         ins = [res_in, entry("mixed", "bf16", [rows, 2560], shared)]
         weights = sorted(HEAD)
         outs = [entry("logits", "f32", [rows, 248320], shared)]
-    elif role in ("pre_moe_256", "pre_moe_1024", "pre_moe_4096"):
+    elif role in ("pre_moe_256", "pre_moe_1024", "pre_moe_2048", "pre_moe_4096"):
         rows = int(role.rsplit("_", 1)[1])
         ins = [
             entry("res_mid", "f32", [rows, 4, 2560], shared, True),
