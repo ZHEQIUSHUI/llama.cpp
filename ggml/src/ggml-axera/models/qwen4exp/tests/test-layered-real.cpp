@@ -2,9 +2,10 @@
 //
 // This performs the checks that otherwise happen only while starting the
 // Axera adapter: parse the plan, resolve every kernel IO, compare weight bytes
-// with the bank index, and bind every kernel in 1/2/4/5/16/17-page prefill
-// batches without allocating NPU memory.  Buffer offsets are checked against
-// the exact extents the host allocates.
+// with the bank index, and bind every kernel in 1/2/4/5/8/16/17-page prefill
+// batches without allocating NPU memory.  Buffer offsets and page-scoped
+// dynamic input writes are checked against the exact extents the host
+// allocates.  Kernel execution stops at the IO assembly boundary.
 
 #include "qwen4exp_layers.h"
 
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -61,6 +63,7 @@ struct binding {
     std::string storage;
     size_t      offset = 0;
     size_t      bytes = 0;
+    bool        dynamic = false;
 };
 
 [[noreturn]] void fail(const std::string & where, const std::string & what) {
@@ -247,6 +250,25 @@ size_t scratch_bytes(const plan & p, const std::string & name) {
     fail("plan.scratch", "missing " + name);
 }
 
+void collect_dynamic(const kernel_io & k, std::map<std::string, size_t> & caps) {
+    for (const io & d : k.in) {
+        if (!is_dynamic(d.name)) continue;
+        auto it = caps.find(d.name);
+        if (it == caps.end()) {
+            caps.emplace(d.name, d.bytes);
+        } else if (it->second != d.bytes) {
+            fail("dynamic", d.name + " is declared with both " + std::to_string(it->second) +
+                                " and " + std::to_string(d.bytes) + " bytes");
+        }
+    }
+}
+
+size_t dynamic_capacity(const std::map<std::string, size_t> & caps, const std::string & name) {
+    auto it = caps.find(name);
+    if (it == caps.end()) fail("dynamic", "host allocation has no " + name);
+    return it->second;
+}
+
 void check_assets(const std::map<std::string, kernel_io> & kernels,
                   const std::map<std::string, size_t> & banks) {
     size_t checked = 0;
@@ -321,13 +343,80 @@ void check_moe_contract(const kernel_io & k, int rows) {
     require_out(k, "res_out", res);
 }
 
-void check_binding(const plan & p, int prev_page, const io & d, bool is_moe,
-                   bool output, const binding & b) {
+void require_dynamic(const std::map<std::string, size_t> & caps, const std::string & name,
+                     size_t want, const std::string & where) {
+    const size_t got = dynamic_capacity(caps, name);
+    if (got != want) {
+        fail(where, name + " is " + std::to_string(got) + " bytes, page fill wants " +
+                        std::to_string(want));
+    }
+}
+
+void check_page_dynamic(const std::map<std::string, size_t> & caps, int64_t context,
+                        int64_t page_c0, int total_pages, bool check_rope) {
+    constexpr int rows = 256;
+    constexpr int pooled = (rows + 3) / 4;
+    constexpr size_t scalar = sizeof(int32_t);
+    const size_t x_bytes = (size_t) rows * BRANCHES * HIDDEN * sizeof(uint16_t);
+    const size_t ple_bytes = (size_t) rows * HIDDEN * sizeof(uint16_t);
+    const std::string where = "dynamic page " + std::to_string(page_c0 / rows) + "/" +
+                              std::to_string(total_pages);
+
+    auto optional = [&](const std::string & name) {
+        return caps.find(name) != caps.end();
+    };
+    if (optional("x")) {
+        require_dynamic(caps, "x", x_bytes, where);
+    }
+    require_dynamic(caps, "ple_embd", ple_bytes, where);
+    require_dynamic(caps, "positions", (size_t) rows * sizeof(int32_t), where);
+    for (const char * name : { "prefix", "kv_length", "query_count", "cos_block_base", "valid_tokens" }) {
+        require_dynamic(caps, name, scalar, where);
+    }
+    require_dynamic(caps, "cache_location", 2 * scalar, where);
+
+    const size_t q_bf16 = (size_t) rows * 32 * sizeof(uint16_t);
+    const size_t q_f32  = (size_t) rows * 32 * sizeof(float);
+    const size_t i_bf16 = (size_t) pooled * 32 * sizeof(uint16_t);
+    const size_t i_f32  = (size_t) pooled * 32 * sizeof(float);
+    const size_t q_cos  = dynamic_capacity(caps, "q_cos");
+    const size_t i_cos  = dynamic_capacity(caps, "index_cos");
+    if (!(q_cos == q_bf16 || q_cos == q_f32)) {
+        fail(where, "q_cos is neither BF16 nor FP32 for one page");
+    }
+    if (!(i_cos == i_bf16 || i_cos == i_f32)) {
+        fail(where, "index_cos is neither BF16 nor FP32 for one page");
+    }
+    require_dynamic(caps, "q_sin", q_cos, where);
+    require_dynamic(caps, "index_sin", i_cos, where);
+    require_dynamic(caps, "layer_index", scalar, where);
+    require_dynamic(caps, "gdn_index", scalar, where);
+    require_dynamic(caps, "qsa_index", scalar, where);
+    require_dynamic(caps, "state_active", scalar, where);
+    if (optional("pages")) {
+        require_dynamic(caps, "pages", 32 * sizeof(int32_t), where);
+    }
+
+    if (check_rope) {
+        for (int r = 0; r < rows; ++r) {
+            const int64_t a = page_c0 + r;
+            if (a < 0 || a >= context) {
+                fail(where, "rope position " + std::to_string(a) + " outside [0," +
+                                std::to_string(context) + ")");
+            }
+        }
+    }
+}
+
+void check_binding(const plan & p, const std::map<std::string, size_t> & dynamic,
+                   int prev_page, const io & d, bool is_moe, bool output, const binding & b) {
     size_t capacity = 0;
     if (b.storage == "res0" || b.storage == "res1") {
         capacity = p.residual_bytes;
     } else if (b.storage == "logits") {
         capacity = 256 * VOCAB * sizeof(float);
+    } else if (b.dynamic) {
+        capacity = dynamic_capacity(dynamic, d.name);
     } else if (b.storage.rfind("external:", 0) == 0 || b.storage.rfind("bank:", 0) == 0) {
         capacity = b.bytes;
     } else {
@@ -364,7 +453,8 @@ binding bind_io(const io & d, bool moe, int page, int res_in, int res_out,
     if (d.name == "injection_ffn") return {"injection_ffn", moe ? 0 : (size_t) page * page_inj, d.bytes};
     if (d.name == "moe_scratch" || d.name == "moe_out") return {d.name, 0, d.bytes};
     if (d.name == "mixed") return {"head_mixed", 0, d.bytes};
-    if (is_state(d.name) || is_dynamic(d.name)) return {"external:" + d.name, 0, d.bytes};
+    if (is_dynamic(d.name)) return {"dynamic:" + d.name, 0, d.bytes, true};
+    if (is_state(d.name)) return {"external:" + d.name, 0, d.bytes};
     return {"bank:" + d.name, 0, d.bytes};
 }
 
@@ -386,9 +476,12 @@ std::vector<int> split_pages(const plan & p, int total_pages) {
 }
 
 void check_batch(const plan & p, const std::map<std::string, kernel_io> & kernels,
+                 const std::map<std::string, size_t> & dynamic, int64_t context,
                  int total_pages) {
     const std::vector<int> chunks = split_pages(p, total_pages);
     size_t calls = 0;
+    size_t dynamic_pages = 0;
+    int chunk_page = 0;
     std::string shape;
     for (int pages : chunks) {
         if (!shape.empty()) shape += "+";
@@ -408,19 +501,27 @@ void check_batch(const plan & p, const std::map<std::string, kernel_io> & kernel
                 check_moe_contract(k, pages * 256);
             } else {
                 check_role_contract(k, v.step->kernel, 1);
+                const int64_t page_c0 = (int64_t) (chunk_page + v.page) * 256;
+                check_page_dynamic(dynamic, context, page_c0, pages, page_c0 + 256 <= context);
+                ++dynamic_pages;
+                if (v.res_in == v.res_out) {
+                    fail("schedule", std::string("step aliases its residual buffers: ") + role);
+                }
             }
             for (const io & d : k.in) {
-                check_binding(p, pages, d, v.moe, false,
+                check_binding(p, dynamic, pages, d, v.moe, false,
                               bind_io(d, v.moe, v.page, v.res_in, v.res_out, false));
             }
             for (const io & d : k.out) {
-                check_binding(p, pages, d, v.moe, true,
+                check_binding(p, dynamic, pages, d, v.moe, true,
                               bind_io(d, v.moe, v.page, v.res_in, v.res_out, true));
             }
             ++calls;
         }
+        chunk_page += pages;
     }
-    std::printf("  %2d pages -> %zu kernel calls, chunks %s\n", total_pages, calls, shape.c_str());
+    std::printf("  %2d pages -> %zu kernel calls, %zu page dynamic fills, chunks %s\n",
+                total_pages, calls, dynamic_pages, shape.c_str());
 }
 
 void check_manifest(const std::string & path, const std::string & bank_path) {
@@ -431,6 +532,10 @@ void check_manifest(const std::string & path, const std::string & bank_path) {
     if (!root.contains("prefill_layers")) fail(path, "no prefill_layers");
     const plan p = parse_prefill(text);
     if (!p.layer_first) fail(path, "not a layer-first plan");
+    if (!root.contains("context") || !root.at("context").is_number_integer()) {
+        fail(path, "context must be an integer");
+    }
+    const int64_t context = root.at("context").get<int64_t>();
     const std::string dir = path.substr(0, path.find_last_of('/'));
     const auto kernels = parse_kernels(root, dir);
     const auto banks = parse_bank_index(bank_path);
@@ -439,15 +544,28 @@ void check_manifest(const std::string & path, const std::string & bank_path) {
         for (const io & d : k.out) check_declared_bytes(d, role + ".out." + d.name);
     }
     check_assets(kernels, banks);
+
+    std::map<std::string, size_t> dynamic;
+    collect_dynamic(get_kernel(kernels, "pre_gdn"), dynamic);
+    collect_dynamic(get_kernel(kernels, "pre_qsa"), dynamic);
+    for (const moe_tier & t : p.moe_tiers) {
+        collect_dynamic(get_kernel(kernels, t.role), dynamic);
+    }
+    collect_dynamic(get_kernel(kernels, "layer_gdn"), dynamic);
+    collect_dynamic(get_kernel(kernels, "layer_qsa"), dynamic);
+    collect_dynamic(get_kernel(kernels, "ple"), dynamic);
+    collect_dynamic(get_kernel(kernels, "head"), dynamic);
+
     std::printf("  plan: max_pages=%d tiers=", p.max_pages);
     for (size_t i = 0; i < p.moe_tiers.size(); ++i) {
         std::printf("%s%d/%s", i ? "," : "", p.moe_tiers[i].rows, p.moe_tiers[i].role.c_str());
     }
-    std::printf(" residual=%.1f MiB scratch=%.1f MiB\n",
+    std::printf(" residual=%.1f MiB scratch=%.1f MiB dynamic=%zu tensors\n",
                 p.residual_bytes / 1048576.0,
-                [&] { size_t n = 0; for (const tensor & t : p.scratch) n += t.bytes; return n / 1048576.0; }());
-    for (int pages : {1, 2, 4, 5, 16, 17}) {
-        check_batch(p, kernels, pages);
+                [&] { size_t n = 0; for (const tensor & t : p.scratch) n += t.bytes; return n / 1048576.0; }(),
+                dynamic.size());
+    for (int pages : {1, 2, 4, 5, 8, 16, 17}) {
+        check_batch(p, kernels, dynamic, context, pages);
     }
     std::printf("PASS %s (bank %s)\n", path.c_str(), bank_path.c_str());
 }

@@ -250,11 +250,18 @@ class qwen4exp final : public model {
 };
 
 void qwen4exp::bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen) {
+    auto bind_size = [&](std::map<std::string, size_t> & sizes, const io_desc & d) {
+        auto [it, inserted] = sizes.emplace(d.name, d.bytes);
+        if (!inserted && it->second != d.bytes) {
+            GGML_ABORT("axera qwen4exp: %s is %zu bytes in kernel %s, already %zu bytes\n",
+                       d.name.c_str(), d.bytes, k.desc->role.c_str(), it->second);
+        }
+    };
     for (const io_desc & d : k.desc->in) {
         if (state_names.count(d.name)) {
-            (is_pre ? state_pre_b : state_dec_b)[d.name] = d.bytes;
+            bind_size(is_pre ? state_pre_b : state_dec_b, d);
         } else if (dynamic_names.count(d.name)) {
-            (is_pre ? dyn_pre_b : dyn_dec_b)[d.name] = d.bytes;
+            bind_size(is_pre ? dyn_pre_b : dyn_dec_b, d);
         } else if (layered_io_names.count(d.name)) {
             continue;
         } else {
@@ -1179,13 +1186,22 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
     const size_t pb_n = (size_t) T * HIDDEN * sizeof(ggml_bf16_t);
     GGML_ASSERT((size_t) src_row + (size_t) T <= xb.size() / (BRANCHES * HIDDEN));
     GGML_ASSERT((size_t) src_row + (size_t) T <= pleb.size() / HIDDEN);
-    if (dc.count("x")) {
-        GGML_ASSERT(db.at("x") == xb_n);
+    auto require = [&](const char * name, size_t bytes) {
+        auto it = dc.find(name);
+        if (it == dc.end()) {
+            return false;
+        }
+        if (db.at(name) != bytes) {
+            GGML_ABORT("axera qwen4exp: dynamic %s is %zu bytes, fill wants %zu at cell %lld rows %d\n",
+                       name, db.at(name), bytes, (long long) c0, T);
+        }
+        return true;
+    };
+    if (require("x", xb_n)) {
         memcpy(dc.at("x")->vir, xb.data() + (size_t) src_row * BRANCHES * HIDDEN, xb_n);
         flush_range(dc.at("x"), dc.at("x")->vir, xb_n);
     }
-    if (dc.count("ple_embd")) {
-        GGML_ASSERT(db.at("ple_embd") == pb_n);
+    if (require("ple_embd", pb_n)) {
         memcpy(dc.at("ple_embd")->vir, pleb.data() + (size_t) src_row * HIDDEN, pb_n);
         flush_range(dc.at("ple_embd"), dc.at("ple_embd")->vir, pb_n);
     }
@@ -1196,6 +1212,15 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
     const int32_t qcount = scalars.query_count;
     const int32_t cbb    = (!is_pre && layered_dec) ? std::max<int32_t>(scalars.cos_block_base - 1, 0) : scalars.cos_block_base;
     const int32_t valid = (int32_t) T;
+    require("positions", (size_t) T * sizeof(int32_t));
+    require("prefix", sizeof(prefix));
+    require("kv_length", sizeof(kvlen));
+    require("query_count", sizeof(qcount));
+    require("cache_location", sizeof(scalars.cache_location));
+    require("cos_block_base", sizeof(cbb));
+    if (is_pre) {
+        require("valid_tokens", sizeof(valid));
+    }
     memcpy(dc.at("positions")->vir, positions, (size_t) T * sizeof(int32_t));
     memcpy(dc.at("prefix")->vir, &prefix, sizeof(prefix));
     memcpy(dc.at("kv_length")->vir, &kvlen, sizeof(kvlen));
@@ -1512,7 +1537,6 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                     copy_decode_to_prefill(true);
                 }
                 state_owner = state_side::prefill;
-                fill_dynamic(true, part.start, part.rows, pos.data() + off, true, off);
                 axera_timer tf("qwen4exp prefill256");
                 run_layered_prefill(part.start, part.rows, off, pos.data() + off);
                 tf.stop();
