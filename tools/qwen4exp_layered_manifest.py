@@ -146,21 +146,107 @@ def write_bank_index(path: Path, g: geo.Geometry, align: int) -> None:
     print(f"  bank bytes total {total / 2**30:.3f} GiB (small GDN {small / 2**30:.3f} GiB)")
 
 
+PLE_KV = (
+    "qwen4exp.ple.ngram_size",
+    "qwen4exp.ple.heads_per_ngram",
+    "qwen4exp.ple.eos_token_id",
+    "qwen4exp.ple.image_token_id",
+    "qwen4exp.ple.layer_multipliers",
+    "qwen4exp.ple.head_offsets",
+    "qwen4exp.ple.head_vocab_sizes",
+    "qwen4exp.embedding_length_per_layer_input",
+)
+
+
+def read_gguf_ple(path, g: geo.Geometry):
+    """Read PLE shape + n-gram metadata from a runtime GGUF.
+
+    Returns (row_elems, table_rows, metadata).  ``metadata`` is None when the
+    GGUF predates the qwen4exp.ple.* KVs (the caller keeps the synthetic
+    offsets).  If the KVs are present they must all be there and must agree
+    with the geometry; anything else aborts instead of silently guessing.
+    """
+    try:
+        import gguf
+    except ImportError as e:
+        raise SystemExit(f"--gguf-metadata needs the gguf package: {e}")
+    reader = gguf.GGUFReader(str(path))
+    tensor = next((t for t in reader.tensors if t.name.startswith("per_layer_token_embd")), None)
+    if tensor is None:
+        raise SystemExit(f"{path}: no per_layer_token_embd tensor")
+    # gguf exposes ggml ne order: ne[0] is the row width, ne[1] the row count.
+    row_elems, table_rows = int(tensor.shape[0]), int(tensor.shape[1])
+    # Do not let a Flash-Next GGUF silently feed a 35B config (or vice versa):
+    # the token embedding pins the model's hidden width and vocabulary.
+    tok = next((t for t in reader.tensors if t.name in ("token_embd.weight", "token_embd")), None)
+    if tok is not None:
+        if int(tok.shape[0]) != g.hidden:
+            raise SystemExit(
+                f"{path}: token_embd hidden {int(tok.shape[0])} != geometry {g.hidden}")
+        if int(tok.shape[1]) != g.vocab:
+            raise SystemExit(
+                f"{path}: token_embd vocab {int(tok.shape[1])} != geometry {g.vocab}")
+    present = [k for k in PLE_KV if k in reader.fields]
+    if not present:
+        return row_elems, table_rows, None
+    missing = [k for k in PLE_KV if k not in reader.fields]
+    if missing:
+        raise SystemExit(f"{path}: partial PLE metadata, missing {missing}")
+
+    def kv(name):
+        return reader.fields[name].contents()
+
+    ngram_size = int(kv("qwen4exp.ple.ngram_size"))
+    heads_per_ngram = int(kv("qwen4exp.ple.heads_per_ngram"))
+    if ngram_size != g.ngram_size or heads_per_ngram != g.heads_per_ngram:
+        raise SystemExit(
+            f"{path}: GGUF PLE n={ngram_size}/heads={heads_per_ngram} disagrees with "
+            f"geometry n={g.ngram_size}/heads={g.heads_per_ngram}")
+    embed = int(kv("qwen4exp.embedding_length_per_layer_input"))
+    if embed != row_elems:
+        raise SystemExit(
+            f"{path}: PLE row width {row_elems} != GGUF embedding_length {embed}")
+    mults = [int(v) for v in kv("qwen4exp.ple.layer_multipliers")]
+    offsets = [int(v) for v in kv("qwen4exp.ple.head_offsets")]
+    sizes = [int(v) for v in kv("qwen4exp.ple.head_vocab_sizes")]
+    heads = (ngram_size - 1) * heads_per_ngram
+    if len(mults) != ngram_size:
+        raise SystemExit(f"{path}: {len(mults)} layer multipliers, want {ngram_size}")
+    if len(offsets) != heads or len(sizes) != heads:
+        raise SystemExit(f"{path}: {len(offsets)}/{len(sizes)} head entries, want {heads}")
+    if offsets[0] != 0:
+        raise SystemExit(f"{path}: first head offset is {offsets[0]}, want 0")
+    for i in range(heads):
+        if sizes[i] <= 0:
+            raise SystemExit(f"{path}: head {i} has non-positive vocab {sizes[i]}")
+        if i + 1 < heads and offsets[i + 1] != offsets[i] + sizes[i]:
+            raise SystemExit(
+                f"{path}: head {i + 1} offset {offsets[i + 1]} is not "
+                f"{offsets[i]}+{sizes[i]}")
+    # The table may be padded up to ngram_base divisibility past the last head.
+    if offsets[-1] + sizes[-1] > table_rows:
+        raise SystemExit(
+            f"{path}: last head ends at {offsets[-1] + sizes[-1]} > table rows {table_rows}")
+    meta = {
+        "ngram_size": ngram_size,
+        "heads_per_ngram": heads_per_ngram,
+        "eos_token_id": int(kv("qwen4exp.ple.eos_token_id")),
+        "image_token_id": int(kv("qwen4exp.ple.image_token_id")),
+        "layer_multipliers": mults,
+        "head_offsets": offsets,
+        "head_vocab_sizes": sizes,
+    }
+    return row_elems, table_rows, meta
+
+
 def main() -> None:
     args = parse_args()
     g = geo.load(args.config, args.profile)
     if args.gguf_metadata:
-        try:
-            import gguf
-        except ImportError as e:
-            raise SystemExit(f"--gguf-metadata needs the gguf package: {e}")
-        reader = gguf.GGUFReader(str(args.gguf_metadata))
-        tensor = next((t for t in reader.tensors if t.name.startswith("per_layer_token_embd")), None)
-        if tensor is None:
-            raise SystemExit(f"{args.gguf_metadata}: no per_layer_token_embd tensor")
-        # gguf exposes ggml ne order: ne[0] is the row width, ne[1] the row count.
-        g.row_elems_override = int(tensor.shape[0])
-        g.ple_vocab_override = int(tensor.shape[1])
+        row, rows, meta = read_gguf_ple(args.gguf_metadata, g)
+        g.row_elems_override = row
+        g.ple_vocab_override = rows
+        g.ple_metadata = meta
     if args.row_elems is not None:
         g.row_elems_override = args.row_elems
     if args.ple_vocab is not None:

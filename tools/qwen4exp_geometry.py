@@ -68,6 +68,15 @@ POSITIONAL = {
 SMALL_BANK_PREFIXES = ("gdn_w_q", "gdn_w_k", "gdn_w_v", "gdn_w_z", "gdn_w_o")
 
 
+def is_small_bank(name: str) -> bool:
+    """r25p split: only the NVFP4 GDN projection weight/scale/scale2 banks.
+
+    The bf16 ``gdn_w_*_conv`` banks happen to share the same prefix but stay in
+    the big file, matching Flash-Next's 15 small banks (5 projections x 3).
+    """
+    return name.startswith(SMALL_BANK_PREFIXES) and not name.endswith("_conv")
+
+
 def _prod(shape):
     return int(math.prod(int(v) for v in shape))
 
@@ -128,6 +137,9 @@ class Geometry:
     # They stay None in a pure geometry and can be filled from the real GGUF.
     row_elems_override: int | None = None
     ple_vocab_override: int | None = None
+    # Full PLE metadata read from a real GGUF (qwen4exp.ple.* KVs).  When set
+    # it replaces the synthetic head offsets/multipliers in qwen4json().
+    ple_metadata: dict | None = None
 
     # ----- derived -----
     @property
@@ -517,7 +529,7 @@ class Geometry:
         for s in sizes:
             offsets.append(off)
             off += s
-        return {
+        out = {
             "ngram_size": self.ngram_size,
             "heads_per_ngram": self.heads_per_ngram,
             "eos_token_id": 248044 if self.vocab == 248320 else 0,
@@ -527,6 +539,10 @@ class Geometry:
             "head_vocab_sizes": sizes,
             "row_elems": self.ngram_row_elems,
         }
+        if self.ple_metadata:
+            out.update(self.ple_metadata)
+        out["row_elems"] = self.ngram_row_elems
+        return out
 
     # ----- bank layout -----
     def bank_weights(self) -> list[str]:
@@ -547,7 +563,7 @@ class Geometry:
         small_names = []
         big_names = []
         for n in names:
-            if n.startswith(SMALL_BANK_PREFIXES):
+            if is_small_bank(n):
                 small_names.append(n)
             else:
                 big_names.append(n)

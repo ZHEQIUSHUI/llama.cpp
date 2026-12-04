@@ -97,8 +97,8 @@ def is_weight(desc: dict) -> bool:
 
 # ---------- layout ----------
 def build_layout(descs: dict[str, dict], align: int) -> dict:
-    small = sorted(n for n in descs if n.startswith(geo.SMALL_BANK_PREFIXES))
-    big = sorted(n for n in descs if not n.startswith(geo.SMALL_BANK_PREFIXES))
+    small = sorted(n for n in descs if geo.is_small_bank(n))
+    big = sorted(n for n in descs if not geo.is_small_bank(n))
     banks: dict[str, dict] = {}
     files: dict[str, int] = {}
     for fname, names in ((BIG, big), (SMALL, small)):
@@ -316,6 +316,12 @@ def run_selftest(args) -> int:
     export(layout, source, outdir)
     write_index(args.outdir / "selftest-banks.json", layout)
     bad = verify(layout, source, outdir)
+    # Regression: the bf16 GDN *_conv banks share the projection prefix but must
+    # stay in the big file, matching Flash-Next's 15-bank NVFP4 small file.
+    strays = [n for n in layout["order"][SMALL] if n.endswith("_conv")]
+    if strays:
+        print(f"SMALL-BANK stray conv banks: {strays}")
+        bad += len(strays)
     # Regression: a bank with a non-128-multiple byte count must be followed by
     # padding, and its recorded offset must be aligned.
     odd = [n for n, b in layout["banks"].items() if b["bytes"] % layout["align"]]
