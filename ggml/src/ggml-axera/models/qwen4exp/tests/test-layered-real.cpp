@@ -544,7 +544,7 @@ void check_batch(const plan & p, const std::map<std::string, kernel_io> & kernel
         }
         chunk_page += pages;
     }
-    std::printf("  %2d pages -> %zu kernel calls, %zu page dynamic fills, chunks %s\n",
+    std::printf("  %2d pages -> %zu kernel calls, %zu non-MoE calls, chunks %s\n",
                 total_pages, calls, dynamic_pages, shape.c_str());
 }
 
