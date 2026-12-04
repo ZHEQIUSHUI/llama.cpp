@@ -43,6 +43,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         # only the shard names, so the table itself is never held
         self._ple_shards: dict[int, str] = {}
         self._ple_row_dim: int | None = None
+        self._ple_scale: float | None = None
         self._mtp_fc: dict[str, Tensor] = {}
 
     @classmethod
@@ -107,6 +108,18 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         _img = self._image_token_id()
         if _img is not None:
             self.gguf_writer.add_ple_image_token_id(int(_img))
+        # The FP8 table has one checkpoint-wide dequant scale.  prepare_tensors()
+        # already captures it before the lazy table is materialised; this call is
+        # a no-op then, but keeps metadata-only paths correct.
+        self._read_ple_scale()
+        if self._ple_scale is None or not self._ple_scale > 0.0:
+            raise ValueError(f"PLE global scale must be positive, got {self._ple_scale}")
+
+        if self._ple_row_dim is None:
+            for name, gen in self.model_tensors.items():
+                if ".ngram_embedding.shard_" in name:
+                    self._ple_row_dim = int(gen().shape[-1])
+                    break
         if self._ple_row_dim is not None:
             self.gguf_writer.add_embedding_length_per_layer_input(self._ple_row_dim)
 
@@ -116,6 +129,25 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             self._read_hash_constants("ple_embedding.ngram_heads_offsets"))
         self.gguf_writer.add_ple_head_vocab_sizes(
             self._read_hash_constants("ple_embedding.ngram_heads_vocab_sizes"))
+
+    def _read_ple_scale(self) -> None:
+        """Capture the checkpoint-wide FP8 PLE dequant scale.
+
+        The scale is a single tensor shared by all 128 table shards.  It must be
+        known before prepare_tensors() materialises the table, so both
+        prepare_tensors() and set_gguf_parameters() call this helper.
+        """
+        if self._ple_scale is not None:
+            return
+        for name, gen in self.model_tensors.items():
+            if name.endswith("ngram_embedding.weight_scale"):
+                from .base import LazyTorchTensor
+                scale = LazyTorchTensor.to_eager(gen())
+                if scale.numel() != 1:
+                    raise ValueError(
+                        f"PLE global scale must be a scalar, got {tuple(scale.shape)}")
+                self._ple_scale = float(scale.float().item())
+                return
 
     def _image_token_id(self) -> int | None:
         img = self.hparams.get("image_token_id")
@@ -209,11 +241,23 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
             from .base import LazyTorchTensor
 
             # a fresh lazy tensor every call, or to_eager() memoizes every shard
+            if self._ple_scale is None:
+                raise ValueError("PLE global scale was not read before loading the table")
             eager = LazyTorchTensor.to_eager(self.model_tensors[name]())
-            return eager.to(torch.float32).contiguous().numpy()
+            return (eager.to(torch.float32) * self._ple_scale).contiguous().numpy()
         return load
 
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int):
+        # Keep the 20.5 GB FP8 table out of the BF16 reference GGUF.  The
+        # checkpoint's global scale is folded into these values above.
+        if new_name == "per_layer_token_embd.weight":
+            return gguf.GGMLQuantizationType.Q8_0
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
     def prepare_tensors(self):
+        # The FP8 table is materialised inside super().prepare_tensors(), and its
+        # global dequant scale is removed by dequant_model(), so capture it now.
+        self._read_ple_scale()
         super().prepare_tensors()
         if self._mtp_fc:
             raise ValueError(f"MTP projection missing its other half: {sorted(self._mtp_fc)}")

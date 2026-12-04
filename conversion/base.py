@@ -1105,6 +1105,88 @@ class ModelBase:
                 del self.model_tensors[name]
 
     def _flush_nvfp4_experts(self, key, expert_blocks, expert_scales, expert_input_scales, expert_shapes, bid, proj_type):
+        # Qwen MoE checkpoints keep gate and up as separate packed tensors while
+        # the GGML kernels consume their row-concatenated gate_up tensor.  The
+        # ModelOpt global scales are equal per expert, so the fusion is a byte
+        # copy of the two packed halves, not a requantisation.
+        if self.fuse_gate_up_exps and proj_type in ("gate_proj", "up_proj"):
+            other_type = "up_proj" if proj_type == "gate_proj" else "gate_proj"
+            other_key = (bid, other_type)
+            if key not in expert_blocks:
+                return
+            if other_key not in expert_blocks:
+                return
+            if len(expert_blocks[key]) != len(expert_blocks[other_key]):
+                # The other half is still being collected; the later flush or
+                # the end-of-loop sweep sees both complete.
+                return
+
+            # The flush may be triggered by either projection, whichever the
+            # checkpoint yields last, so never assume ``key`` is the gate.
+            if proj_type == "gate_proj":
+                gate_key, up_key = key, other_key
+            else:
+                gate_key, up_key = other_key, key
+
+            gate_experts = expert_blocks.pop(gate_key)
+            up_experts = expert_blocks.pop(up_key)
+
+            gate_scales = expert_scales.pop(gate_key)
+            up_scales = expert_scales.pop(up_key)
+            gate_input_scales = expert_input_scales.pop(gate_key)
+            up_input_scales = expert_input_scales.pop(up_key)
+            shape = expert_shapes.pop(gate_key)
+            expert_shapes.pop(up_key)
+
+            gate_by_id = {eid: raw for eid, raw in gate_experts}
+            up_by_id = {eid: raw for eid, raw in up_experts}
+            gate_scale_by_id = dict(gate_scales)
+            up_scale_by_id = dict(up_scales)
+            gate_input_by_id = dict(gate_input_scales)
+            up_input_by_id = dict(up_input_scales)
+            if gate_by_id.keys() != up_by_id.keys():
+                raise ValueError(f"layer {bid}: gate/up expert ids differ")
+
+            first_raw = gate_by_id[min(gate_by_id)]
+            merged = np.empty((len(gate_by_id), shape[0] * 2, first_raw.shape[1]), dtype=np.uint8)
+            merged_scales: list[tuple[int, float]] = []
+            merged_input_scales: list[tuple[int, float]] = []
+            for out_id, eid in enumerate(sorted(gate_by_id)):
+                gate_scale = float(np.float32(gate_scale_by_id[eid]))
+                up_scale = float(np.float32(up_scale_by_id[eid]))
+                gate_input = float(np.float32(gate_input_by_id[eid]))
+                up_input = float(np.float32(up_input_by_id[eid]))
+                if gate_scale != up_scale:
+                    raise ValueError(
+                        f"layer {bid} expert {eid}: gate/up global scales differ "
+                        f"({gate_scale} vs {up_scale}); refusing a lossy merge")
+                if gate_input != up_input:
+                    raise ValueError(
+                        f"layer {bid} expert {eid}: gate/up input scales differ "
+                        f"({gate_input} vs {up_input})")
+                gate_raw = gate_by_id[eid]
+                up_raw = up_by_id[eid]
+                if gate_raw.shape != up_raw.shape:
+                    raise ValueError(
+                        f"layer {bid} expert {eid}: gate/up packed shapes differ "
+                        f"({gate_raw.shape} vs {up_raw.shape})")
+                merged[out_id, :shape[0]] = gate_raw
+                merged[out_id, shape[0]:] = up_raw
+                merged_scales.append((eid, gate_scale))
+                merged_input_scales.append((eid, gate_input))
+
+            new_name = self.map_tensor_name(
+                f"model.layers.{bid}.mlp.experts.gate_up_proj.weight")
+            logger.info(
+                f"Repacked fused {new_name} with shape "
+                f"[{len(merged)}, {shape[0] * 2}, {shape[1]}] and quantization NVFP4")
+            self.gguf_writer.add_tensor(new_name, merged, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+            self._tag_prec_a4(f"model.layers.{bid}.mlp.experts.gate_up_proj.weight", new_name)
+            self._write_scales_tensor(new_name.replace(".weight", ".scale"), [s[1] for s in merged_scales])
+            self._write_scales_tensor(new_name.replace(".weight", ".input_scale"),
+                                      [s[1] for s in merged_input_scales])
+            return
+
         experts = expert_blocks.pop(key)
         scales = expert_scales.pop(key)
         input_scales = expert_input_scales.pop(key)
