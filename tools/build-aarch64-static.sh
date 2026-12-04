@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build aarch64 llama-perplexity / llama-completion for the Qwen4 host.
+# Build aarch64 llama tools for the Qwen4 host.  TARGETS selects the cmake
+# targets (default: llama-perplexity llama-completion); include llama-server
+# to build the OpenAI-compatible server and llama-mtmd-cli for image input.
 #
 # The project libraries (ggml, ggml-axera, llama) are static; glibc stays
 # dynamic exactly like the Flash-Next v12p binaries.  Pass --fully-static to
@@ -14,6 +16,7 @@ TOOLCHAIN=${TOOLCHAIN:-/data/junda/opt/arm-gnu-toolchain-13.2.Rel1-x86_64-aarch6
 BSP=${GGML_AXERA_BSP_DIR:-/data/junda/work/ax8860_bsp/arm64_glibc}
 BUILD=${BUILD_DIR:-/data2/qsmall/q4a35/build-aarch64-static}
 JOBS=${JOBS:-2}
+TARGETS=${TARGETS:-"llama-perplexity llama-completion"}
 FULLY_STATIC=0
 CLEAN=0
 for arg in "$@"; do
@@ -38,6 +41,11 @@ if [[ "$CLEAN" == 1 ]]; then
 fi
 mkdir -p "$BUILD"
 
+target_server=OFF
+for t in $TARGETS; do
+    [[ "$t" == "llama-server" ]] && target_server=ON
+done
+
 link_flags=""
 if [[ "$FULLY_STATIC" == 1 ]]; then
     link_flags="-static -static-libgcc -static-libstdc++ -Wl,--allow-multiple-definition"
@@ -60,17 +68,17 @@ cmake -S "$root" -B "$BUILD" -G "Unix Makefiles" \
     -DGGML_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF \
-    -DLLAMA_BUILD_SERVER=OFF \
+    -DLLAMA_BUILD_SERVER=$target_server \
     -DLLAMA_BUILD_APP=ON \
     -DLLAMA_BUILD_TOOLS=ON \
     -DLLAMA_BUILD_COMMON=ON \
     -DLLAMA_CURL=OFF
 
-cmake --build "$BUILD" --target llama-perplexity llama-completion -j "$JOBS"
+cmake --build "$BUILD" --target $TARGETS -j "$JOBS"
 
 out="$BUILD/bin"
 mkdir -p "$out"
-for t in llama-perplexity llama-completion; do
+for t in $TARGETS; do
     src=$(find "$BUILD" -type f -name "$t" -perm -111 | head -1)
     [[ -n "$src" ]] || { echo "build did not produce $t" >&2; exit 1; }
     if [[ "$(realpath -- "$src")" != "$(realpath -m -- "$out/$t")" ]]; then
