@@ -925,6 +925,26 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
     }
     bind_timer.stop();
 
+    if (!v.moe && (v.step->kernel == qwen4exp_layers::kind::gdn ||
+                   v.step->kernel == qwen4exp_layers::kind::qsa)) {
+        // pre_gdn/pre_qsa expose the four HC auxiliaries as in/out graph
+        // inputs.  Their values are fully rewritten by the kernel, but the
+        // AX8860 scheduler only guarantees deterministic results when the
+        // accumulator inputs are zero before each launch (R21-G).  Zero only
+        // this page's FFN slices; earlier pages in a layer-first group are
+        // still pending in the shared MoE batch buffer.
+        auto zero_aux = [&](const char * name, size_t off, size_t bytes) {
+            const axera_cmm & c = rt.scratch.at(name);
+            uint8_t * p = (uint8_t *) c->vir + off;
+            std::memset(p, 0, bytes);
+            flush_range(c, p, bytes);
+        };
+        zero_aux("mixed_attn", 0, page_ffn);
+        zero_aux("injection_attn", 0, page_inj);
+        zero_aux("mixed_ffn", poff, page_ffn);
+        zero_aux("injection_ffn", poff, page_inj);
+    }
+
     axera_timer timer(v.moe ? "qwen4exp pre_moe" : "qwen4exp pre_mixer");
     k.run(in, out, v.moe ? "qwen4exp pre_moe" : "qwen4exp pre_mixer");
     const std::string post_what = std::string(v.moe ? "qwen4exp pre_moe" : "qwen4exp pre_mixer") + ": host post";

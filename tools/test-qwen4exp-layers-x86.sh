@@ -1,46 +1,55 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd -- "$here/.." && pwd)
+# The kernel worktree keeps the llama tree at its root; the release checkout
+# nests it under llama/.  Resolve whichever exists.
+repo=$root
+if [[ -d "$root/llama/ggml" ]]; then repo=$root/llama; fi
 out=${TMPDIR:-/tmp}/test-qwen4exp-layers
 cycle=${TMPDIR:-/tmp}/test-qwen4exp-layered-cycle
 real=${TMPDIR:-/tmp}/test-qwen4exp-layered-real
 head=${TMPDIR:-/tmp}/test-qwen4exp-layered-head
 
 g++ -std=c++17 -Wall -Wextra -Wpedantic \
-    -I "$root/llama/vendor" \
-    -I "$root/llama/ggml/src/ggml-axera/models/qwen4exp" \
-    "$root/llama/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_layers.cpp" \
-    "$root/llama/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-plan.cpp" \
+    -I "$repo/vendor" \
+    -I "$repo/ggml/src/ggml-axera/models/qwen4exp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_layers.cpp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-plan.cpp" \
     -o "$out"
 "$out"
 
 g++ -std=c++17 -Wall -Wextra -Wpedantic \
-    -I "$root/llama/ggml/src/ggml-axera/models/qwen4exp" \
-    "$root/llama/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_state.cpp" \
-    "$root/llama/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-cycle.cpp" \
+    -I "$repo/ggml/src/ggml-axera/models/qwen4exp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_state.cpp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-cycle.cpp" \
     -o "$cycle"
 "$cycle"
 
 g++ -std=c++17 -Wall -Wextra -Wpedantic \
-    -I "$root/llama/vendor" \
-    -I "$root/llama/ggml/src/ggml-axera/models/qwen4exp" \
-    "$root/llama/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_layers.cpp" \
-    "$root/llama/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-head.cpp" \
+    -I "$repo/vendor" \
+    -I "$repo/ggml/src/ggml-axera/models/qwen4exp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_layers.cpp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-head.cpp" \
     -o "$head"
 "$head"
 
 g++ -std=c++17 -Wall -Wextra -Wpedantic \
-    -I "$root/llama/vendor" \
-    -I "$root/llama/ggml/src/ggml-axera/models/qwen4exp" \
-    "$root/llama/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_layers.cpp" \
-    "$root/llama/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-real.cpp" \
+    -I "$repo/vendor" \
+    -I "$repo/ggml/src/ggml-axera/models/qwen4exp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_layers.cpp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-real.cpp" \
     -o "$real"
 
-bank=${Q38_BANK_INDEX:-$root/build/q38fn/package_sparse/qwen4exp-banks.json}
-for manifest in \
-    "$root/build/q38fn_layers/v5p/manifest.json" \
-    "$root/build/q38fn_layers/v5p/manifest_p4.json" \
-    "$root/build/q38fn_layers/v6p/manifest.json"; do
+bank=${Q38_BANK_INDEX:-$root/build/q38fn_layers/v10p/qwen4exp-banks.json}
+if [[ -n "${Q38_MANIFESTS:-}" ]]; then
+    read -r -a manifests <<< "$Q38_MANIFESTS"
+else
+    manifests=(
+        "$root/build/q38fn_layers/v10p/manifest.json"
+    )
+fi
+for manifest in "${manifests[@]}"; do
     "$real" "$manifest" "$bank"
 done

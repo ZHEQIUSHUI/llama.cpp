@@ -139,10 +139,14 @@ void check_declared_bytes(const io & d, const std::string & where) {
         default: return;
     }
     if ((elems * mul) % div != 0) fail(where, "shape is not divisible by packed element size");
-    const size_t want = (size_t) (elems * mul / div);
-    if (want != d.bytes) {
+    const size_t packed = (size_t) (elems * mul / div);
+    // The runtime axmodel models packed FP4 weights as INT32 words whose
+    // leading dimensions already include the packing.  Manifest bytes are
+    // authoritative and are checked against the axmodel by the Python dry-run;
+    // accept either unpacked-shape half bytes or pre-packed byte count here.
+    if (packed != d.bytes && (size_t) (elems * mul) != d.bytes) {
         fail(where, "declared " + std::to_string(d.bytes) + " bytes, shape implies " +
-                    std::to_string(want));
+                    std::to_string(packed));
     }
 }
 
@@ -524,6 +528,41 @@ void check_batch(const plan & p, const std::map<std::string, kernel_io> & kernel
                 total_pages, calls, dynamic_pages, shape.c_str());
 }
 
+void check_head_pages(const plan & p, int pages) {
+    const int rows = pages * p.page_rows;
+    std::vector<int32_t> out(rows, -1);
+    auto expect = [&](const char * tag, const std::vector<int32_t> & want) {
+        const std::vector<int> got = logit_pages(p, pages, out.data(), rows);
+        if (got != want) {
+            fail("head_pages", std::string(tag) + " returned " + std::to_string(got.size()) +
+                               " pages, expected " + std::to_string(want.size()));
+        }
+    };
+
+    for (int r = 0; r < rows; ++r) out[r] = r;
+    std::vector<int32_t> all;
+    for (int page = 0; page < pages; ++page) all.push_back(page);
+    expect("all rows", all);
+
+    std::fill(out.begin(), out.end(), -1);
+    std::vector<int32_t> sparse;
+    if (pages >= 3) {
+        out[2 * p.page_rows] = 512;
+        sparse.push_back(2);
+    }
+    out[(pages - 1) * p.page_rows] = 2048;
+    sparse.push_back(pages - 1);
+    expect("sparse pages", sparse);
+
+    const int valid = rows - 5;
+    for (int r = 0; r < rows; ++r) out[r] = r < valid ? r : -1;
+    expect("non-full tail", all);
+
+    std::fill(out.begin(), out.end(), -1);
+    expect("no requested rows", {});
+    std::printf("  head pages: all/sparse/non-full-tail/none OK (%d pages)\n", pages);
+}
+
 void check_manifest(const std::string & path, const std::string & bank_path) {
     std::ifstream f(path);
     if (!f.good()) fail(path, "cannot read manifest");
@@ -564,9 +603,11 @@ void check_manifest(const std::string & path, const std::string & bank_path) {
                 p.residual_bytes / 1048576.0,
                 [&] { size_t n = 0; for (const tensor & t : p.scratch) n += t.bytes; return n / 1048576.0; }(),
                 dynamic.size());
-    for (int pages : {1, 2, 4, 5, 8, 16, 17}) {
+    for (int pages : {1, 2, 4, 5, 8, 9, 16, 17}) {
         check_batch(p, kernels, dynamic, context, pages);
     }
+    check_head_pages(p, 8);
+    check_head_pages(p, 1);
     std::printf("PASS %s (bank %s)\n", path.c_str(), bank_path.c_str());
 }
 

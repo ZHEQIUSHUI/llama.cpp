@@ -310,7 +310,9 @@ def main() -> None:
         if group not in (256, 1024, 2048, 4096):
             raise SystemExit("layer-first pages must give a 256/1024/2048/4096-row MoE batch")
         for role in ("pre_gdn", "pre_qsa"):
-            out["kernels"][role] = make_role(role, shared, 256, False)
+            out["kernels"][role] = make_role(
+                role, shared, 256, False, compiled=report.get(role)
+            )
             path = args.kernels_dir / out["kernels"][role]["file"]
             if not args.allow_missing and not path.exists():
                 raise SystemExit(f"missing compiled kernel {path}")
@@ -323,7 +325,9 @@ def main() -> None:
             role = f"pre_moe_{256 * pages}"
             if not (args.kernels_dir / f"{role}.axmodel").exists():
                 continue
-            out["kernels"][role] = make_role(role, shared, 256, False)
+            out["kernels"][role] = make_role(
+                role, shared, 256, False, compiled=report.get(role)
+            )
             tiers.append({"pages": pages, "kernel": role})
         if not any(t["pages"] == args.layer_first_pages for t in tiers):
             raise SystemExit(f"missing requested {f'pre_moe_{group}.axmodel'}")
