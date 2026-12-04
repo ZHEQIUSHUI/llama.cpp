@@ -76,9 +76,18 @@ def descriptors_from_geometry(args) -> dict[str, dict]:
                 "shape": w[n]["shape"]} for n in g.bank_weights()}
 
 
+def descriptors_from_selftest() -> dict[str, dict]:
+    g = selftest_geometry()
+    w = g.weights()
+    return {n: {"bytes": w[n]["bytes"], "dtype": geo.dtype_name(w[n]["dtype"]),
+                "shape": list(w[n]["shape"])} for n in g.bank_weights()}
+
+
 def collect(args) -> dict[str, dict]:
     if args.manifest:
         return descriptors_from_manifest(args.manifest)
+    if getattr(args, "selftest_geometry", False):
+        return descriptors_from_selftest()
     return descriptors_from_geometry(args)
 
 
@@ -337,6 +346,9 @@ def main() -> int:
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument("--no-padding-check", action="store_true")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--selftest-geometry", action="store_true",
+                    help="use the compact self-test geometry for descriptors "
+                         "(pairs with qwen4exp_fake_gguf.py + loader)")
     args = ap.parse_args()
 
     if args.selftest:
