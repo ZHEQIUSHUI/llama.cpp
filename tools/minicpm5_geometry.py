@@ -59,7 +59,7 @@ class Geometry:
     rms_eps: float = 1e-6
     context: int = 2048
     page_rows: int = 256
-    max_pages: int = 8
+    max_pages: int = 16
     decode_cache_rows: int = 2304
     layer_types: list[str] = field(default_factory=list)
 
@@ -193,7 +193,7 @@ class Geometry:
 
     def prefill_tiers(self) -> list[dict]:
         tiers = []
-        for pages in (1, 4, 8):
+        for pages in (1, 4, 8, 16):
             rows = pages * self.page_rows
             t = {"pages": pages, "kernel": f"pre_moe_{rows}"}
             if pages in (1, 4):

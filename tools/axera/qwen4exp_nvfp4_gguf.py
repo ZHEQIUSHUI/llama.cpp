@@ -178,7 +178,8 @@ def quant_slice_mxfp8(x: np.ndarray) -> tuple[np.ndarray, float]:
 
 
 def is_expert(name: str) -> bool:
-    return name.endswith((".ffn_gate_up_exps.weight", ".ffn_down_exps.weight"))
+    return name.endswith((".ffn_gate_up_exps.weight", ".ffn_down_exps.weight",
+                          ".ffn_gate_exps.weight", ".ffn_up_exps.weight"))
 
 
 def is_embedding(name: str) -> bool:
@@ -186,6 +187,13 @@ def is_embedding(name: str) -> bool:
 
 
 _DENSE_GROUPS = {
+    # MiniCPM5-15B-A2.5B (minicpm5_moe)
+    "attn": re.compile(
+        r"blk\.\d+\.(?:attn_q|attn_k|attn_v|attn_output|attn_gate)\.weight$"
+    ),
+    "dense_mlp": re.compile(r"blk\.\d+\.ffn_(?:gate|up|down)\.weight$"),
+    "route": re.compile(r"blk\.\d+\.ffn_gate_inp\.weight$"),
+    # Qwen4 text tower
     "gdn": re.compile(r"blk\.\d+\.(?:attn_qkv|attn_gate|ssm_out)\.weight$"),
     "qsa": re.compile(
         r"blk\.\d+\.(?:attn_q|attn_k|attn_v|attn_output|"
@@ -312,7 +320,12 @@ def add_dense(w: gguf.GGUFWriter, t: gguf.ReaderTensor, group: str,
 
 def add_dense_fp8(w: gguf.GGUFWriter, t: gguf.ReaderTensor, group: str,
                   rep: Report) -> None:
-    x = bf16_bytes_to_f32(t.data)
+    if t.tensor_type == BF16:
+        x = bf16_bytes_to_f32(t.data)
+    elif t.tensor_type == F32:
+        x = np.asarray(t.data, dtype=np.float32)
+    else:
+        raise ValueError(f"{t.name}: expected BF16/F32 dense source, got {t.tensor_type.name}")
     if x.ndim != 2:
         raise ValueError(f"{t.name}: expected 2D dense tensor, got {x.shape}")
     out, rmse = quant_slice_mxfp8(np.ascontiguousarray(x))
@@ -421,8 +434,8 @@ def convert(src: str, dst: str, report_path: str | None, chunk_rows: int,
             else:
                 raise ValueError(f"{t.name}: expected BF16/Q8_0 embedding, got {t.tensor_type.name}")
         elif group is not None and group in dense_fp8_groups:
-            if t.tensor_type != BF16:
-                raise ValueError(f"{t.name}: expected BF16 dense source, got {t.tensor_type.name}")
+            if t.tensor_type not in (BF16, F32):
+                raise ValueError(f"{t.name}: expected BF16/F32 dense source, got {t.tensor_type.name}")
             if len(t.data.shape) != 2 or int(t.data.shape[1]) % 32:
                 raise ValueError(f"{t.name}: dense MXFP8 needs [N, K%32], got {t.data.shape}")
             add_dense_fp8(w, t, group, rep)

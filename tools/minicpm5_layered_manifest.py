@@ -30,8 +30,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--kernels-dir", type=Path, default=Path("."))
-    ap.add_argument("--layer-first-pages", type=int, default=8,
-                    choices=(1, 4, 8))
+    ap.add_argument("--layer-first-pages", type=int, default=16,
+                    choices=(1, 4, 8, 16))
     ap.add_argument("--context", type=int, default=2048)
     ap.add_argument("--align", type=int, default=128)
     ap.add_argument("--allow-missing", action="store_true")
