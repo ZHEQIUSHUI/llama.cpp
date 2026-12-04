@@ -310,6 +310,29 @@ plan parse_plan(const std::string & manifest_json, bool decode, bool verify = fa
                 }
                 t.cost_ms = m.at("cost_ms").get<double>();
             }
+            if (m.contains("allowed_rows")) {
+                const std::string field = "moe[" + std::to_string(i) + "].allowed_rows";
+                if (!m.at("allowed_rows").is_array() || m.at("allowed_rows").empty()) {
+                    fail(section, field, "must be a non-empty array of positive row counts");
+                }
+                for (size_t ri = 0; ri < m.at("allowed_rows").size(); ++ri) {
+                    const json & r = m.at("allowed_rows").at(ri);
+                    if (!r.is_number_integer()) {
+                        fail(section, field + "[" + std::to_string(ri) + "]", "must be an integer");
+                    }
+                    const int64_t rows = r.get<int64_t>();
+                    if (rows <= 0 || rows > t.rows) {
+                        fail(section, field + "[" + std::to_string(ri) + "]",
+                             "must be in [1," + std::to_string(t.rows) + "]");
+                    }
+                    const int allowed = (int) rows;
+                    if (std::find(t.allowed_rows.begin(), t.allowed_rows.end(), allowed) !=
+                        t.allowed_rows.end()) {
+                        fail(section, field + "[" + std::to_string(ri) + "]", "duplicate row count");
+                    }
+                    t.allowed_rows.push_back(allowed);
+                }
+            }
             for (const moe_tier & other : p.moe_tiers) {
                 if (other.rows == t.rows) {
                     fail(section, "moe[" + std::to_string(i) + "]", "duplicate tier rows " +
@@ -622,11 +645,11 @@ double tier_cost_ms(const plan & p, const moe_tier & t) {
     }
 }
 
-const moe_tier * best_tier(const plan & p, int pages) {
+const moe_tier * best_tier(const plan & p, int pages, int valid_rows) {
     const moe_tier * best = nullptr;
     double best_cost = 0.0;
     for (const moe_tier & t : p.moe_tiers) {
-        if (tier_pages(p, t) < pages) {
+        if (tier_pages(p, t) < pages || !tier_allows_rows(t, valid_rows)) {
             continue;
         }
         const double cost = tier_cost_ms(p, t);
@@ -641,32 +664,61 @@ const moe_tier * best_tier(const plan & p, int pages) {
 
 }  // namespace
 
+bool tier_allows_rows(const moe_tier & tier, int valid_rows) {
+    if (valid_rows <= 0 || valid_rows > tier.rows) {
+        return false;
+    }
+    return tier.allowed_rows.empty() ||
+        std::find(tier.allowed_rows.begin(), tier.allowed_rows.end(), valid_rows) !=
+            tier.allowed_rows.end();
+}
+
 const moe_tier & moe_tier_for(const plan & p, int pages) {
+    return moe_tier_for(p, pages, pages * p.page_rows);
+}
+
+const moe_tier & moe_tier_for(const plan & p, int pages, int valid_rows) {
     if (pages <= 0) {
         throw std::invalid_argument("moe_tier_for: pages must be positive");
     }
-    const moe_tier * t = best_tier(p, pages);
+    const moe_tier * t = best_tier(p, pages, valid_rows);
     if (!t) {
-        throw std::invalid_argument("moe_tier_for: no MoE tier has capacity for " +
+        throw std::invalid_argument("moe_tier_for: no MoE tier accepts " +
+                                    std::to_string(valid_rows) + " valid rows in " +
                                     std::to_string(pages) + " pages");
     }
     return *t;
 }
 
 std::string moe_role_for(const plan & p, int pages) {
+    return moe_role_for(p, pages, pages * p.page_rows);
+}
+
+std::string moe_role_for(const plan & p, int pages, int valid_rows) {
     if (pages <= 0) {
         return std::string();
     }
-    const moe_tier * t = best_tier(p, pages);
+    const moe_tier * t = best_tier(p, pages, valid_rows);
     return t ? t->role : std::string();
 }
 
 std::vector<prefill_group> plan_prefill_groups(const plan & p, int total_pages) {
+    if (p.page_rows <= 0) {
+        throw std::invalid_argument("plan_prefill_groups: page_rows must be positive");
+    }
+    return plan_prefill_groups(p, total_pages, (int64_t) total_pages * p.page_rows);
+}
+
+std::vector<prefill_group> plan_prefill_groups(const plan & p, int total_pages, int64_t total_rows) {
     if (!p.layer_first || p.page_rows <= 0 || p.moe_tiers.empty()) {
         throw std::invalid_argument("plan_prefill_groups: not a layer-first plan with MoE tiers");
     }
     if (total_pages <= 0) {
         throw std::invalid_argument("plan_prefill_groups: total_pages must be positive");
+    }
+    if (total_rows <= (int64_t) (total_pages - 1) * p.page_rows ||
+        total_rows > (int64_t) total_pages * p.page_rows) {
+        throw std::invalid_argument("plan_prefill_groups: total_rows is outside the pages");
     }
 
     const double inf = std::numeric_limits<double>::infinity();
@@ -682,6 +734,12 @@ std::vector<prefill_group> plan_prefill_groups(const plan & p, int total_pages) 
             const moe_tier & t = p.moe_tiers[ti];
             const int cap = tier_pages(p, t);
             const int take = std::min(cap, n);
+            const int64_t rows_before = (int64_t) (n - take) * p.page_rows;
+            const int64_t available = total_rows - rows_before;
+            const int valid_rows = (int) std::min<int64_t>((int64_t) take * p.page_rows, available);
+            if (!tier_allows_rows(t, valid_rows)) {
+                continue;
+            }
             const double cost = best[(size_t) (n - take)] + tier_cost_ms(p, t);
             const int next_calls = calls[(size_t) (n - take)] + 1;
             const bool better = cost < best[(size_t) n] - 1e-9 ||
@@ -724,7 +782,7 @@ std::vector<prefill_run> plan_prefill_runs(const plan & p, int64_t total_rows) {
         throw std::invalid_argument("plan_prefill_runs: total_rows is too large");
     }
     const int total_pages = (int) ((total_rows + p.page_rows - 1) / p.page_rows);
-    const std::vector<prefill_group> groups = plan_prefill_groups(p, total_pages);
+    const std::vector<prefill_group> groups = plan_prefill_groups(p, total_pages, total_rows);
     std::vector<prefill_run> runs;
     runs.reserve(groups.size());
     int64_t used_rows = 0;

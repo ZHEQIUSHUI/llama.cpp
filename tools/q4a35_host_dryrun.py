@@ -186,11 +186,13 @@ class DryRun:
         return {1: 11.0, 4: 15.0, 8: 17.3, 16: 30.7}.get(int(tier["pages"]),
                                                             11.0 * int(tier["pages"]))
 
-    def plan_groups(self, total: int) -> list[tuple[int, dict]]:
+    def plan_groups(self, total: int, total_rows: int) -> list[tuple[int, dict]]:
         """Mirror qwen4exp_layers::plan_prefill_groups()."""
         tiers = self.m["prefill_layers"]["moe"]
         if not tiers:
             raise SystemExit("no MoE tiers")
+        if not ((total - 1) * 256 < total_rows <= total * 256):
+            raise SystemExit(f"{total_rows} rows do not fit in {total} pages")
         inf = float("inf")
         best = [inf] * (total + 1)
         calls = [10**9] * (total + 1)
@@ -200,6 +202,10 @@ class DryRun:
             for tier in tiers:
                 cap = int(tier["pages"])
                 take = min(cap, n)
+                valid_rows = min(take * 256, total_rows - (n - take) * 256)
+                allowed = tier.get("allowed_rows")
+                if allowed and valid_rows not in [int(x) for x in allowed]:
+                    continue
                 cost = best[n - take] + self.tier_cost(tier)
                 ncall = calls[n - take] + 1
                 better = (cost < best[n] - 1e-9 or
@@ -257,7 +263,7 @@ class DryRun:
             for tail in (0, 1, 47, 255):
                 total_rows = pages * 256 + tail
                 total_pages = (total_rows + 255) // 256
-                groups = self.plan_groups(total_pages)
+                groups = self.plan_groups(total_pages, total_rows)
                 page0 = row0 = 0
                 for actual, tier in groups:
                     capacity = int(tier["pages"]) * 256

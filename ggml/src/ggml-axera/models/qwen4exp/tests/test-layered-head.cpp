@@ -83,7 +83,7 @@ int main() {
     p.page_rows = PAGE_ROWS;
     p.max_pages = 2;
     p.head_pages = "last";
-    p.moe_tiers = { { 2 * PAGE_ROWS, "pre_moe_512" } };
+    p.moe_tiers = { { 2 * PAGE_ROWS, "pre_moe_512", 0.0, {} } };
     p.calls = {
         { kind::gdn, 0, 0 },
         { kind::gdn, 1, 1 },
@@ -121,7 +121,7 @@ int main() {
 
     plan one = p;
     one.max_pages = 1;
-    one.moe_tiers = { { PAGE_ROWS, "pre_moe_256" } };
+    one.moe_tiers = { { PAGE_ROWS, "pre_moe_256", 0.0, {} } };
     std::vector<int32_t> one_rows(PAGE_ROWS);
     for (int r = 0; r < PAGE_ROWS; ++r) {
         one_rows[r] = r;

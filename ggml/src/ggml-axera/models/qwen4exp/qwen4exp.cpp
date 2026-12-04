@@ -1106,9 +1106,15 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
                 GGML_ABORT("axera qwen4exp: MoE tier %s has %d rows for a %d-page group\n",
                            tier.role.c_str(), tier.rows, pages);
             }
+            const int rows = valid_rows >= 0 ? valid_rows : pages * p.page_rows;
+            if (!qwen4exp_layers::tier_allows_rows(tier, rows)) {
+                GGML_ABORT("axera qwen4exp: MoE tier %s does not accept %d valid rows\n",
+                           tier.role.c_str(), rows);
+            }
             role = tier.role;
         } else {
-            role = qwen4exp_layers::moe_role_for(p, pages);
+            role = qwen4exp_layers::moe_role_for(
+                p, pages, valid_rows >= 0 ? valid_rows : pages * p.page_rows);
         }
     } else {
         switch (v.step->kernel) {

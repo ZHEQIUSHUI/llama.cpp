@@ -185,7 +185,8 @@ static std::string make_layer_first_manifest(int pages, bool tail_prefill = fals
       << R"("head_pages":"last",)"
       << (tail_prefill ? R"("tail_prefill":true,)" : "")
       << R"("moe":[{)"
-      << R"("pages":)" << pages << R"(,"kernel":"pre_moe_)" << group << R"("}],)"
+      << R"("pages":)" << pages << R"(,"kernel":"pre_moe_)" << group
+      << R"(","allowed_rows":[)" << group << R"(]}],)"
       << R"("residual":{"dtype":"f32","shape":[)" << group
       << R"(,4,2560],"buffers":["res0","res1"],"mid":"res_mid"},)"
       << R"("scratch":{)"
@@ -225,9 +226,9 @@ static void check_prefill_policy() {
     p.page_rows = 256;
     p.max_pages = 8;
     p.moe_tiers = {
-        { 256,  "pre_moe_256",  11.0 },
-        { 1024, "pre_moe_1024", 15.0 },
-        { 2048, "pre_moe_2048", 17.3 },
+        { 256,  "pre_moe_256",  11.0, { 256 } },
+        { 1024, "pre_moe_1024", 15.0, { 1024 } },
+        { 2048, "pre_moe_2048", 17.3, {} },
     };
 
     auto groups = [&](int pages) { return plan_prefill_groups(p, pages); };
@@ -236,8 +237,17 @@ static void check_prefill_policy() {
         for (const prefill_group & x : g) s += (s.empty() ? "" : "+") + std::to_string(x.pages);
         return s;
     };
-    if (shape(groups(3)) != "3" || p.moe_tiers[(size_t) groups(3)[0].tier].role != "pre_moe_1024") {
-        throw std::runtime_error("three pages did not merge into one 1024-row MoE call");
+    if (shape(groups(1)) != "1" || p.moe_tiers[(size_t) groups(1)[0].tier].role != "pre_moe_256") {
+        throw std::runtime_error("one page did not use the full 256-row MoE tier");
+    }
+    if (shape(groups(2)) != "2" || p.moe_tiers[(size_t) groups(2)[0].tier].role != "pre_moe_2048") {
+        throw std::runtime_error("two pages used an exact-fill tier with padding");
+    }
+    if (shape(groups(3)) != "3" || p.moe_tiers[(size_t) groups(3)[0].tier].role != "pre_moe_2048") {
+        throw std::runtime_error("three pages did not fall around the exact-fill 1024 tier");
+    }
+    if (shape(groups(4)) != "4" || p.moe_tiers[(size_t) groups(4)[0].tier].role != "pre_moe_1024") {
+        throw std::runtime_error("four pages did not use the full 1024-row MoE tier");
     }
     if (shape(groups(6)) != "6" || p.moe_tiers[(size_t) groups(6)[0].tier].role != "pre_moe_2048") {
         throw std::runtime_error("six pages did not merge into one 2048-row MoE call");
@@ -253,8 +263,20 @@ static void check_prefill_policy() {
 
     const std::vector<prefill_run> tail = plan_prefill_runs(p, 3 * 256 + 47);
     if (tail.size() != 1 || tail[0].pages != 4 || tail[0].rows != 3 * 256 + 47 ||
-        tail[0].valid_last != 47) {
+        tail[0].valid_last != 47 || p.moe_tiers[(size_t) tail[0].tier].role != "pre_moe_2048") {
         throw std::runtime_error("short tail did not stay in its page-sized prefill run");
+    }
+    const std::vector<prefill_run> exact768 = plan_prefill_runs(p, 3 * 256);
+    if (exact768.size() != 1 || exact768[0].pages != 3 || exact768[0].rows != 768 ||
+        exact768[0].valid_last != 256 ||
+        p.moe_tiers[(size_t) exact768[0].tier].role != "pre_moe_2048") {
+        throw std::runtime_error("768 rows did not avoid the exact-fill 1024 tier");
+    }
+    const std::vector<prefill_run> exact1024 = plan_prefill_runs(p, 4 * 256);
+    if (exact1024.size() != 1 || exact1024[0].pages != 4 || exact1024[0].rows != 1024 ||
+        exact1024[0].valid_last != 256 ||
+        p.moe_tiers[(size_t) exact1024[0].tier].role != "pre_moe_1024") {
+        throw std::runtime_error("1024 rows did not use the full 1024-row tier");
     }
     const std::vector<prefill_run> tail255 = plan_prefill_runs(p, 6 * 256 + 255);
     if (tail255.size() != 1 || tail255[0].pages != 7 || tail255[0].valid_last != 255) {
@@ -266,9 +288,9 @@ static void check_prefill_policy() {
     expensive.page_rows = 256;
     expensive.max_pages = 8;
     expensive.moe_tiers = {
-        { 256,  "pre_moe_256",  1.0 },
-        { 1024, "pre_moe_1024", 2.0 },
-        { 2048, "pre_moe_2048", 100.0 },
+        { 256,  "pre_moe_256",  1.0, { 256 } },
+        { 1024, "pre_moe_1024", 2.0, { 1024 } },
+        { 2048, "pre_moe_2048", 100.0, {} },
     };
     if (shape(plan_prefill_groups(expensive, 13)) != "4+4+4+1") {
         throw std::runtime_error("manifest cost_ms did not change the MoE split");
@@ -286,8 +308,8 @@ static void check_layer_first(const std::string & text, int pages) {
     if (!moe_role_for(p, pages + 1).empty()) {
         throw std::runtime_error("unexpected MoE role for a group larger than every tier");
     }
-    if (pages > 1 && moe_role_for(p, 1).empty()) {
-        throw std::runtime_error("a larger MoE tier did not cover a smaller group");
+    if (pages > 1 && !moe_role_for(p, 1).empty()) {
+        throw std::runtime_error("an exact-fill MoE tier covered a smaller group");
     }
     const std::vector<group_visit> path = layer_first_path(p, pages);
     const size_t want = (size_t) (48 * pages + 48 + pages + 1);
@@ -373,7 +395,7 @@ int main(int argc, char ** argv) {
     check_prefill_policy();
     std::printf("ok: layer-first 1/4/16 pages: mixer pages in order, then one MoE per layer, "
                 "PLE after layer 0, head on the last page\n");
-    std::printf("ok: capacity MoE tiers: 3->1024, 6->2048, 13->2048+2048, tails keep valid rows\n");
+    std::printf("ok: capacity MoE tiers: 3->2048, 4->1024, 6->2048, 13->2048+2048, tails keep valid rows\n");
 
     std::printf("ok: prefill and decode each schedule 50 calls, 49 residual swaps, "
                 "36 GDN + 12 QSA state rows\n");

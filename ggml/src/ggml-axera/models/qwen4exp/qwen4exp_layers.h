@@ -38,6 +38,9 @@ struct moe_tier {
     int         rows = 0;   // pages * page_rows
     std::string role;       // pre_moe_256/1024/2048/4096
     double      cost_ms = 0.0;  // measured board time for one call; 0 selects a row-based default
+    // Optional valid-row whitelist for kernels that are only correct when the
+    // capacity is filled.  Empty means every row count up to ``rows`` is valid.
+    std::vector<int> allowed_rows;
 };
 
 // The model dimensions shared by every scheduled kernel.  A manifest may
@@ -150,11 +153,16 @@ struct prefill_run {
     int tier       = -1;
 };
 
-// Split ``total_pages`` pages into MoE groups.  Every tier is capacity-based:
-// a group of P pages may use any tier with rows >= P*page_rows.  The split
+// Split ``total_pages`` full pages into MoE groups.  Every tier is
+// capacity-based, subject to its optional ``allowed_rows`` contract.  The split
 // minimizes the sum of the tier costs (manifest ``cost_ms``), then the number
 // of calls, then prefers larger groups.
 std::vector<prefill_group> plan_prefill_groups(const plan & p, int total_pages);
+
+// The same split when the final page may be partially filled.  A tier with a
+// non-empty ``allowed_rows`` list is considered only for exactly those valid
+// row counts.
+std::vector<prefill_group> plan_prefill_groups(const plan & p, int total_pages, int64_t total_rows);
 
 // The same split for a batch of valid rows whose first row is page-aligned.
 std::vector<prefill_run> plan_prefill_runs(const plan & p, int64_t total_rows);
@@ -163,8 +171,15 @@ std::vector<prefill_run> plan_prefill_runs(const plan & p, int64_t total_rows);
 // large enough; an undersized group must never be silently padded.
 const moe_tier & moe_tier_for(const plan & p, int pages);
 
+// The cheapest tier that can hold ``pages`` rows and accepts ``valid_rows``.
+const moe_tier & moe_tier_for(const plan & p, int pages, int valid_rows);
+
 // The MoE role selected by moe_tier_for(), or "" when no tier is large enough.
 std::string moe_role_for(const plan & p, int pages);
+std::string moe_role_for(const plan & p, int pages, int valid_rows);
+
+// Whether a tier's exact-fill contract permits ``valid_rows``.
+bool tier_allows_rows(const moe_tier & tier, int valid_rows);
 
 // Pages whose rows contain at least one requested logits row.  ``out_rows``
 // maps every row of the ``pages``-page group to its caller output row, or to
