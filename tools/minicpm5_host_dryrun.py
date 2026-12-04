@@ -54,8 +54,10 @@ def shape_bytes(code: int, shape: list[int]) -> int:
 def is_weight(desc: dict) -> bool:
     if int(desc["dtype"]) not in (8, 9, 11, 15):
         return False
-    dynamic = {"res_in", "res_out", "moe_scratch", "positions", "layer_index",
-               "valid_tokens", "cos", "sin", "logits"}
+    dynamic = {"res_in", "res_out", "moe_scratch", "positions", "position_ids",
+               "layer_index", "valid_tokens", "cos", "sin", "logits",
+               "kv_page_out", "k_cache_out", "v_cache_out", "indptr",
+               "indices", "last_page_len", "kv_write_page_offset"}
     return desc["name"] not in dynamic
 
 
@@ -149,12 +151,15 @@ def main() -> None:
                 b = idx["banks"].get(d["name"])
                 if not ck.ok(b is not None, f"{role}.{d['name']}", "not in bank index"):
                     continue
-                ck.ok(int(b["bytes"]) == int(d["bytes"]), f"{role}.{d['name']}",
-                      f"bank {b['bytes']} != kernel {d['bytes']}")
+                bank_bytes, desc_bytes = int(b["bytes"]), int(d["bytes"])
+                layer_counts = (1, g.n_layers, g.n_moe, g.dense_layers)
+                ck.ok(any(bank_bytes == desc_bytes * n for n in layer_counts),
+                      f"{role}.{d['name']}",
+                      f"bank {bank_bytes} != kernel {desc_bytes} x layer slice")
                 ck.ok(int(b["off"]) % align == 0, f"{role}.{d['name']}",
                       f"offset {b['off']} not {align}-aligned")
                 cap = files.get(b.get("file", idx["file"]))
-                ck.ok(cap is not None and int(b["off"]) + int(d["bytes"]) <= cap,
+                ck.ok(cap is not None and int(b["off"]) + bank_bytes <= cap,
                       f"{role}.{d['name']}", "slice exceeds bank file")
 
     tiers = m["prefill_layers"]["moe"]

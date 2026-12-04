@@ -57,9 +57,10 @@ class Geometry:
     shared_inter: int = 512
     routed_scale: float = 3.66
     rms_eps: float = 1e-6
-    context: int = 2048
+    rope_theta: float = 5_000_000.0
+    context: int = 4352
     page_rows: int = 256
-    max_pages: int = 16
+    max_pages: int = 17
     decode_cache_rows: int = 2304
     layer_types: list[str] = field(default_factory=list)
 
@@ -86,6 +87,7 @@ class Geometry:
         g.shared_inter = g.moe_inter * int(c.get("n_shared_experts", 1))
         g.routed_scale = float(c["routed_scaling_factor"])
         g.rms_eps = float(c["rms_norm_eps"])
+        g.rope_theta = float(c.get("rope_theta", 5_000_000.0))
         g.layer_types = ["dense"] * g.dense_layers + ["moe"] * (g.n_layers - g.dense_layers)
         if not c.get("use_gated_attention", False):
             raise SystemExit("MiniCPM5 MoE requires use_gated_attention=true")
@@ -131,6 +133,7 @@ class Geometry:
             "shared_inter": self.shared_inter,
             "routed_scale": self.routed_scale,
             "rms_eps": self.rms_eps,
+            "rope_theta": self.rope_theta,
             "context": self.context,
             "layer_types": list(self.layer_types),
         }
@@ -148,9 +151,9 @@ class Geometry:
         L, H = self.n_layers, self.hidden
         M, D = self.n_moe, self.dense_layers
         out: dict[str, dict] = {}
-        out["token_embd"] = entry("token_embd", "bf16", [self.vocab, H])
-        out["attn_norm"] = entry("attn_norm", "f32", [L, H])
-        out["ffn_norm"] = entry("ffn_norm", "f32", [L, H])
+        # The dense-MLP and LM-head kernels require BF16 norm weights.
+        out["attn_norm"] = entry("attn_norm", "bf16", [L, H])
+        out["ffn_norm"] = entry("ffn_norm", "bf16", [L, H])
         out.update(self._mx("w_q", L, self.q_rows))
         out.update(self._mx("w_k", L, self.kv_rows))
         out.update(self._mx("w_v", L, self.kv_rows))
@@ -160,16 +163,22 @@ class Geometry:
         out.update(self._mx("dense_up", D, self.dense_inter))
         out.update(self._mx("dense_down", D, H, self.dense_inter))
 
-        out.update(self._mx("moe_route", M, self.experts))
+        # The validated SPMD router takes a BF16 matrix with one FP32
+        # per-expert scale, not MX block scales.  The bank loader dequantises
+        # the quantised GGUF router into this ABI.
+        out["moe_route"] = entry("moe_route", "bf16", [M, self.experts, H])
+        out["moe_route_scale"] = entry("moe_route_scale", "f32", [M, self.experts])
+        out["moe_route_scale2"] = entry("moe_route_scale2", "f32", [M, 1])
         out["moe_correction_bias"] = entry("moe_correction_bias", "f32", [M, self.experts])
         out.update(self._mx("shared_gate", M, self.shared_inter))
         out.update(self._mx("shared_up", M, self.shared_inter))
         out.update(self._mx("shared_down", M, H, self.shared_inter))
 
-        # Each routing expert's gate/up is [E,512,2048]; down is [E,2048,512].
+        # The validated SPMD kernel consumes one packed [2I,H] slice per expert;
+        # down remains [H,I].  Splitting gate/up here would make the manifest
+        # advertise an ABI the kernel does not have.
         for prefix, rows, width in (
-            ("expert_gate", self.moe_inter, H),
-            ("expert_up", self.moe_inter, H),
+            ("expert_gate", 2 * self.moe_inter, H),
             ("expert_down", H, self.moe_inter),
         ):
             shape = [M, self.experts, rows, width // 2]
@@ -178,18 +187,26 @@ class Geometry:
             out[f"{prefix}_scale"] = entry(
                 f"{prefix}_scale", "fp8",
                 [M, self.experts, rows, width // 16])
+            # The packed gate/up matrix keeps one global NVFP4 scale for each
+            # half (the SPMD kernel reshapes scale2 to [experts, 2]); down has
+            # one global scale per expert.
+            s2 = 2 if prefix == "expert_gate" else 1
             out[f"{prefix}_scale2"] = entry(
-                f"{prefix}_scale2", "f32", [M, self.experts])
+                f"{prefix}_scale2", "f32",
+                [M, self.experts] if s2 == 1 else [M, self.experts, s2])
 
-        out["output_norm"] = entry("output_norm", "f32", [H])
+        out["output_norm"] = entry("output_norm", "bf16", [H])
         out.update(self._mx("lm_head", 1, self.vocab))
 
-        out["attn_k_cache"] = entry("attn_k_cache", "bf16", [L, 1, self.context, self.kv_heads, self.head_dim])
-        out["attn_v_cache"] = entry("attn_v_cache", "bf16", [L, 1, self.context, self.kv_heads, self.head_dim])
+        out["attn_cache"] = entry(
+            "attn_cache", "bf16",
+            [L, self.max_pages, 2, self.page_rows, self.kv_heads, self.head_dim])
+        out["cos"] = entry("cos", "f32", [self.context, self.rotary // 2])
+        out["sin"] = entry("sin", "f32", [self.context, self.rotary // 2])
         return out
 
     def state_banks(self) -> set[str]:
-        return {"attn_k_cache", "attn_v_cache"}
+        return {"attn_cache"}
 
     def prefill_tiers(self) -> list[dict]:
         tiers = []
@@ -201,71 +218,92 @@ class Geometry:
             tiers.append(t)
         return tiers
 
+    def _layer_slice(self, name: str, layers: int) -> dict:
+        """One layer's runtime weight/state slice from ``name``'s bank."""
+        d = self.weights()[name]
+        if not d["shape"] or d["shape"][0] != layers:
+            raise KeyError(f"{name}: expected leading layer axis {layers}, got {d['shape']}")
+        shape = d["shape"][1:]
+        dtype = {v: k for k, v in DTYPE_CODE.items()}[d["dtype"]]
+        return entry(name, dtype, shape)
+
     def kernel_descriptors(self, role: str) -> dict:
         H = self.hidden
-        rows = self.page_rows if role.startswith(("pre_", "layer_")) else 1
-        if role in ("pre_attn", "dec_attn", "layer_attn"):
-            cache = self.context
-            ins = [entry("res_in", "f32", [rows, H]),
-                   entry("attn_norm", "f32", [self.n_layers, H])]
+        L, M = self.n_layers, self.n_moe
+        rows = self.page_rows if role.startswith("pre_") else 1
+        W = self.weights()
+
+        def mx(prefix: str, layers: int = L) -> list[dict]:
+            return [self._layer_slice(prefix, layers),
+                    self._layer_slice(f"{prefix}_scale", layers),
+                    self._layer_slice(f"{prefix}_scale2", layers)]
+
+        if role in ("pre_attn", "dec_attn"):
+            ins = [entry("res_in", "bf16", [1, rows, H]),
+                   self._layer_slice("attn_norm", L)]
             for p in ("w_q", "w_k", "w_v", "w_o"):
-                w = self.weights()[p]
-                ins.extend([w, self.weights()[f"{p}_scale"], self.weights()[f"{p}_scale2"]])
+                ins.extend(mx(p))
             ins.extend([
-                entry("cos", "f32", [cache, self.rotary // 2]),
-                entry("sin", "f32", [cache, self.rotary // 2]),
-                entry("positions", "i32", [rows]),
-                entry("layer_index", "i32", [1]),
-                entry("attn_k_cache", "bf16", [self.n_layers, 1, cache,
-                                               self.kv_heads, self.head_dim]),
-                entry("attn_v_cache", "bf16", [self.n_layers, 1, cache,
-                                               self.kv_heads, self.head_dim]),
+                entry("q_norm_w", "f32", [self.head_dim]),
+                entry("k_norm_w", "f32", [self.head_dim]),
+                entry("cos", "f32", [self.context, self.rotary // 2]),
+                entry("sin", "f32", [self.context, self.rotary // 2]),
+                entry("position_ids", "i32", [self.context]),
+                entry("attn_cache", "bf16",
+                      [self.max_pages, 2, self.page_rows, self.kv_heads, self.head_dim]),
+                entry("indptr", "i32", [2]),
+                entry("indices", "i32", [self.max_pages]),
+                entry("last_page_len", "i32", [1]),
             ])
-            outs = [entry("res_out", "f32", [rows, H])]
+            outs = [entry("res_out", "bf16", [1, rows, H])]
+            if role == "pre_attn":
+                ins.extend([
+                    entry("kv_write_page_offset", "i32", [1]),
+                    entry("kv_page_out", "bf16",
+                          [2, self.page_rows, self.kv_heads, self.head_dim]),
+                ])
+                outs.append(entry("kv_page_out", "bf16",
+                                  [2, self.page_rows, self.kv_heads, self.head_dim]))
+            else:
+                ins.extend([
+                    entry("k_cache_out", "bf16", [1, 1, self.kv_heads, self.head_dim]),
+                    entry("v_cache_out", "bf16", [1, 1, self.kv_heads, self.head_dim]),
+                ])
+                outs.extend([
+                    entry("k_cache_out", "bf16", [1, 1, self.kv_heads, self.head_dim]),
+                    entry("v_cache_out", "bf16", [1, 1, self.kv_heads, self.head_dim]),
+                ])
             return {"in": ins, "out": outs}
         if role in ("pre_dense", "dec_dense"):
-            ins = [entry("res_in", "f32", [rows, H]),
-                   entry("ffn_norm", "f32", [self.n_layers, H])]
+            ins = [entry("res_in", "bf16", [1, rows, H]),
+                   self._layer_slice("ffn_norm", L)]
             for p in ("dense_gate", "dense_up", "dense_down"):
-                ins.extend([self.weights()[p], self.weights()[f"{p}_scale"],
-                            self.weights()[f"{p}_scale2"]])
-            ins.append(entry("layer_index", "i32", [1]))
-            return {"in": ins, "out": [entry("res_out", "f32", [rows, H])]}
-        if role.startswith("pre_moe_"):
-            r = int(role.rsplit("_", 1)[1])
-            ins = [entry("res_in", "f32", [r, H]),
-                   entry("ffn_norm", "f32", [self.n_layers, H]),
+                ins.extend(mx(p, self.dense_layers))
+            return {"in": ins, "out": [entry("res_out", "bf16", [1, rows, H])]}
+        if role.startswith("pre_moe_") or role == "dec_moe":
+            r = int(role.rsplit("_", 1)[1]) if role.startswith("pre_moe_") else 1
+            ins = [entry("res_in", "bf16", [r, H]),
+                   self._layer_slice("ffn_norm", L),
                    entry("valid_tokens", "i32", [1]),
                    entry("moe_scratch", "bf16", [4, r + 1, H])]
-            ins.extend([self.weights()[p] for p in ("moe_route",
-                        "moe_route_scale", "moe_route_scale2", "moe_correction_bias")])
+            ins.extend([
+                self._layer_slice("moe_route", M),
+                self._layer_slice("moe_route_scale", M),
+                self._layer_slice("moe_route_scale2", M),
+            ])
+            ins.append(self._layer_slice("moe_correction_bias", M))
             for p in ("shared_gate", "shared_up", "shared_down"):
-                ins.extend([self.weights()[p], self.weights()[f"{p}_scale"],
-                            self.weights()[f"{p}_scale2"]])
-            for p in ("expert_gate", "expert_up", "expert_down"):
-                ins.extend([self.weights()[p], self.weights()[f"{p}_scale"],
-                            self.weights()[f"{p}_scale2"]])
-            return {"in": ins, "out": [entry("res_out", "f32", [r, H])]}
-        if role == "dec_moe":
-            ins = [entry("res_in", "f32", [1, H]),
-                   entry("ffn_norm", "f32", [self.n_layers, H]),
-                   entry("valid_tokens", "i32", [1]),
-                   entry("moe_scratch", "bf16", [4, 2, H])]
-            ins.extend([self.weights()[p] for p in ("moe_route",
-                        "moe_route_scale", "moe_route_scale2", "moe_correction_bias")])
-            for p in ("shared_gate", "shared_up", "shared_down"):
-                ins.extend([self.weights()[p], self.weights()[f"{p}_scale"],
-                            self.weights()[f"{p}_scale2"]])
-            for p in ("expert_gate", "expert_up", "expert_down"):
-                ins.extend([self.weights()[p], self.weights()[f"{p}_scale"],
-                            self.weights()[f"{p}_scale2"]])
-            return {"in": ins, "out": [entry("res_out", "f32", [1, H])]}
+                ins.extend(mx(p, M))
+            for p in ("expert_gate", "expert_down"):
+                ins.extend(mx(p, M))
+            return {"in": ins, "out": [entry("res_out", "bf16", [r, H])]}
         if role in ("pre_head", "dec_head"):
-            ins = [entry("res_in", "f32", [rows, H]),
-                   entry("output_norm", "f32", [H]),
-                   self.weights()["lm_head"], self.weights()["lm_head_scale"],
-                   self.weights()["lm_head_scale2"]]
-            return {"in": ins, "out": [entry("logits", "f32", [rows, self.vocab])]}
+            ins = [entry("res_in", "bf16", [1, rows, H]),
+                   entry("output_norm", "bf16", [H]),
+                   entry("lm_head", "fp8", [self.vocab, H]),
+                   entry("lm_head_scale", "e8m0", [self.vocab, H // 32]),
+                   entry("lm_head_scale2", "f32", [1])]
+            return {"in": ins, "out": [entry("logits", "bf16", [1, rows, self.vocab])]}
         raise KeyError(role)
 
     def bank_layout(self, align: int = 128) -> dict:

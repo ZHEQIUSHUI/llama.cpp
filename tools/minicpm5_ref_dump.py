@@ -96,7 +96,17 @@ def build_model(root: Path, ref_root: Path):
     finally:
         torch.set_default_dtype(old_dtype)
     # Seed the non-persistent RoPE buffers too; weights are copied below.
+    # ``to_empty`` allocates every buffer uninitialized, and the RoPE inverse
+    # frequencies are not part of the checkpoint state dict.
     model.to_empty(device="cpu")
+    for module in model.modules():
+        if hasattr(module, "compute_default_rope_parameters") and hasattr(module, "inv_freq"):
+            inv_freq, scaling = module.compute_default_rope_parameters(module.config)
+            with torch.no_grad():
+                module.inv_freq.copy_(inv_freq)
+                if hasattr(module, "original_inv_freq"):
+                    module.original_inv_freq.copy_(inv_freq)
+            module.attention_scaling = scaling
 
     from safetensors import safe_open
     index = root / "model.safetensors.index.json"

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import minicpm5_geometry as geo
@@ -32,7 +33,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--kernels-dir", type=Path, default=Path("."))
     ap.add_argument("--layer-first-pages", type=int, default=16,
                     choices=(1, 4, 8, 16))
-    ap.add_argument("--context", type=int, default=2048)
+    ap.add_argument("--context", type=int, default=4352)
     ap.add_argument("--align", type=int, default=128)
     ap.add_argument("--allow-missing", action="store_true")
     ap.add_argument("--bank-index-out", type=Path)
@@ -97,6 +98,8 @@ def make_manifest(g: geo.Geometry, args: argparse.Namespace, real_io: dict) -> d
     kernels = {}
     for role in roles:
         desc = g.kernel_descriptors(role)
+        desc["file"] = os.path.relpath(
+            args.kernels_dir / f"{role}.axmodel", args.output.parent)
         if role in real_io:
             merge_real_io(role, desc, real_io[role])
         kernels[role] = desc
@@ -135,14 +138,21 @@ def make_manifest(g: geo.Geometry, args: argparse.Namespace, real_io: dict) -> d
             "max_pages": args.layer_first_pages,
             "head_pages": "all",
             "tail_prefill": True,
+            "attention": {
+                "page_rows": g.page_rows,
+                "max_pages": g.max_pages,
+                "cache": "attn_cache",
+                "layout": [g.max_pages, 2, g.page_rows, g.kv_heads, g.head_dim],
+                "per_layer": True,
+            },
             "residual": {
-                "dtype": "f32",
+                "dtype": "bf16",
                 "shape": [max_rows, g.hidden],
                 "buffers": ["res_a", "res_b"],
                 "mid": "res_mid",
             },
             "scratch": {
-                "res_mid": {"dtype": "f32", "shape": [max_rows, g.hidden]},
+                "res_mid": {"dtype": "bf16", "shape": [max_rows, g.hidden]},
                 "moe_scratch": {"dtype": "bf16", "shape": [4, max_rows + 1, g.hidden]},
             },
             "moe": g.prefill_tiers(),
@@ -153,13 +163,13 @@ def make_manifest(g: geo.Geometry, args: argparse.Namespace, real_io: dict) -> d
             "rows": 1,
             "cores": 4,
             "residual": {
-                "dtype": "f32",
+                "dtype": "bf16",
                 "shape": [1, g.hidden],
                 "buffers": ["res_a", "res_b"],
                 "mid": "res_mid",
             },
             "scratch": {
-                "res_mid": {"dtype": "f32", "shape": [1, g.hidden]},
+                "res_mid": {"dtype": "bf16", "shape": [1, g.hidden]},
                 "moe_scratch": {"dtype": "bf16", "shape": [4, 2, g.hidden]},
             },
             "calls": dec_calls,
@@ -171,7 +181,9 @@ def main() -> None:
     args = parse_args()
     g = geo.load(args.config)
     g.context = args.context
-    g.max_pages = args.layer_first_pages
+    if g.max_pages < args.layer_first_pages:
+        raise SystemExit(
+            f"cache holds {g.max_pages} pages, schedule needs {args.layer_first_pages}")
     real_io = load_io(args.io_json) if args.io_json else {}
     manifest = make_manifest(g, args, real_io)
     args.output.parent.mkdir(parents=True, exist_ok=True)

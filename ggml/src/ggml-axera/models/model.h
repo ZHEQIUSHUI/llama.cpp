@@ -67,6 +67,8 @@ std::shared_ptr<model> make_qwen35_fused(const manifest & m);  // Qwen3.5 2B / 4
 std::shared_ptr<model> make_qwen38_27b(const manifest & m);  // Qwen3.8-27B: the whole-model prefill kernel
 // Qwen4 text tower (Flash-Next qwen4_exp and 35B-A3B qwen4_moe): host-scheduled layers.
 std::shared_ptr<model> make_qwen4exp(const manifest & m);
+// MiniCPM5-15B-A2.5B: host-scheduled gated attention, dense layer 0, SPMD MoE and head.
+std::shared_ptr<model> make_minicpm5_moe(const manifest & m);
 std::shared_ptr<model> make_qwen35_whole(const manifest & m);  // Qwen3.5 dense (and MiniCPM-OCR's text decoder)
 std::shared_ptr<model> make_qwen35_moe_sgl(const manifest & m);  // Qwen3.5/3.6-35B-A3B with the sgl NVFP4 kernels
 std::shared_ptr<model> make_moe_gqa(const manifest & m);  // the 48-layer GQA MoE models (hy_mt2, q3vl30): one prefill page and one decode row
