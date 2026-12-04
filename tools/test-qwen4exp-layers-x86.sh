@@ -11,6 +11,7 @@ out=${TMPDIR:-/tmp}/test-qwen4exp-layers
 cycle=${TMPDIR:-/tmp}/test-qwen4exp-layered-cycle
 real=${TMPDIR:-/tmp}/test-qwen4exp-layered-real
 head=${TMPDIR:-/tmp}/test-qwen4exp-layered-head
+table=${TMPDIR:-/tmp}/q4a35-r3-plan-table
 
 g++ -std=c++17 -Wall -Wextra -Wpedantic \
     -I "$repo/vendor" \
@@ -34,6 +35,19 @@ g++ -std=c++17 -Wall -Wextra -Wpedantic \
     "$repo/ggml/src/ggml-axera/models/qwen4exp/tests/test-layered-head.cpp" \
     -o "$head"
 "$head"
+
+g++ -std=c++17 -Wall -Wextra -Wpedantic \
+    -I "$repo/vendor" \
+    -I "$repo/ggml/src/ggml-axera/models/qwen4exp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/qwen4exp_layers.cpp" \
+    "$repo/ggml/src/ggml-axera/models/qwen4exp/tools/q4a35-r3-plan-table.cpp" \
+    -o "$table"
+if [[ -n "${Q4A35_MANIFESTS:-}" ]]; then
+    read -r -a plan_manifests <<< "$Q4A35_MANIFESTS"
+    for manifest in "${plan_manifests[@]}"; do
+        "$table" "$manifest"
+    done
+fi
 
 g++ -std=c++17 -Wall -Wextra -Wpedantic \
     -I "$repo/vendor" \

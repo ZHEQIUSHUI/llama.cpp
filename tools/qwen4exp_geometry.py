@@ -512,9 +512,10 @@ class Geometry:
             "calls": self.calls(kind),
         }
         if kind == "prefill":
+            costs = {1: 11.0, 4: 15.0, 8: 17.3, 16: 30.7}
             sec.update({
                 "page_rows": 256, "max_pages": max_pages,
-                "moe": [{"pages": pg, "kernel": f"pre_moe_{256 * pg}"}
+                "moe": [{"pages": pg, "kernel": f"pre_moe_{256 * pg}", "cost_ms": costs[pg]}
                         for pg in (1, 4, 8, 16) if pg <= max_pages],
                 "head_pages": head_pages,
             })

@@ -59,7 +59,28 @@ def load_ref_layer(ref: Path, layer: int) -> np.ndarray | None:
     return np.asarray(arr, dtype=np.float32)
 
 
-def compare_pages(dump: Path, ref: Path, threshold: float) -> tuple[int, float]:
+def page_valid_rows(page: int, reference_rows: int, token_count: int | None) -> int:
+    """Rows of a page that belong to the prompt, including a short final page."""
+    first = page * PAGE
+    valid = min(PAGE, max(0, reference_rows - first))
+    if token_count is not None:
+        valid = min(valid, max(0, token_count - first))
+    return valid
+
+
+def load_page(path: Path, branches: int, width: int, valid: int) -> np.ndarray:
+    got = load_f32(path)
+    if got.size == PAGE * branches * width:
+        return got.reshape(PAGE, branches, width)
+    if got.size == valid * branches * width:
+        return got.reshape(valid, branches, width)
+    raise SystemExit(
+        f"{path}: {got.size} floats, expected {PAGE * branches * width} "
+        f"(or {valid * branches * width} valid rows)"
+    )
+
+
+def compare_pages(dump: Path, ref: Path, threshold: float, token_count: int | None) -> tuple[int, float]:
     pattern = re.compile(r"res_out_layer(\d+)_page(\d+)\.bin$")
     items: list[tuple[int, int, Path]] = []
     for path in dump.glob("res_out_layer*_page*.bin"):
@@ -77,17 +98,21 @@ def compare_pages(dump: Path, ref: Path, threshold: float) -> tuple[int, float]:
             continue
         first = page * PAGE
         if first + PAGE > want_all.shape[0]:
-            print(f"layer {layer:02d} page {page}  (reference has only {want_all.shape[0]} rows; skipped)")
-            continue
-        want = np.asarray(want_all[first:first + PAGE]).reshape(PAGE, BRANCHES, HIDDEN)
-        got = load_f32(path)
-        if got.size != want.size:
-            raise SystemExit(f"{path}: {got.size} floats, expected {want.size}")
-        got = got.reshape(want.shape)
+            tail = page_valid_rows(page, want_all.shape[0], token_count)
+            if tail <= 0:
+                print(f"layer {layer:02d} page {page}  (reference has only {want_all.shape[0]} rows; skipped)")
+                continue
+        else:
+            tail = page_valid_rows(page, want_all.shape[0], token_count)
+        want = np.asarray(want_all[first:first + tail]).reshape(tail, BRANCHES, HIDDEN)
+        got = load_page(path, BRANCHES, HIDDEN, tail)[:tail]
+        if got.shape != want.shape:
+            raise SystemExit(f"{path}: {got.shape} rows, expected {want.shape}")
         finite = np.isfinite(got).all() and np.isfinite(want).all()
         c = cosine(got, want) if finite else float("nan")
         max_abs = float(np.max(np.abs(got - want))) if finite else float("nan")
-        print(f"layer {layer:02d} page {page}  cos {c:.7f}  max_abs {max_abs:.6g}")
+        tag = f"  tail_rows {tail}" if tail < PAGE else ""
+        print(f"layer {layer:02d} page {page}  cos {c:.7f}  max_abs {max_abs:.6g}{tag}")
         if worst[1] is None or c < worst[0]:
             worst = (c, f"layer {layer:02d} page {page}")
         if first_bad is None and (not np.isfinite(c) or c < threshold):
@@ -103,7 +128,7 @@ def compare_pages(dump: Path, ref: Path, threshold: float) -> tuple[int, float]:
     return len(items), worst[0]
 
 
-def compare_ple(dump: Path, ref: Path, threshold: float) -> None:
+def compare_ple(dump: Path, ref: Path, threshold: float, token_count: int | None) -> None:
     paths = sorted(dump.glob("res_out_ple_page*.bin"))
     if not paths:
         return
@@ -118,22 +143,22 @@ def compare_ple(dump: Path, ref: Path, threshold: float) -> None:
     for path in paths:
         page = int(re.search(r"page(\d+)", path.name).group(1))
         first = page * PAGE
-        if first + PAGE > base.shape[0] or first + PAGE > delta_all.shape[0]:
+        valid = page_valid_rows(page, min(base.shape[0], delta_all.shape[0]), token_count)
+        if valid <= 0:
             print(f"PLE page {page}  (reference too short; skipped)")
             continue
         want = (np.asarray(base[first:first + PAGE], dtype=np.float32) +
                 np.asarray(delta_all[first:first + PAGE], dtype=np.float32)).reshape(PAGE, BRANCHES, HIDDEN)
-        got = load_f32(path)
-        if got.size != want.size:
-            raise SystemExit(f"{path}: {got.size} floats, expected {want.size}")
-        got = got.reshape(want.shape)
+        want = want[:valid]
+        got = load_page(path, BRANCHES, HIDDEN, valid)[:valid]
         c = cosine(got, want)
         max_abs = float(np.max(np.abs(got - want)))
-        print(f"PLE page {page}  cos {c:.7f}  max_abs {max_abs:.6g}"
+        tag = f"  tail_rows {valid}" if valid < PAGE else ""
+        print(f"PLE page {page}  cos {c:.7f}  max_abs {max_abs:.6g}{tag}"
               + ("  BELOW THRESHOLD" if not np.isfinite(c) or c < threshold else ""))
 
 
-def compare_head(dump: Path, ref: Path) -> None:
+def compare_head(dump: Path, ref: Path, token_count: int | None) -> None:
     paths = sorted(dump.glob("head_logits_page*.f32"))
     logits_path = ref / "logits.npy"
     if not paths:
@@ -153,7 +178,9 @@ def compare_head(dump: Path, ref: Path) -> None:
         n = got.size // VOCAB
         got = got.reshape(n, VOCAB)
         first = page * PAGE
-        if first + n > logits.shape[0]:
+        valid = page_valid_rows(page, logits.shape[0], token_count)
+        n = min(n, valid)
+        if n <= 0:
             print(f"head page {page}  (reference too short; skipped)")
             continue
         want = np.asarray(logits[first:first + n], dtype=np.float32)
@@ -179,16 +206,18 @@ def main() -> None:
     args = ap.parse_args()
 
     tokens = args.dump / "tokens.txt"
+    token_count = None
     if tokens.exists():
         ids = [int(v) for v in tokens.read_text().split()]
+        token_count = len(ids)
         print(f"tokens: {len(ids)} first={ids[:4]} last={ids[-4:]}")
     else:
         print(f"warning: {tokens} is missing; using the reference row count")
 
-    n, worst = compare_pages(args.dump, args.ref, args.threshold)
+    n, worst = compare_pages(args.dump, args.ref, args.threshold, token_count)
     print(f"layer pages compared: {n}, worst cos {worst:.7f}")
-    compare_ple(args.dump, args.ref, args.threshold)
-    compare_head(args.dump, args.ref)
+    compare_ple(args.dump, args.ref, args.threshold, token_count)
+    compare_head(args.dump, args.ref, token_count)
 
 
 if __name__ == "__main__":

@@ -334,11 +334,18 @@ class qwen4exp final : public model {
     std::vector<int32_t> tok_hist;
     int64_t              cell = 0;
     std::vector<ggml_bf16_t> xb, pleb;
-    // A layer-first group reuses the same gathered token rows, scalars and
-    // RoPE tables for every layer.  Fill each page's static dynamic inputs once
-    // before the layer loop instead of once per mixer call.
-    std::vector<bool> prefill_page_ready;
+    // A layer-first group visits every page once per layer.  Every page owns a
+    // complete dynamic-input slot so layer L page P always reads P's positions,
+    // prefix, cache location and RoPE window rather than the last page filled.
+    std::vector<std::map<std::string, axera_cmm>> dyn_pre_pages;
     bool                 ple_pages_queued = false;
+    double               prof_prefill_wall_ms = 0.0;
+    double               prof_prefill_kernel_ms = 0.0;
+    double               prof_full_kernel_ms = 0.0;
+    double               prof_tail_kernel_ms = 0.0;
+    double               prof_tail_decode_ms = 0.0;
+    int64_t              prof_full_pages = 0;
+    int64_t              prof_tail_tokens = 0;
     uint64_t             sequence_id = 0;
     bool                 sequence_decode_dumped = false;
     state_side           state_owner = state_side::none;
@@ -351,18 +358,20 @@ class qwen4exp final : public model {
     void init_layered(const qwen4exp_layers::plan & p, layered_runtime & rt, const kernel & gdn, const kernel & qsa,
                       const kernel & ple, const kernel & head);
     void init_layered_group(const qwen4exp_layers::plan & p, layered_runtime & rt);
-    void run_layered_group_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
-                                const qwen4exp_layers::group_visit & v, int pages);
+    double run_layered_group_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
+                                  const qwen4exp_layers::group_visit & v, int pages,
+                                  int valid_rows = -1, int moe_tier = -1);
     void load_weights();
     void reset_state();
     void copy_prefill_to_decode(bool invalidate_prefill);
     void copy_decode_to_prefill(bool invalidate_decode);
     void gather_ngram(const int32_t * tokens, int T, int64_t c0);
     void gather_token_rows(const int32_t * tokens, int T);
-    void fill_rope(int64_t p, int n, int pooled, bool is_pre, bool verify = false);
+    void fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_t * positions = nullptr,
+                   bool verify = false, int valid = -1, int prefill_page = -1);
     void fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * positions,
                       bool prefill_call, int64_t src_row = 0, const kernel * only = nullptr,
-                      bool verify = false);
+                      bool verify = false, int valid = -1, int prefill_page = -1);
     void run(const kernel & k, bool is_pre);
     void run_layered_call(const qwen4exp_layers::plan & p, layered_runtime & rt, bool decode,
                           const qwen4exp_layers::call & c, int res_in, int res_out,
@@ -715,6 +724,14 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     for (const auto & [n, bytes] : dyn_pre_b) dyn_pre[n] = axera_cmm_alloc_raw(bytes);
     for (const auto & [n, bytes] : dyn_dec_b) dyn_dec[n] = axera_cmm_alloc_raw(bytes);
     for (const auto & [n, bytes] : dyn_ver_b) dyn_ver[n] = axera_cmm_alloc_raw(bytes);
+    if (layered && layered_plan.layer_first) {
+        dyn_pre_pages.resize((size_t) layered_plan.max_pages);
+        for (auto & page : dyn_pre_pages) {
+            for (const auto & [n, bytes] : dyn_pre_b) {
+                page[n] = axera_cmm_alloc_raw(bytes);
+            }
+        }
+    }
     if (pre) {
         out_pre_b = pre->desc->out.at(0).bytes;
         out_pre   = axera_cmm_alloc_raw(out_pre_b);
@@ -780,6 +797,11 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     };
     if (dyn_pre.count("pages")) {
         fill_pages(dyn_pre.at("pages"), (int) (dyn_pre_b.at("pages") / sizeof(int32_t)));
+        for (auto & page : dyn_pre_pages) {
+            if (page.count("pages")) {
+                fill_pages(page.at("pages"), (int) (dyn_pre_b.at("pages") / sizeof(int32_t)));
+            }
+        }
     }
     if (dyn_dec.count("pages")) {
         fill_pages(dyn_dec.at("pages"), (int) (dyn_dec_b.at("pages") / sizeof(int32_t)));
@@ -1070,11 +1092,24 @@ static bool dump_layer_selected(int layer) {
     return sel.count(layer) != 0;
 }
 
-void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
-                                      const qwen4exp_layers::group_visit & v, int pages) {
+double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
+                                        const qwen4exp_layers::group_visit & v, int pages,
+                                        int valid_rows, int moe_tier) {
     std::string role;
     if (v.moe) {
-        role = qwen4exp_layers::moe_role_for(p, pages);
+        if (moe_tier >= 0) {
+            if ((size_t) moe_tier >= p.moe_tiers.size()) {
+                GGML_ABORT("axera qwen4exp: MoE tier %d is outside the manifest\n", moe_tier);
+            }
+            const qwen4exp_layers::moe_tier & tier = p.moe_tiers[(size_t) moe_tier];
+            if (tier.rows < pages * p.page_rows) {
+                GGML_ABORT("axera qwen4exp: MoE tier %s has %d rows for a %d-page group\n",
+                           tier.role.c_str(), tier.rows, pages);
+            }
+            role = tier.role;
+        } else {
+            role = qwen4exp_layers::moe_role_for(p, pages);
+        }
     } else {
         switch (v.step->kernel) {
             case qwen4exp_layers::kind::gdn: role = "pre_gdn"; break;
@@ -1088,7 +1123,8 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
     const std::string bind_what = prof + " host_bind";
     axera_timer bind_timer(bind_what.c_str());
     auto & states = state_pre;
-    auto & dyn    = dyn_pre;
+    auto & dyn = (!v.moe && v.page >= 0 && (size_t) v.page < dyn_pre_pages.size())
+        ? dyn_pre_pages[(size_t) v.page] : dyn_pre;
     const size_t page_res = (size_t) p.page_rows * branches * hidden * sizeof(float);
     const size_t page_ffn = (size_t) p.page_rows * hidden * sizeof(ggml_bf16_t);
     const size_t page_inj = (size_t) p.page_rows * branches * sizeof(ggml_bf16_t);
@@ -1156,14 +1192,16 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
     }
     bind_timer.stop();
 
-    if (!v.moe && (v.step->kernel == qwen4exp_layers::kind::gdn ||
-                   v.step->kernel == qwen4exp_layers::kind::qsa)) {
+    const bool zero_aux = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_ZERO_AUX");
+        return e && std::atoi(e) != 0;
+    }();
+    if (zero_aux && !v.moe && (v.step->kernel == qwen4exp_layers::kind::gdn ||
+                               v.step->kernel == qwen4exp_layers::kind::qsa)) {
         // pre_gdn/pre_qsa expose the four HC auxiliaries as in/out graph
-        // inputs.  Their values are fully rewritten by the kernel, but the
-        // AX8860 scheduler only guarantees deterministic results when the
-        // accumulator inputs are zero before each launch (R21-G).  Zero only
-        // this page's FFN slices; earlier pages in a layer-first group are
-        // still pending in the shared MoE batch buffer.
+        // inputs.  Their values are fully rewritten by the kernel; R21-G/R23-P
+        // measured only 1-4 ULP drift without the zero fill.  Keep the old
+        // behaviour behind an explicit switch for A/B debugging.
         const std::string zero_what = prof + " host_zero";
         axera_timer zero_timer(zero_what.c_str());
         auto zero_aux = [&](const char * name, size_t off, size_t bytes) {
@@ -1182,8 +1220,26 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
         zero_aux("injection_ffn", (size_t) v.page * page_inj, page_inj);
     }
 
+    if (v.moe && valid_rows >= 0) {
+        if (valid_rows <= 0 || valid_rows > pages * p.page_rows) {
+            GGML_ABORT("axera qwen4exp: MoE group has %d valid rows for %d pages\n", valid_rows, pages);
+        }
+        // The v12p pre_moe roles predate this input, so it is optional.  New
+        // kernels can advertise valid_tokens and route only the real rows;
+        // padding rows still exist in the capacity-sized buffers.
+        const auto it = dyn_pre.find("valid_tokens");
+        if (it != dyn_pre.end()) {
+            const int32_t value = valid_rows;
+            memcpy(it->second->vir, &value, sizeof(value));
+            flush_range(it->second, it->second->vir, sizeof(value));
+        }
+    }
+
     axera_timer timer(prof.c_str());
+    const auto kernel_t0 = std::chrono::steady_clock::now();
     k.run(in, out, prof.c_str());
+    const double kernel_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - kernel_t0).count();
     timer.stop();
     const std::string post_what = prof + " host_post";
     axera_timer post_timer(post_what.c_str());
@@ -1244,6 +1300,7 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
             }
         }
     }
+    return kernel_ms;
 }
 
 void qwen4exp::run_layered_call(const qwen4exp_layers::plan & p, layered_runtime & rt, bool decode,
@@ -1376,30 +1433,61 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
         if (dump_dir && *dump_dir) {
             mkdir(dump_dir, 0777);
         }
-        if (T % PREFILL_ROWS != 0) {
-            GGML_ABORT("axera qwen4exp: layer-first prefill needs a multiple of %d rows, got %d\n",
-                       PREFILL_ROWS, T);
+        // Fill one dynamic slot per page before the layer loop.  The layer-first
+        // path revisits page 0 after every other page; reusing one set of
+        // dynamic buffers would bind later layers to the last page's positions,
+        // prefix and cache location.
+        std::vector<qwen4exp_layers::prefill_run> runs;
+        try {
+            runs = qwen4exp_layers::plan_prefill_runs(layered_plan, T);
+        } catch (const std::invalid_argument & err) {
+            GGML_ABORT("axera qwen4exp: %s\n", err.what());
         }
-        const int total = T / PREFILL_ROWS;
-        int done = 0;
-        while (done < total) {
-            const int remaining = total - done;
-            int chunk = 0;
-            for (const qwen4exp_layers::moe_tier & t : layered_plan.moe_tiers) {
-                const int pages = t.rows / layered_plan.page_rows;
-                if (pages <= remaining && pages > chunk) {
-                    chunk = pages;
-                }
+
+        auto set_map_i32 = [&](std::map<std::string, axera_cmm> & m, const char * name, int32_t v) {
+            auto it = m.find(name);
+            if (it != m.end()) {
+                memcpy(it->second->vir, &v, sizeof(v));
+                flush_range(it->second, it->second->vir, sizeof(v));
             }
-            if (chunk <= 0) {
-                GGML_ABORT("axera qwen4exp: no MoE tier fits %d remaining pages\n", remaining);
+        };
+        auto set_map_f32 = [&](std::map<std::string, axera_cmm> & m, const char * name, float v) {
+            auto it = m.find(name);
+            if (it != m.end()) {
+                memcpy(it->second->vir, &v, sizeof(v));
+                flush_range(it->second, it->second->vir, sizeof(v));
             }
-            const int64_t chunk_c0 = c0 + (int64_t) done * PREFILL_ROWS;
-            const int64_t chunk_src = src_row + (int64_t) done * PREFILL_ROWS;
-            const size_t rows = (size_t) chunk * PREFILL_ROWS;
-            const int32_t * chunk_out = out_rows ? out_rows + (size_t) done * PREFILL_ROWS : nullptr;
+        };
+        auto zero_rows = [&](const char * name, size_t row_bytes, int64_t from, int64_t to) {
+            if (to <= from) {
+                return;
+            }
+            const axera_cmm & c = layered_rt.scratch.at(name);
+            const size_t off = (size_t) from * row_bytes;
+            const size_t bytes = (size_t) (to - from) * row_bytes;
+            if (off > c->size || bytes > c->size - off) {
+                GGML_ABORT("axera qwen4exp: zero %s rows [%lld,%lld) exceeds %zu bytes\n", name,
+                           (long long) from, (long long) to, c->size);
+            }
+            uint8_t * p = (uint8_t *) c->vir + off;
+            std::memset(p, 0, bytes);
+            flush_range(c, p, bytes);
+        };
+
+        for (const qwen4exp_layers::prefill_run & run : runs) {
+            const auto group_t0 = std::chrono::steady_clock::now();
+            const qwen4exp_layers::moe_tier & tier = layered_plan.moe_tiers.at((size_t) run.tier);
+            const int chunk = run.pages;
+            const bool group_has_tail = run.valid_last < PREFILL_ROWS;
+            prof_full_pages += chunk - (group_has_tail ? 1 : 0);
+            if (group_has_tail) {
+                prof_tail_tokens += run.valid_last;
+            }
+            const int64_t chunk_c0 = c0 + (int64_t) run.first_page * PREFILL_ROWS;
+            const int64_t chunk_src = src_row + (int64_t) run.first_page * PREFILL_ROWS;
+            const int32_t * chunk_out = out_rows ? out_rows + (size_t) run.first_page * PREFILL_ROWS : nullptr;
             float * seed = (float *) layered_rt.res[0]->vir;
-            const size_t n = rows * branches * hidden;
+            const size_t n = (size_t) run.rows * branches * hidden;
             GGML_ASSERT((size_t) chunk_src * branches * hidden + n <= xb.size());
             const ggml_bf16_t * src = xb.data() + (size_t) chunk_src * branches * hidden;
             axera_timer seed_timer("qwen4exp host_seed_residual");
@@ -1407,22 +1495,73 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 seed[i] = ggml_bf16_to_fp32(src[i]);
             }
             flush_range(layered_rt.res[0], seed, n * sizeof(float));
+            if (tier.rows > run.rows) {
+                const size_t row_bytes = (size_t) branches * hidden * sizeof(float);
+                const size_t off = (size_t) run.rows * row_bytes;
+                const size_t bytes = (size_t) (tier.rows - run.rows) * row_bytes;
+                uint8_t * p = (uint8_t *) layered_rt.res[0]->vir + off;
+                if (off > layered_rt.res[0]->size || bytes > layered_rt.res[0]->size - off) {
+                    GGML_ABORT("axera qwen4exp: residual padding exceeds its buffer\n");
+                }
+                std::memset(p, 0, bytes);
+                flush_range(layered_rt.res[0], p, bytes);
+            }
             seed_timer.stop();
 
-            if (dump_dir && *dump_dir && dump_first_group && done == 0) {
+            // MoE has no cross-row reduction.  Its capacity may exceed this
+            // group's valid rows; keep every padding lane finite and neutral.
+            zero_rows(layered_plan.residual_mid.c_str(), (size_t) branches * hidden * sizeof(float),
+                      run.rows, tier.rows);
+            zero_rows("mixed_ffn", (size_t) hidden * sizeof(ggml_bf16_t), run.rows, tier.rows);
+            zero_rows("injection_ffn", (size_t) branches * sizeof(ggml_bf16_t), run.rows, tier.rows);
+            zero_rows("moe_out", (size_t) hidden * sizeof(ggml_bf16_t), run.rows, tier.rows);
+
+            if (dump_dir && *dump_dir && dump_first_group && run.first_page == 0) {
                 dump_group = true;
                 dump_pages = chunk;
             }
 
+            for (int page = 0; page < chunk; ++page) {
+                const int valid_page = page == chunk - 1 ? run.valid_last : PREFILL_ROWS;
+                const int64_t page_c0 = chunk_c0 + (int64_t) page * PREFILL_ROWS;
+                const int64_t page_src = chunk_src + (int64_t) page * PREFILL_ROWS;
+                const int32_t * page_positions = positions + (size_t) (run.first_page + page) * PREFILL_ROWS;
+                std::vector<int32_t> padded_positions;
+                if (valid_page < PREFILL_ROWS) {
+                    padded_positions.resize(PREFILL_ROWS);
+                    std::copy(page_positions, page_positions + valid_page, padded_positions.begin());
+                    // Padding rows are never consumed, but they still index the
+                    // rotary tables.  Repeat the final real position instead of
+                    // walking past the end of a context-ending tail page.
+                    const int32_t last = page_positions[valid_page - 1];
+                    for (int r = valid_page; r < PREFILL_ROWS; ++r) {
+                        padded_positions[(size_t) r] = last;
+                    }
+                    page_positions = padded_positions.data();
+                }
+                axera_timer fill_timer("qwen4exp host_fill_dynamic page");
+                fill_dynamic(true, page_c0, PREFILL_ROWS, page_positions, true, page_src, nullptr, false,
+                             valid_page, page);
+                set_map_f32(dyn_pre_pages[(size_t) page], "state_active",
+                            qwen4exp_state::state_active(page_c0));
+                fill_timer.stop();
+            }
+
             const std::vector<qwen4exp_layers::group_visit> path =
                 qwen4exp_layers::layer_first_path(layered_plan, chunk);
-            prefill_page_ready.assign((size_t) chunk, false);
             const qwen4exp_layers::call * head_call = nullptr;
             int head_res_in = -1;
             for (const qwen4exp_layers::group_visit & v : path) {
                 if (v.moe) {
                     set_i32("layer_index", v.layer);
-                    run_layered_group_step(layered_plan, layered_rt, v, chunk);
+                    const double ms = run_layered_group_step(layered_plan, layered_rt, v, chunk,
+                                                             run.rows, run.tier);
+                    prof_prefill_kernel_ms += ms;
+                    if (group_has_tail) {
+                        prof_tail_kernel_ms += ms;
+                    } else {
+                        prof_full_kernel_ms += ms;
+                    }
                     continue;
                 }
                 const qwen4exp_layers::call & c = *v.step;
@@ -1433,27 +1572,23 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     }
                     continue;
                 }
+                std::map<std::string, axera_cmm> & pd = dyn_pre_pages.at((size_t) v.page);
                 if (c.layer >= 0) {
-                    set_i32("layer_index", c.layer);
+                    set_map_i32(pd, "layer_index", c.layer);
                 }
                 if (c.kernel == qwen4exp_layers::kind::gdn) {
-                    set_i32("gdn_index", c.index);
+                    set_map_i32(pd, "gdn_index", c.index);
                 } else if (c.kernel == qwen4exp_layers::kind::qsa) {
-                    set_i32("qsa_index", c.index);
+                    set_map_i32(pd, "qsa_index", c.index);
                 }
-                const int64_t page_c0 = chunk_c0 + (int64_t) v.page * PREFILL_ROWS;
-                const int64_t page_src = chunk_src + (int64_t) v.page * PREFILL_ROWS;
-                set_f32("state_active", qwen4exp_state::state_active(page_c0));
-                if (!prefill_page_ready[(size_t) v.page]) {
-                    axera_timer fill_timer("qwen4exp host_fill_dynamic page");
-                    // Fill the union of the mixer/PLE dynamic inputs.  The
-                    // page-static values are identical for GDN, QSA and PLE;
-                    // layer/gdn/qsa_index are the only per-call dynamics and
-                    // are written below.
-                    fill_dynamic(true, page_c0, PREFILL_ROWS, positions + (page_c0 - c0), true, page_src);
-                    prefill_page_ready[(size_t) v.page] = true;
+                const double ms = run_layered_group_step(layered_plan, layered_rt, v, chunk);
+                prof_prefill_kernel_ms += ms;
+                const bool tail_page = v.page == chunk - 1 && group_has_tail;
+                if (tail_page) {
+                    prof_tail_kernel_ms += ms;
+                } else {
+                    prof_full_kernel_ms += ms;
                 }
-                run_layered_group_step(layered_plan, layered_rt, v, chunk);
             }
 
             // The manifest's head_pages value is a minimum schedule, not a
@@ -1462,7 +1597,7 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             // 256-row head on exactly the pages that contain requested rows
             // and publish each page before the shared logits buffer is reused.
             const std::vector<int> head_pages = qwen4exp_layers::logit_pages(
-                layered_plan, chunk, chunk_out, (int) rows);
+                layered_plan, chunk, chunk_out, run.rows);
             if (!head_pages.empty()) {
                 if (!head_call || head_res_in < 0) {
                     GGML_ABORT("axera qwen4exp: layer-first path has no head call\n");
@@ -1474,13 +1609,20 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     hv.layer = -1;
                     hv.res_in = head_res_in;
                     hv.res_out = 0;
-                    run_layered_group_step(layered_plan, layered_rt, hv, chunk);
+                    const double ms = run_layered_group_step(layered_plan, layered_rt, hv, chunk);
+                    prof_prefill_kernel_ms += ms;
+                    if (group_has_tail && page == chunk - 1) {
+                        prof_tail_kernel_ms += ms;
+                    } else {
+                        prof_full_kernel_ms += ms;
+                    }
                     if (chunk_out && logits) {
+                        const int valid_page = page == chunk - 1 ? run.valid_last : PREFILL_ROWS;
                         std::vector<int> src_rows;
                         std::vector<int> graph_rows;
                         src_rows.reserve(PREFILL_ROWS);
                         graph_rows.reserve(PREFILL_ROWS);
-                        for (int r = 0; r < PREFILL_ROWS; ++r) {
+                        for (int r = 0; r < valid_page; ++r) {
                             const int row = page * PREFILL_ROWS + r;
                             if (chunk_out[row] >= 0) {
                                 src_rows.push_back(r);
@@ -1497,7 +1639,8 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 dump_group = false;
                 dump_first_group = false;
             }
-            done += chunk;
+            prof_prefill_wall_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - group_t0).count();
         }
         return;
     }
@@ -1736,9 +1879,11 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     }
 }
 
-void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, bool verify) {
+void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_t * positions,
+                         bool verify, int valid, int prefill_page) {
     axera_timer timer("qwen4exp host_fill_rope");
-    auto & dc = verify ? dyn_ver : (is_pre ? dyn_pre : dyn_dec);
+    auto & dc = verify ? dyn_ver : (is_pre ? (prefill_page >= 0 ? dyn_pre_pages.at((size_t) prefill_page) : dyn_pre)
+                                           : dyn_dec);
     auto & db = verify ? dyn_ver_b : (is_pre ? dyn_pre_b : dyn_dec_b);
     const bool q_bf16 = db.at("q_cos") == (size_t) n * rotary * sizeof(ggml_bf16_t);
     const bool i_bf16 = db.at("index_cos") == (size_t) pooled * rotary * sizeof(ggml_bf16_t);
@@ -1756,8 +1901,14 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, bool verify)
             memcpy((float *) dst->vir + row * rotary, src, rotary * sizeof(float));
         }
     };
+    const int n_valid = valid < 0 ? n : valid;
+    if (n_valid <= 0 || n_valid > n) {
+        GGML_ABORT("axera qwen4exp: invalid rope row count %d of %d at cell %lld\n", n_valid, n,
+                   (long long) p);
+    }
+    const int64_t last = positions ? positions[n_valid - 1] : p + n_valid - 1;
     for (int r = 0; r < n; ++r) {
-        const int64_t a = p + r;
+        const int64_t a = r < n_valid ? (positions ? positions[r] : p + r) : last;
         if (a < 0 || a >= context) {
             GGML_ABORT("axera qwen4exp: position %lld outside the rope table (%lld)\n", (long long) a,
                        (long long) context);
@@ -1780,15 +1931,21 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, bool verify)
 }
 
 void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * positions, bool prefill_call,
-                            int64_t src_row, const kernel * only, bool verify) {
+                            int64_t src_row, const kernel * only, bool verify, int valid, int prefill_page) {
     axera_timer timer("qwen4exp host_fill_dynamic");
-    auto & dc = verify ? dyn_ver : (is_pre ? dyn_pre : dyn_dec);
+    auto & dc = verify ? dyn_ver : (is_pre ? (prefill_page >= 0 ? dyn_pre_pages.at((size_t) prefill_page) : dyn_pre)
+                                           : dyn_dec);
     auto & db = verify ? dyn_ver_b : (is_pre ? dyn_pre_b : dyn_dec_b);
+    const int n_valid = valid < 0 ? T : valid;
+    if (n_valid <= 0 || n_valid > T) {
+        GGML_ABORT("axera qwen4exp: invalid dynamic row count %d of %d at cell %lld\n", n_valid, T,
+                   (long long) c0);
+    }
     auto used = [&](const char * name) { return !only || only->find_input(name) >= 0; };
     const size_t xb_n = (size_t) T * branches * hidden * sizeof(ggml_bf16_t);
     const size_t pb_n = (size_t) T * hidden * sizeof(ggml_bf16_t);
-    GGML_ASSERT((size_t) src_row + (size_t) T <= xb.size() / (branches * hidden));
-    GGML_ASSERT((size_t) src_row + (size_t) T <= pleb.size() / hidden);
+    GGML_ASSERT((size_t) src_row + (size_t) n_valid <= xb.size() / (branches * hidden));
+    GGML_ASSERT((size_t) src_row + (size_t) n_valid <= pleb.size() / hidden);
     auto require = [&](const char * name, size_t bytes) {
         auto it = dc.find(name);
         if (it == dc.end()) {
@@ -1801,21 +1958,29 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
         return true;
     };
     if (used("x") && require("x", xb_n)) {
-        memcpy(dc.at("x")->vir, xb.data() + (size_t) src_row * branches * hidden, xb_n);
+        const size_t valid_n = (size_t) n_valid * branches * hidden * sizeof(ggml_bf16_t);
+        memcpy(dc.at("x")->vir, xb.data() + (size_t) src_row * branches * hidden, valid_n);
+        if (valid_n < xb_n) {
+            std::memset((uint8_t *) dc.at("x")->vir + valid_n, 0, xb_n - valid_n);
+        }
         flush_range(dc.at("x"), dc.at("x")->vir, xb_n);
     }
     if (used("ple_embd") && require("ple_embd", pb_n)) {
-        memcpy(dc.at("ple_embd")->vir, pleb.data() + (size_t) src_row * hidden, pb_n);
+        const size_t valid_n = (size_t) n_valid * hidden * sizeof(ggml_bf16_t);
+        memcpy(dc.at("ple_embd")->vir, pleb.data() + (size_t) src_row * hidden, valid_n);
+        if (valid_n < pb_n) {
+            std::memset((uint8_t *) dc.at("ple_embd")->vir + valid_n, 0, pb_n - valid_n);
+        }
         flush_range(dc.at("ple_embd"), dc.at("ple_embd")->vir, pb_n);
     }
 
-    const qwen4exp_state::decode_scalars scalars = qwen4exp_state::scalars(c0, T, index_compress);
+    const qwen4exp_state::decode_scalars scalars = qwen4exp_state::scalars(c0, n_valid, index_compress);
     const int32_t prefix = scalars.prefix;
     const int32_t kvlen  = scalars.kv_length;
     const int32_t qcount = scalars.query_count;
     const int32_t cbb    = (!is_pre && (layered_dec || layered_ver))
         ? std::max<int32_t>(scalars.cos_block_base - 1, 0) : scalars.cos_block_base;
-    const int32_t valid = (int32_t) T;
+    const int32_t valid_tokens = (int32_t) n_valid;
     if (used("positions")) {
         require("positions", (size_t) T * sizeof(int32_t));
     }
@@ -1835,7 +2000,7 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
         require("cos_block_base", sizeof(cbb));
     }
     if (is_pre && used("valid_tokens")) {
-        require("valid_tokens", sizeof(valid));
+        require("valid_tokens", sizeof(valid_tokens));
     }
     if (const auto it = dc.find("positions"); it != dc.end() && used("positions")) {
         memcpy(it->second->vir, positions, (size_t) T * sizeof(int32_t));
@@ -1851,7 +2016,7 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
     put_i32("cache_location", scalars.cache_location);
     put_i32("cos_block_base", &cbb);
     if (is_pre) {
-        put_i32("valid_tokens", &valid);
+        put_i32("valid_tokens", &valid_tokens);
     }
     for (const char * n : { "positions", "prefix", "kv_length", "query_count", "cache_location", "cos_block_base",
                             "valid_tokens" }) {
@@ -1860,7 +2025,8 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
         }
     }
     if (used("q_cos") || used("index_cos")) {
-        fill_rope(c0, T, prefill_call ? (T + index_compress - 1) / index_compress : index_compress, is_pre);
+        fill_rope(c0, T, prefill_call ? (T + index_compress - 1) / index_compress : index_compress, is_pre,
+                  positions, verify, n_valid, prefill_page);
     }
 }
 
@@ -2159,6 +2325,14 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         return GGML_STATUS_FAILED;
     }
 
+    prof_prefill_wall_ms = 0.0;
+    prof_prefill_kernel_ms = 0.0;
+    prof_full_kernel_ms = 0.0;
+    prof_tail_kernel_ms = 0.0;
+    prof_tail_decode_ms = 0.0;
+    prof_full_pages = 0;
+    prof_tail_tokens = 0;
+
     gather_token_rows(tokens, T);
     gather_ngram(tokens, T, c0);
 
@@ -2220,9 +2394,26 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     };
 
     if (layered) {
+        const int64_t aligned_start = c0 % PAGE == 0 ? c0 : c0 + (PAGE - c0 % PAGE);
+        const int64_t after_prefix = c0 + T - aligned_start;
+        const bool has_short_tail = after_prefix > 0 && after_prefix % PAGE != 0;
+        const char * tail_env = std::getenv("GGML_AXERA_Q4E_TAIL_PREFILL");
+        const bool tail_prefill = tail_env ? std::atoi(tail_env) != 0 : layered_plan.tail_prefill;
+        if (has_short_tail && tail_prefill) {
+            if (!layered_plan.layer_first) {
+                GGML_ABORT("axera qwen4exp: GGML_AXERA_Q4E_TAIL_PREFILL requires layer-first prefill; "
+                           "the manifest has prefill_layers v1\n");
+            }
+            if (!layered_plan.tail_prefill) {
+                GGML_ABORT("axera qwen4exp: tail prefill requested, but prefill_layers.tail_prefill is false. "
+                           "The package's kernels must implement valid_tokens for GDN/QSA *including the "
+                           "QSA indexer raw/pooled cache* and valid-state semantics for PLE before the "
+                           "manifest may set tail_prefill=true.\n");
+            }
+        }
         std::vector<qwen4exp_state::batch_part> parts;
         try {
-            parts = qwen4exp_state::plan_batch(c0, T);
+            parts = qwen4exp_state::plan_batch(c0, T, tail_prefill && layered_plan.layer_first);
         } catch (const std::invalid_argument & err) {
             GGML_ABORT("axera qwen4exp: %s\n", err.what());
         }
@@ -2275,7 +2466,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             if (layered_ver && part.rows == layered_ver_plan.rows && part.rows > 1) {
                 const int64_t verify_c0 = part.start;
                 fill_dynamic(false, verify_c0, part.rows, pos.data() + off, false, off, nullptr, true);
-                fill_rope(verify_c0, part.rows, 4, false, true);
+                fill_rope(verify_c0, part.rows, 4, false, nullptr, true);
                 axera_timer tv("qwen4exp verify1");
                 run_layered_verify(verify_c0, off);
                 tv.stop();
@@ -2288,8 +2479,14 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 cell = verify_c0 + part.rows;
                 continue;
             }
+            const bool decode_tail = part.start % PAGE == 0 && part.rows < PAGE;
+            const auto tail_t0 = std::chrono::steady_clock::now();
             for (int64_t r = off; r < off + part.rows; ++r) {
                 decode_row(r);
+            }
+            if (decode_tail) {
+                prof_tail_decode_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tail_t0).count();
             }
         }
     } else {
@@ -2340,6 +2537,26 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     if ((int64_t) tok_hist.size() != cell) {
         GGML_ABORT("axera qwen4exp: history %zu, cell %lld after a %d-row batch\n", tok_hist.size(),
                    (long long) cell, T);
+    }
+    if (g_axera_prof.on && (prof_prefill_wall_ms > 0.0 || prof_tail_decode_ms > 0.0)) {
+        std::fprintf(stderr,
+                     "qwen4exp summary: full-page prefill %.1f ms / %lld pages = %.3f ms/page (kernel)\n",
+                     prof_full_kernel_ms, (long long) prof_full_pages,
+                     prof_full_pages ? prof_full_kernel_ms / (double) prof_full_pages : 0.0);
+        if (prof_tail_tokens > 0) {
+            std::fprintf(stderr,
+                         "qwen4exp summary: tail prefill %.1f ms / %lld tokens = %.3f ms/token "
+                         "(kernel, incl final MoE group)\n",
+                         prof_tail_kernel_ms, (long long) prof_tail_tokens,
+                         prof_tail_kernel_ms / (double) prof_tail_tokens);
+        }
+        if (prof_tail_decode_ms > 0.0) {
+            std::fprintf(stderr,
+                         "qwen4exp summary: tail decode %.1f ms (GGML_AXERA_Q4E_TAIL_PREFILL is off)\n",
+                         prof_tail_decode_ms);
+        }
+        std::fprintf(stderr, "qwen4exp summary: kernel-out %.1f ms\n",
+                     std::max(0.0, prof_prefill_wall_ms - prof_prefill_kernel_ms));
     }
     if (warmup_active()) {
         reset_state();

@@ -113,8 +113,9 @@ static void expect(bool ok, const char * what) {
     }
 }
 
-static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> want) {
-    const std::vector<batch_part> got = plan_batch(c0, rows);
+static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> want,
+                        bool tail_prefill = false) {
+    const std::vector<batch_part> got = plan_batch(c0, rows, tail_prefill);
     if (got.size() != want.size()) {
         throw std::runtime_error("batch split length is wrong for " + std::to_string(c0) + "+" + std::to_string(rows));
     }
@@ -126,8 +127,10 @@ static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> 
                "batch split part is wrong");
         expect(part.start == at, "batch split is not contiguous");
         expect(part.rows > 0, "batch split has an empty part");
-        if (part.kind == batch_part_kind::prefill) {
+        if (part.kind == batch_part_kind::prefill && !tail_prefill) {
             expect(part.rows == 256 && part.start % 256 == 0, "prefill part is not one aligned page");
+        } else if (part.kind == batch_part_kind::prefill) {
+            expect(part.start % 256 == 0, "tail-prefill part does not start on a page boundary");
         }
         sum += part.rows;
         at  += part.rows;
@@ -252,7 +255,18 @@ int main() {
         { batch_part_kind::prefill, 512, 256 },
         { batch_part_kind::prefill, 768, 256 },
     });
+    check_parts(0, 300, { { batch_part_kind::prefill, 0, 300 } }, true);
+    check_parts(256, 47, { { batch_part_kind::prefill, 256, 47 } }, true);
+    check_parts(100, 700, {
+        { batch_part_kind::decode, 100, 156 },
+        { batch_part_kind::prefill, 256, 544 },
+    }, true);
+    check_parts(257, 600, {
+        { batch_part_kind::decode, 257, 255 },
+        { batch_part_kind::prefill, 512, 345 },
+    }, true);
 
-    std::printf("ok: two sequences, %zu states, both copy directions, page-aligned batch splits\n", states.size());
+    std::printf("ok: two sequences, %zu states, both copy directions, page-aligned and tail-prefill splits\n",
+                states.size());
     return 0;
 }

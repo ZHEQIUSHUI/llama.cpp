@@ -482,32 +482,17 @@ binding bind_io(const io & d, bool moe, int page, int res_in, int res_out,
     return {"bank:" + d.name, 0, d.bytes};
 }
 
-std::vector<int> split_pages(const plan & p, int total_pages) {
-    std::vector<int> chunks;
-    int done = 0;
-    while (done < total_pages) {
-        const int remaining = total_pages - done;
-        int chunk = 0;
-        for (const moe_tier & t : p.moe_tiers) {
-            const int pages = t.rows / p.page_rows;
-            if (pages <= remaining && pages > chunk) chunk = pages;
-        }
-        if (!chunk) fail("schedule", "no MoE tier fits " + std::to_string(remaining) + " pages");
-        chunks.push_back(chunk);
-        done += chunk;
-    }
-    return chunks;
-}
-
 void check_batch(const plan & p, const std::map<std::string, kernel_io> & kernels,
                  const std::map<std::string, size_t> & dynamic, int64_t context,
                  int total_pages) {
-    const std::vector<int> chunks = split_pages(p, total_pages);
+    const std::vector<prefill_group> chunks = plan_prefill_groups(p, total_pages);
     size_t calls = 0;
     size_t dynamic_pages = 0;
     int chunk_page = 0;
     std::string shape;
-    for (int pages : chunks) {
+    for (const prefill_group & group : chunks) {
+        const int pages = group.pages;
+        const moe_tier & tier = p.moe_tiers.at((size_t) group.tier);
         if (!shape.empty()) shape += "+";
         shape += std::to_string(pages);
         const std::vector<group_visit> path = layer_first_path(p, pages);
@@ -515,14 +500,14 @@ void check_batch(const plan & p, const std::map<std::string, kernel_io> & kernel
         for (const group_visit & v : path) {
             std::string role;
             if (v.moe) {
-                role = moe_role_for(p, pages);
+                role = tier.role;
                 if (role.empty()) fail("schedule", "missing MoE role for " + std::to_string(pages));
             } else {
                 role = call_role(*v.step);
             }
             const kernel_io & k = get_kernel(kernels, role);
             if (v.moe) {
-                check_moe_contract(k, pages * 256);
+                check_moe_contract(k, tier.rows);
             } else {
                 check_role_contract(k, v.step->kernel, 1);
                 const int64_t page_c0 = (int64_t) (chunk_page + v.page) * 256;
@@ -551,8 +536,8 @@ void check_batch(const plan & p, const std::map<std::string, kernel_io> & kernel
 void check_head_pages(const plan & p, int pages) {
     const int rows = pages * p.page_rows;
     std::vector<int32_t> out(rows, -1);
-    auto expect = [&](const char * tag, const std::vector<int32_t> & want) {
-        const std::vector<int> got = logit_pages(p, pages, out.data(), rows);
+    auto expect = [&](const char * tag, const std::vector<int32_t> & want, int valid_rows = -1) {
+        const std::vector<int> got = logit_pages(p, pages, out.data(), valid_rows < 0 ? rows : valid_rows);
         if (got != want) {
             fail("head_pages", std::string(tag) + " returned " + std::to_string(got.size()) +
                                " pages, expected " + std::to_string(want.size()));
@@ -576,7 +561,7 @@ void check_head_pages(const plan & p, int pages) {
 
     const int valid = rows - 5;
     for (int r = 0; r < rows; ++r) out[r] = r < valid ? r : -1;
-    expect("non-full tail", all);
+    expect("non-full tail", all, valid);
 
     std::fill(out.begin(), out.end(), -1);
     expect("no requested rows", {});

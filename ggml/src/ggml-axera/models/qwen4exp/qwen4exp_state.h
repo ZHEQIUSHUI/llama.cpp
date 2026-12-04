@@ -64,10 +64,12 @@ struct batch_part {
     int             rows  = 0;
 };
 
-// Split one host batch into page-aligned 256-row prefill calls and the decode
-// rows needed to reach the next page boundary / consume the short tail.  The
-// result is fully determined by (c0, rows); it is independent of runtime state.
-std::vector<batch_part> plan_batch(int64_t c0, int rows);
+// Split one host batch into page-aligned prefill stretches and the decode rows
+// needed to reach the first page boundary.  With ``tail_prefill`` the last
+// short page also stays on the prefill path; without it the old schedule sends
+// that tail through T=1 decode.  The result is fully determined by its inputs;
+// it is independent of runtime state.
+std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill = false);
 
 struct decode_scalars {
     int32_t prefix         = 0;

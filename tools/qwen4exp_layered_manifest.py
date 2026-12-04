@@ -286,8 +286,9 @@ def main() -> None:
 
     pages = args.layer_first_pages
     out["prefill_layers"] = g.section("prefill", max_pages=pages, head_pages=args.head_pages)
-    # Only request MoE tiers whose axmodel exists; the host picks the largest
-    # tier that fits a chunk.  A synthetic dry run keeps all of them.
+    # Only request MoE tiers whose axmodel exists.  The host merges a chunk into
+    # the smallest-cost tier with enough capacity; a 3-page chunk therefore uses
+    # pre_moe_1024 rather than three pre_moe_256 calls.
     if not args.allow_missing:
         tiers = [t for t in out["prefill_layers"]["moe"]
                  if (args.kernels_dir / f"{t['kernel']}.axmodel").exists()]

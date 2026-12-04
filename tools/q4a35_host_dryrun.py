@@ -179,18 +179,43 @@ class DryRun:
                            f"{role}/{n}", f"manifest {g} != geometry {e}")
 
     # ----- schedules -----
-    def chunk_pages(self, total: int) -> list[int]:
-        tiers = sorted((int(t["pages"]) for t in self.m["prefill_layers"]["moe"]), reverse=True)
+    @staticmethod
+    def tier_cost(tier: dict) -> float:
+        if "cost_ms" in tier:
+            return float(tier["cost_ms"])
+        return {1: 11.0, 4: 15.0, 8: 17.3, 16: 30.7}.get(int(tier["pages"]),
+                                                            11.0 * int(tier["pages"]))
+
+    def plan_groups(self, total: int) -> list[tuple[int, dict]]:
+        """Mirror qwen4exp_layers::plan_prefill_groups()."""
+        tiers = self.m["prefill_layers"]["moe"]
         if not tiers:
             raise SystemExit("no MoE tiers")
-        out = []
-        done = 0
-        while done < total:
-            fit = [t for t in tiers if t <= total - done]
-            if not fit:
-                raise SystemExit(f"no MoE tier fits {total - done} remaining pages")
-            out.append(fit[0])
-            done += fit[0]
+        inf = float("inf")
+        best = [inf] * (total + 1)
+        calls = [10**9] * (total + 1)
+        choice: list[tuple[dict, int] | None] = [None] * (total + 1)
+        best[0], calls[0] = 0.0, 0
+        for n in range(1, total + 1):
+            for tier in tiers:
+                cap = int(tier["pages"])
+                take = min(cap, n)
+                cost = best[n - take] + self.tier_cost(tier)
+                ncall = calls[n - take] + 1
+                better = (cost < best[n] - 1e-9 or
+                          (cost <= best[n] + 1e-9 and
+                           (ncall < calls[n] or
+                            (ncall == calls[n] and take > (choice[n][1] if choice[n] else 0)))))
+                if better:
+                    best[n], calls[n], choice[n] = cost, ncall, (tier, take)
+            if choice[n] is None:
+                raise SystemExit(f"no MoE tier covers {n} pages")
+        out: list[tuple[int, dict]] = []
+        left = total
+        while left:
+            tier, take = choice[left]  # type: ignore[misc]
+            out.append((take, tier))
+            left -= take
         return out
 
     def check_section(self, key: str, kind: str) -> None:
@@ -214,7 +239,10 @@ class DryRun:
         if kind == "prefill":
             self.ck.ok(sec["scratch"]["moe_scratch"]["shape"] == [self.B, group + 1, self.H], key, "moe_scratch")
             self.ck.ok(sec.get("page_rows") == 256, key, "page_rows")
-            self.ck.ok(sec.get("max_pages") in (1, 4, 8, 16), key, "max_pages")
+            self.ck.ok(int(sec.get("max_pages", 0)) > 0, key, "max_pages")
+            for tier in sec.get("moe", []):
+                self.ck.ok(0 < int(tier["pages"]) <= int(sec["max_pages"]), key,
+                           f"MoE tier {tier['kernel']} exceeds max_pages")
 
         if kind == "prefill":
             self.walk_prefill(sec, calls)
@@ -225,66 +253,76 @@ class DryRun:
         page_res = 256 * self.B * self.H * 4
         page_ffn = 256 * self.H * 2
         page_inj = 256 * self.B * 2
-        for total in (1, 8, 9, 16, 17):
-            chunks = self.chunk_pages(total)
-            page0 = 0
-            for pages in chunks:
-                group = pages * 256
-                group_res = group * self.B * self.H * 4
-                group_ffn = group * self.H * 2
-                for c in calls:
-                    role = c["kernel"]
-                    if role in ("pre_gdn", "pre_qsa"):
-                        self.require_in(role, "res_in", page_res)
-                        self.require_in(role, "mixed_attn", page_ffn)
-                        self.require_in(role, "injection_attn", page_inj)
-                        self.require_in(role, "mixed_ffn", page_ffn)
-                        self.require_in(role, "injection_ffn", page_inj)
-                        if role == "pre_qsa":
-                            self.require_in(role, "q_cos", 256 * self.R * 2)
-                            self.require_in(role, "index_cos", ((256 + self.IC - 1) // self.IC) * self.R * 2)
-                        self.check_weights(role)
-                    elif role in ("layer_gdn", "layer_qsa"):
-                        self.require_in(role, "res_in", page_res)
-                        self.require_in(role, "res_mid", page_res)
-                        self.require_in(role, "mixed_ffn", page_ffn)
-                        self.require_in(role, "injection_ffn", page_inj)
-                        self.require_in(role, "moe_out", page_ffn)
-                        self.check_weights(role)
-                    elif role == "ple":
-                        self.require_in(role, "res_in", page_res)
-                        self.require_in(role, "ple_embd", page_ffn)
-                        self.check_weights(role)
-                    elif role == "head":
-                        self.require_in(role, "res_in", page_res)
-                        self.require_in(role, "mixed", page_ffn)
-                        self.require_out(role, "logits", 256 * self.V * 4)
-                        self.check_weights(role)
-                    else:
-                        self.ck.fail("prefill", f"unexpected call {role}")
-                for t in sec["moe"]:
-                    if int(t["pages"]) != pages:
-                        continue
-                    role = t["kernel"]
+        for pages in range(1, 18):
+            for tail in (0, 1, 47, 255):
+                total_rows = pages * 256 + tail
+                total_pages = (total_rows + 255) // 256
+                groups = self.plan_groups(total_pages)
+                page0 = row0 = 0
+                for actual, tier in groups:
+                    capacity = int(tier["pages"]) * 256
+                    valid_rows = min(actual * 256, total_rows - row0)
+                    valid_last = valid_rows - (actual - 1) * 256
+                    group_res = capacity * self.B * self.H * 4
+                    group_ffn = capacity * self.H * 2
+                    group_inj = capacity * self.B * 2
+                    self.ck.ok(1 <= valid_last <= 256, f"prefill {pages}+{tail}",
+                               f"run pages={actual} has valid_last={valid_last}")
+                    for c in calls:
+                        role = c["kernel"]
+                        if role in ("pre_gdn", "pre_qsa"):
+                            self.require_in(role, "res_in", page_res)
+                            self.require_in(role, "mixed_attn", page_ffn)
+                            self.require_in(role, "injection_attn", page_inj)
+                            self.require_in(role, "mixed_ffn", page_ffn)
+                            self.require_in(role, "injection_ffn", page_inj)
+                            self.require_in(role, "valid_tokens", 4)
+                            if role == "pre_qsa":
+                                self.require_in(role, "q_cos", 256 * self.R * 2)
+                                self.require_in(role, "index_cos", ((256 + self.IC - 1) // self.IC) * self.R * 2)
+                            self.check_weights(role)
+                        elif role in ("layer_gdn", "layer_qsa"):
+                            self.require_in(role, "res_in", page_res)
+                            self.require_in(role, "res_mid", page_res)
+                            self.require_in(role, "mixed_ffn", page_ffn)
+                            self.require_in(role, "injection_ffn", page_inj)
+                            self.require_in(role, "moe_out", page_ffn)
+                            self.check_weights(role)
+                        elif role == "ple":
+                            self.require_in(role, "res_in", page_res)
+                            self.require_in(role, "ple_embd", page_ffn)
+                            self.check_weights(role)
+                        elif role == "head":
+                            self.require_in(role, "res_in", page_res)
+                            self.require_in(role, "mixed", page_ffn)
+                            self.require_out(role, "logits", 256 * self.V * 4)
+                            self.check_weights(role)
+                        else:
+                            self.ck.fail("prefill", f"unexpected call {role}")
+
+                    role = tier["kernel"]
                     self.require_in(role, "res_mid", group_res)
                     self.require_in(role, "mixed_ffn", group_ffn)
-                    self.require_in(role, "injection_ffn", group * self.B * 2)
-                    self.require_in(role, "moe_scratch", self.B * (group + 1) * self.H * 2)
+                    self.require_in(role, "injection_ffn", group_inj)
+                    self.require_in(role, "moe_scratch", self.B * (capacity + 1) * self.H * 2)
                     self.require_out(role, "res_out", group_res)
                     self.check_weights(role)
-                # every page offset used by the host must fit the group buffers
-                for page in range(pages):
-                    off = page * page_res
-                    self.ck.ok(off + page_res <= group_res, f"prefill p{page0+page}",
-                               f"residual offset {off}+{page_res} > {group_res}")
-                    off = page * page_ffn
-                    self.ck.ok(off + page_ffn <= group_ffn, f"prefill p{page0+page}",
-                               f"ffn offset {off}+{page_ffn} > {group_ffn}")
-                    off = page * page_inj
-                    self.ck.ok(off + page_inj <= group * self.B * 2, f"prefill p{page0+page}",
-                               f"injection offset {off}+{page_inj} > {group*self.B*2}")
-                page0 += pages
-            self.ck.ok(page0 == total, "prefill", f"walked {page0} pages of {total}")
+                    for page in range(actual):
+                        off = page * page_res
+                        self.ck.ok(off + page_res <= group_res, f"prefill p{page0+page} {pages}+{tail}",
+                                   f"residual offset {off}+{page_res} > {group_res}")
+                        off = page * page_ffn
+                        self.ck.ok(off + page_ffn <= group_ffn, f"prefill p{page0+page} {pages}+{tail}",
+                                   f"ffn offset {off}+{page_ffn} > {group_ffn}")
+                        off = page * page_inj
+                        self.ck.ok(off + page_inj <= group_inj, f"prefill p{page0+page} {pages}+{tail}",
+                                   f"injection offset {off}+{page_inj} > {group_inj}")
+                    page0 += actual
+                    row0 += valid_rows
+                self.ck.ok(page0 == total_pages, f"prefill {pages}+{tail}",
+                           f"walked {page0} pages of {total_pages}")
+                self.ck.ok(row0 == total_rows, f"prefill {pages}+{tail}",
+                           f"walked {row0} rows of {total_rows}")
         # a non-full last page writes only its valid rows but the logits buffer
         # is always 256 rows; the head-page selector returns all requested rows.
         self.ck.ok(sec.get("head_pages") in ("last", "all"), "prefill.head_pages", "mode")

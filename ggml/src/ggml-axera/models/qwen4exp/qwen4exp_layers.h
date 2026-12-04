@@ -36,7 +36,8 @@ struct call {
 
 struct moe_tier {
     int         rows = 0;   // pages * page_rows
-    std::string role;       // pre_moe_256/1024/4096
+    std::string role;       // pre_moe_256/1024/2048/4096
+    double      cost_ms = 0.0;  // measured board time for one call; 0 selects a row-based default
 };
 
 // The model dimensions shared by every scheduled kernel.  A manifest may
@@ -82,6 +83,11 @@ struct plan {
     int                                   max_pages   = 0;
     std::string                           head_pages  = "last";
     std::vector<moe_tier>                 moe_tiers;
+    // The kernels named by pre_gdn/pre_qsa/ple are allowed to receive a final
+    // page with fewer than page_rows valid rows.  This is an explicit manifest
+    // contract: QSA's indexer and PLE's conv state are not covered by the
+    // generic valid_tokens input in older packages.
+    bool                                  tail_prefill = false;
 
     std::vector<tensor>                   scratch;
     std::vector<call>                     calls;
@@ -127,8 +133,37 @@ std::vector<visit> execution_path(const plan & p);
 // for the last page (``head_pages == "last"``) or every page ("all").
 std::vector<group_visit> layer_first_path(const plan & p, int pages);
 
-// The MoE role that serves exactly ``pages`` pages, or "" when the manifest
-// has no such tier.
+// One MoE group chosen by plan_prefill_groups().  ``tier`` indexes moe_tiers.
+struct prefill_group {
+    int    pages = 0;
+    int    tier  = -1;
+    double cost_ms = 0.0;
+};
+
+// One contiguous layer-first prefill run.  ``rows`` is the number of valid
+// rows in the run; the final page may have fewer than page_rows rows.
+struct prefill_run {
+    int first_page = 0;
+    int pages      = 0;
+    int rows       = 0;
+    int valid_last = 0;
+    int tier       = -1;
+};
+
+// Split ``total_pages`` pages into MoE groups.  Every tier is capacity-based:
+// a group of P pages may use any tier with rows >= P*page_rows.  The split
+// minimizes the sum of the tier costs (manifest ``cost_ms``), then the number
+// of calls, then prefers larger groups.
+std::vector<prefill_group> plan_prefill_groups(const plan & p, int total_pages);
+
+// The same split for a batch of valid rows whose first row is page-aligned.
+std::vector<prefill_run> plan_prefill_runs(const plan & p, int64_t total_rows);
+
+// The cheapest MoE tier that can hold ``pages`` pages.  Throws when no tier is
+// large enough; an undersized group must never be silently padded.
+const moe_tier & moe_tier_for(const plan & p, int pages);
+
+// The MoE role selected by moe_tier_for(), or "" when no tier is large enough.
 std::string moe_role_for(const plan & p, int pages);
 
 // Pages whose rows contain at least one requested logits row.  ``out_rows``

@@ -72,7 +72,7 @@ void copy_decode_to_prefill(const extent & e, void * dec, void * pre, bool inval
     copy_layers(e, dec, pre, e.dec_bytes, e.pre_bytes, invalidate_decode, ops);
 }
 
-std::vector<batch_part> plan_batch(int64_t c0, int rows) {
+std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill) {
     constexpr int page_rows = 256;
     constexpr int alignment = 256;
     static_assert(page_rows % alignment == 0, "prefill pages must be page aligned");
@@ -99,6 +99,10 @@ std::vector<batch_part> plan_batch(int64_t c0, int rows) {
         const int64_t next = pos + (alignment - pos % alignment);
         push(batch_part_kind::decode, pos, std::min(end, next) - pos);
         pos = std::min(end, next);
+    }
+    if (tail_prefill) {
+        push(batch_part_kind::prefill, pos, end - pos);
+        return out;
     }
     while (end - pos >= page_rows) {
         push(batch_part_kind::prefill, pos, page_rows);

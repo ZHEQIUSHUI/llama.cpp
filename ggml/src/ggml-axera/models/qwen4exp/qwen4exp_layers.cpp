@@ -267,13 +267,19 @@ plan parse_plan(const std::string & manifest_json, bool decode, bool verify = fa
         if (p.page_rows != 256) {
             fail(section, "page_rows", "expected 256");
         }
-        if (p.max_pages != 1 && p.max_pages != 4 && p.max_pages != 8 && p.max_pages != 16) {
-            fail(section, "max_pages", "expected 1, 4, 8 or 16");
+        if (p.max_pages <= 0) {
+            fail(section, "max_pages", "must be positive");
         }
         group_rows = p.page_rows * p.max_pages;
         p.head_pages = string(j, "head_pages", section, "");
         if (p.head_pages != "last" && p.head_pages != "all") {
             fail(section, "head_pages", "expected 'last' or 'all'");
+        }
+        if (j.contains("tail_prefill")) {
+            if (!j.at("tail_prefill").is_boolean()) {
+                fail(section, "tail_prefill", "must be a boolean");
+            }
+            p.tail_prefill = j.at("tail_prefill").get<bool>();
         }
         if (!j.contains("moe") || !j.at("moe").is_array() || j.at("moe").empty()) {
             fail(section, "moe", "must be a non-empty array of {pages,kernel}");
@@ -286,13 +292,29 @@ plan parse_plan(const std::string & manifest_json, bool decode, bool verify = fa
             moe_tier t;
             const int pages = (int) integer(m, "pages", section, "moe[" + std::to_string(i) + "]");
             t.role = string(m, "kernel", section, "moe[" + std::to_string(i) + "]");
-            if (pages != 1 && pages != 4 && pages != 8 && pages != 16) {
-                fail(section, "moe[" + std::to_string(i) + "].pages", "expected 1, 4, 8 or 16");
+            if (pages <= 0) {
+                fail(section, "moe[" + std::to_string(i) + "].pages", "must be positive");
+            }
+            if (pages > p.max_pages) {
+                fail(section, "moe[" + std::to_string(i) + "].pages",
+                     "exceeds max_pages " + std::to_string(p.max_pages));
             }
             t.rows = pages * p.page_rows;
             const std::string want = "pre_moe_" + std::to_string(t.rows);
             if (t.role != want) {
                 fail(section, "moe[" + std::to_string(i) + "].kernel", "expected " + want);
+            }
+            if (m.contains("cost_ms")) {
+                if (!m.at("cost_ms").is_number() || m.at("cost_ms").get<double>() <= 0.0) {
+                    fail(section, "moe[" + std::to_string(i) + "].cost_ms", "must be positive");
+                }
+                t.cost_ms = m.at("cost_ms").get<double>();
+            }
+            for (const moe_tier & other : p.moe_tiers) {
+                if (other.rows == t.rows) {
+                    fail(section, "moe[" + std::to_string(i) + "]", "duplicate tier rows " +
+                                                                  std::to_string(t.rows));
+                }
             }
             p.moe_tiers.push_back(std::move(t));
         }
@@ -577,14 +599,154 @@ std::vector<visit> execution_path(const plan & p) {
     return out;
 }
 
-std::string moe_role_for(const plan & p, int pages) {
-    const int rows = pages * p.page_rows;
+namespace {
+
+int tier_pages(const plan & p, const moe_tier & t) {
+    if (t.rows <= 0 || t.rows % p.page_rows != 0) {
+        throw std::invalid_argument("MoE tier " + t.role + " rows " + std::to_string(t.rows) +
+                                    " are not whole pages of " + std::to_string(p.page_rows));
+    }
+    return t.rows / p.page_rows;
+}
+
+double tier_cost_ms(const plan & p, const moe_tier & t) {
+    if (t.cost_ms > 0.0) {
+        return t.cost_ms;
+    }
+    switch (t.rows) {
+        case 256:  return 11.0;
+        case 1024: return 15.0;
+        case 2048: return 17.3;
+        case 4096: return 30.7;
+        default:   return 11.0 * (double) tier_pages(p, t);
+    }
+}
+
+const moe_tier * best_tier(const plan & p, int pages) {
+    const moe_tier * best = nullptr;
+    double best_cost = 0.0;
     for (const moe_tier & t : p.moe_tiers) {
-        if (t.rows == rows) {
-            return t.role;
+        if (tier_pages(p, t) < pages) {
+            continue;
+        }
+        const double cost = tier_cost_ms(p, t);
+        if (!best || cost < best_cost ||
+            (cost == best_cost && tier_pages(p, t) > tier_pages(p, *best))) {
+            best = &t;
+            best_cost = cost;
         }
     }
-    return std::string();
+    return best;
+}
+
+}  // namespace
+
+const moe_tier & moe_tier_for(const plan & p, int pages) {
+    if (pages <= 0) {
+        throw std::invalid_argument("moe_tier_for: pages must be positive");
+    }
+    const moe_tier * t = best_tier(p, pages);
+    if (!t) {
+        throw std::invalid_argument("moe_tier_for: no MoE tier has capacity for " +
+                                    std::to_string(pages) + " pages");
+    }
+    return *t;
+}
+
+std::string moe_role_for(const plan & p, int pages) {
+    if (pages <= 0) {
+        return std::string();
+    }
+    const moe_tier * t = best_tier(p, pages);
+    return t ? t->role : std::string();
+}
+
+std::vector<prefill_group> plan_prefill_groups(const plan & p, int total_pages) {
+    if (!p.layer_first || p.page_rows <= 0 || p.moe_tiers.empty()) {
+        throw std::invalid_argument("plan_prefill_groups: not a layer-first plan with MoE tiers");
+    }
+    if (total_pages <= 0) {
+        throw std::invalid_argument("plan_prefill_groups: total_pages must be positive");
+    }
+
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<double> best((size_t) total_pages + 1, inf);
+    std::vector<int>    calls((size_t) total_pages + 1, std::numeric_limits<int>::max());
+    std::vector<int>    choice((size_t) total_pages + 1, -1);
+    std::vector<int>    covered((size_t) total_pages + 1, 0);
+    best[0]  = 0.0;
+    calls[0] = 0;
+
+    for (int n = 1; n <= total_pages; ++n) {
+        for (size_t ti = 0; ti < p.moe_tiers.size(); ++ti) {
+            const moe_tier & t = p.moe_tiers[ti];
+            const int cap = tier_pages(p, t);
+            const int take = std::min(cap, n);
+            const double cost = best[(size_t) (n - take)] + tier_cost_ms(p, t);
+            const int next_calls = calls[(size_t) (n - take)] + 1;
+            const bool better = cost < best[(size_t) n] - 1e-9 ||
+                (cost <= best[(size_t) n] + 1e-9 &&
+                 (next_calls < calls[(size_t) n] ||
+                  (next_calls == calls[(size_t) n] && take > covered[(size_t) n])));
+            if (better) {
+                best[(size_t) n]  = cost;
+                calls[(size_t) n] = next_calls;
+                choice[(size_t) n] = (int) ti;
+                covered[(size_t) n] = take;
+            }
+        }
+        if (choice[(size_t) n] < 0) {
+            throw std::invalid_argument("plan_prefill_groups: no MoE tier covers " +
+                                        std::to_string(n) + " pages");
+        }
+    }
+
+    std::vector<prefill_group> groups;
+    for (int left = total_pages; left > 0; left -= covered[(size_t) left]) {
+        const int ti = choice[(size_t) left];
+        if (ti < 0 || covered[(size_t) left] <= 0) {
+            throw std::invalid_argument("plan_prefill_groups: broken dynamic-programming path");
+        }
+        prefill_group g;
+        g.pages   = covered[(size_t) left];
+        g.tier    = ti;
+        g.cost_ms = tier_cost_ms(p, p.moe_tiers[(size_t) ti]);
+        groups.push_back(g);
+    }
+    return groups;
+}
+
+std::vector<prefill_run> plan_prefill_runs(const plan & p, int64_t total_rows) {
+    if (total_rows <= 0) {
+        throw std::invalid_argument("plan_prefill_runs: total_rows must be positive");
+    }
+    if (total_rows > (int64_t) std::numeric_limits<int>::max() * p.page_rows) {
+        throw std::invalid_argument("plan_prefill_runs: total_rows is too large");
+    }
+    const int total_pages = (int) ((total_rows + p.page_rows - 1) / p.page_rows);
+    const std::vector<prefill_group> groups = plan_prefill_groups(p, total_pages);
+    std::vector<prefill_run> runs;
+    runs.reserve(groups.size());
+    int64_t used_rows = 0;
+    int used_pages = 0;
+    for (const prefill_group & g : groups) {
+        prefill_run r;
+        r.first_page = used_pages;
+        r.pages      = g.pages;
+        r.rows       = (int) std::min<int64_t>((int64_t) g.pages * p.page_rows, total_rows - used_rows);
+        r.valid_last = r.rows - (g.pages - 1) * p.page_rows;
+        r.tier       = g.tier;
+        if (r.rows <= 0 || r.valid_last <= 0 || r.valid_last > p.page_rows) {
+            throw std::invalid_argument("plan_prefill_runs: inconsistent group coverage");
+        }
+        runs.push_back(r);
+        used_rows  += r.rows;
+        used_pages += g.pages;
+    }
+    if (used_rows != total_rows || used_pages != total_pages) {
+        throw std::invalid_argument("plan_prefill_runs: groups do not cover the batch");
+    }
+    return runs;
 }
 
 std::vector<int> logit_pages(const plan & p, int pages, const int32_t * out_rows, int rows) {
@@ -594,14 +756,16 @@ std::vector<int> logit_pages(const plan & p, int pages, const int32_t * out_rows
     if (pages <= 0 || pages > p.max_pages) {
         throw std::invalid_argument("logit_pages: pages outside [1, max_pages]");
     }
-    if (rows < pages * p.page_rows) {
-        throw std::invalid_argument("logit_pages: group has fewer rows than its pages");
+    const int capacity = pages * p.page_rows;
+    if (rows <= 0 || rows > capacity || rows <= (pages - 1) * p.page_rows) {
+        throw std::invalid_argument("logit_pages: group rows outside its pages");
     }
     std::vector<int> out;
     for (int page = 0; page < pages; ++page) {
         const int first = page * p.page_rows;
+        const int count = std::min(p.page_rows, rows - first);
         bool needed = false;
-        for (int r = 0; r < p.page_rows && !needed; ++r) {
+        for (int r = 0; r < count && !needed; ++r) {
             needed = !out_rows || out_rows[first + r] >= 0;
         }
         if (needed) {

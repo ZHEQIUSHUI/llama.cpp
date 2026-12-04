@@ -170,12 +170,9 @@ static void check_plan(const plan & p, bool decode) {
 }
 
 
-static std::string make_layer_first_manifest(int pages) {
+static std::string make_layer_first_manifest(int pages, bool tail_prefill = false) {
     const int group = pages * 256;
     std::ostringstream s;
-    auto role = [&](const char * name, const std::string & body) {
-        s << R"(")" << name << R"(":{)" << body << "},";
-    };
     s << R"({"model_config":)" << model_config_json() << R"(,"kernels":{)";
     for (const char * name : { "pre_gdn", "pre_qsa", "pre_moe_256", "pre_moe_1024",
                                "pre_moe_4096", "layer_gdn", "layer_qsa", "ple", "head" }) {
@@ -186,6 +183,7 @@ static std::string make_layer_first_manifest(int pages) {
       << R"("version":2,"rows":256,"cores":4,"page_rows":256,)"
       << R"("max_pages":)" << pages << ","
       << R"("head_pages":"last",)"
+      << (tail_prefill ? R"("tail_prefill":true,)" : "")
       << R"("moe":[{)"
       << R"("pages":)" << pages << R"(,"kernel":"pre_moe_)" << group << R"("}],)"
       << R"("residual":{"dtype":"f32","shape":[)" << group
@@ -221,6 +219,62 @@ static std::string make_layer_first_manifest(int pages) {
     return s.str();
 }
 
+static void check_prefill_policy() {
+    plan p;
+    p.layer_first = true;
+    p.page_rows = 256;
+    p.max_pages = 8;
+    p.moe_tiers = {
+        { 256,  "pre_moe_256",  11.0 },
+        { 1024, "pre_moe_1024", 15.0 },
+        { 2048, "pre_moe_2048", 17.3 },
+    };
+
+    auto groups = [&](int pages) { return plan_prefill_groups(p, pages); };
+    auto shape = [](const std::vector<prefill_group> & g) {
+        std::string s;
+        for (const prefill_group & x : g) s += (s.empty() ? "" : "+") + std::to_string(x.pages);
+        return s;
+    };
+    if (shape(groups(3)) != "3" || p.moe_tiers[(size_t) groups(3)[0].tier].role != "pre_moe_1024") {
+        throw std::runtime_error("three pages did not merge into one 1024-row MoE call");
+    }
+    if (shape(groups(6)) != "6" || p.moe_tiers[(size_t) groups(6)[0].tier].role != "pre_moe_2048") {
+        throw std::runtime_error("six pages did not merge into one 2048-row MoE call");
+    }
+    if (shape(groups(13)) != "8+5" ||
+        p.moe_tiers[(size_t) groups(13)[0].tier].role != "pre_moe_2048" ||
+        p.moe_tiers[(size_t) groups(13)[1].tier].role != "pre_moe_2048") {
+        throw std::runtime_error("thirteen pages did not use two 2048-row MoE calls");
+    }
+    if (shape(groups(17)) != "8+8+1") {
+        throw std::runtime_error("seventeen pages have the wrong minimal MoE split");
+    }
+
+    const std::vector<prefill_run> tail = plan_prefill_runs(p, 3 * 256 + 47);
+    if (tail.size() != 1 || tail[0].pages != 4 || tail[0].rows != 3 * 256 + 47 ||
+        tail[0].valid_last != 47) {
+        throw std::runtime_error("short tail did not stay in its page-sized prefill run");
+    }
+    const std::vector<prefill_run> tail255 = plan_prefill_runs(p, 6 * 256 + 255);
+    if (tail255.size() != 1 || tail255[0].pages != 7 || tail255[0].valid_last != 255) {
+        throw std::runtime_error("255-row tail lost its valid-row count");
+    }
+
+    plan expensive;
+    expensive.layer_first = true;
+    expensive.page_rows = 256;
+    expensive.max_pages = 8;
+    expensive.moe_tiers = {
+        { 256,  "pre_moe_256",  1.0 },
+        { 1024, "pre_moe_1024", 2.0 },
+        { 2048, "pre_moe_2048", 100.0 },
+    };
+    if (shape(plan_prefill_groups(expensive, 13)) != "4+4+4+1") {
+        throw std::runtime_error("manifest cost_ms did not change the MoE split");
+    }
+}
+
 static void check_layer_first(const std::string & text, int pages) {
     const plan p = parse_prefill(text);
     if (!p.layer_first || p.max_pages != pages || p.page_rows != 256) {
@@ -229,8 +283,11 @@ static void check_layer_first(const std::string & text, int pages) {
     if (moe_role_for(p, pages) != "pre_moe_" + std::to_string(pages * 256)) {
         throw std::runtime_error("layer-first MoE role is wrong");
     }
-    if (!moe_role_for(p, pages == 1 ? 4 : 1).empty()) {
-        throw std::runtime_error("unexpected MoE role for an absent tier");
+    if (!moe_role_for(p, pages + 1).empty()) {
+        throw std::runtime_error("unexpected MoE role for a group larger than every tier");
+    }
+    if (pages > 1 && moe_role_for(p, 1).empty()) {
+        throw std::runtime_error("a larger MoE tier did not cover a smaller group");
     }
     const std::vector<group_visit> path = layer_first_path(p, pages);
     const size_t want = (size_t) (48 * pages + 48 + pages + 1);
@@ -310,8 +367,13 @@ int main(int argc, char ** argv) {
     check_layer_first(make_layer_first_manifest(1), 1);
     check_layer_first(make_layer_first_manifest(4), 4);
     check_layer_first(make_layer_first_manifest(16), 16);
+    if (!parse_prefill(make_layer_first_manifest(4, true)).tail_prefill) {
+        throw std::runtime_error("tail_prefill contract was not parsed");
+    }
+    check_prefill_policy();
     std::printf("ok: layer-first 1/4/16 pages: mixer pages in order, then one MoE per layer, "
                 "PLE after layer 0, head on the last page\n");
+    std::printf("ok: capacity MoE tiers: 3->1024, 6->2048, 13->2048+2048, tails keep valid rows\n");
 
     std::printf("ok: prefill and decode each schedule 50 calls, 49 residual swaps, "
                 "36 GDN + 12 QSA state rows\n");
