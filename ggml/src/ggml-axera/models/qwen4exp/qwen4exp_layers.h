@@ -39,6 +39,27 @@ struct moe_tier {
     std::string role;       // pre_moe_256/1024/4096
 };
 
+// The model dimensions shared by every scheduled kernel.  A manifest may
+// carry them in its top-level model_config object; when it does not, the
+// parser derives them from the residual, scratch, state and head descriptors
+// so the older Flash-Next manifests remain valid.
+struct model_config {
+    int                      hidden    = 0;
+    int                      branches  = 0;
+    int                      vocab     = 0;
+    int                      rotary    = 0;
+    int                      index_compress_ratio = 4;
+    int                      ngram_row_elems = 0;  // PLE embedding width per n-gram head
+    int                      ple_vocab = 0;        // PLE n-gram table rows
+    int                      n_layers  = 0;
+    int                      n_gdn     = 0;
+    int                      n_qsa     = 0;
+    std::vector<std::string> layer_types;
+    // Zero-based layer indices before which the PLE call runs.  HF's
+    // ple_layer_ids are one-based, so [2] becomes {1}.
+    std::vector<int>         ple_layers;
+};
+
 struct plan {
     int                                   version = 0;
     bool                                  decode  = false;
@@ -50,6 +71,7 @@ struct plan {
     std::vector<std::string>              residual_buffers;
     std::string                           residual_mid;
     size_t                                residual_bytes = 0;
+    model_config                          model;
 
     // ABI v2 layer-first prefill.  ``page_rows`` is the mixer page (256); the
     // residual ping-pong buffers hold ``max_pages`` contiguous pages so one

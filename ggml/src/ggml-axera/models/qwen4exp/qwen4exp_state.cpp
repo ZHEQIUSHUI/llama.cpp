@@ -1,27 +1,12 @@
 #include "qwen4exp_state.h"
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <stdexcept>
 
 namespace axera {
 namespace qwen4exp_state {
 namespace {
-
-struct layer_count {
-    const char * name;
-    int          layers;
-};
-
-constexpr std::array<layer_count, 6> layer_counts = { {
-    { "qsa_cache", 12 },
-    { "qsa_raw", 12 },
-    { "qsa_pooled", 12 },
-    { "gdn_state", 36 },
-    { "gdn_conv", 36 },
-    { "ple_state", 1 },
-} };
 
 void copy_layers(const extent & e, void * src, void * dst, size_t src_bytes, size_t dst_bytes,
                  bool invalidate_src, const range_ops & ops) {
@@ -54,11 +39,15 @@ void copy_layers(const extent & e, void * src, void * dst, size_t src_bytes, siz
 
 }  // namespace
 
-int layers(const std::string & name) {
-    for (const layer_count & lc : layer_counts) {
-        if (name == lc.name) {
-            return lc.layers;
-        }
+int layers(const std::string & name, const layout & model) {
+    if (name == "qsa_cache" || name == "qsa_raw" || name == "qsa_pooled") {
+        return model.qsa;
+    }
+    if (name == "gdn_state" || name == "gdn_conv") {
+        return model.gdn;
+    }
+    if (name == "ple_state") {
+        return 1;
     }
     return 0;
 }
@@ -119,14 +108,17 @@ std::vector<batch_part> plan_batch(int64_t c0, int rows) {
     return out;
 }
 
-decode_scalars scalars(int64_t c0, int T) {
+decode_scalars scalars(int64_t c0, int T, int index_compress) {
+    if (index_compress <= 0) {
+        throw std::invalid_argument("index_compress must be positive");
+    }
     decode_scalars s;
     s.prefix         = (int32_t) c0;
     s.kv_length      = (int32_t) (c0 + T);
     s.query_count    = (int32_t) T;
     s.cache_location[0] = (int32_t) (c0 / 256);
     s.cache_location[1] = (int32_t) (c0 % 256);
-    s.cos_block_base = (int32_t) (c0 / 4);
+    s.cos_block_base = (int32_t) (c0 / index_compress);
     return s;
 }
 

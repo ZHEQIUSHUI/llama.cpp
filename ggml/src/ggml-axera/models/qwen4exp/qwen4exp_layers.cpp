@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <initializer_list>
 #include <limits>
@@ -139,21 +140,68 @@ kind parse_kind(const std::string & s, size_t at, const char * section, bool dec
     fail(section, "calls[" + std::to_string(at) + "].kernel", "unknown kernel " + s);
 }
 
-std::vector<call> expected_calls() {
+std::vector<call> expected_calls(const model_config & m) {
     std::vector<call> out;
-    out.reserve(50);
-    for (int layer = 0; layer < 48; ++layer) {
-        if (layer == 1) {
-            out.push_back({ kind::ple, -1, -1 });
+    out.reserve((size_t) m.n_layers + m.ple_layers.size() + 1);
+    int gdn = 0, qsa = 0;
+    for (int layer = 0; layer < m.n_layers; ++layer) {
+        for (int ple : m.ple_layers) {
+            if (ple == layer) {
+                out.push_back({ kind::ple, -1, -1 });
+            }
         }
-        const int phase = layer % 4;
-        if (phase == 3) {
-            out.push_back({ kind::qsa, layer, layer / 4 });
+        if (layer >= (int) m.layer_types.size()) {
+            throw std::invalid_argument("model_config.layer_types has fewer entries than n_layers");
+        }
+        const std::string & type = m.layer_types[(size_t) layer];
+        if (type == "full_attention") {
+            out.push_back({ kind::qsa, layer, qsa++ });
+        } else if (type == "linear_attention") {
+            out.push_back({ kind::gdn, layer, gdn++ });
         } else {
-            out.push_back({ kind::gdn, layer, layer - layer / 4 });
+            throw std::invalid_argument("model_config.layer_types[" + std::to_string(layer) +
+                                        "] is neither linear_attention nor full_attention");
         }
     }
+    for (int ple : m.ple_layers) {
+        if (ple >= m.n_layers) {
+            throw std::invalid_argument("model_config.ple_layers has an index outside n_layers");
+        }
+    }
+    if (gdn != m.n_gdn || qsa != m.n_qsa) {
+        throw std::invalid_argument("model_config layer table gives " + std::to_string(gdn) + " GDN / " +
+                                    std::to_string(qsa) + " QSA layers, expected " +
+                                    std::to_string(m.n_gdn) + " / " + std::to_string(m.n_qsa));
+    }
     out.push_back({ kind::head, -1, -1 });
+    return out;
+}
+
+std::vector<std::string> strings(const json & j, const char * key, const char * section, const std::string & where) {
+    if (!j.contains(key) || !j.at(key).is_array() || j.at(key).empty()) {
+        fail(section, where, std::string(key) + " must be a non-empty string array");
+    }
+    std::vector<std::string> out;
+    for (const auto & v : j.at(key)) {
+        if (!v.is_string()) {
+            fail(section, where, std::string(key) + " entries must be strings");
+        }
+        out.push_back(v.get<std::string>());
+    }
+    return out;
+}
+
+std::vector<int> ints(const json & j, const char * key, const char * section, const std::string & where) {
+    if (!j.contains(key) || !j.at(key).is_array()) {
+        fail(section, where, std::string(key) + " must be an integer array");
+    }
+    std::vector<int> out;
+    for (const auto & v : j.at(key)) {
+        if (!v.is_number_integer() || v.get<int64_t>() < 0) {
+            fail(section, where, std::string(key) + " entries must be non-negative integers");
+        }
+        out.push_back((int) v.get<int64_t>());
+    }
     return out;
 }
 
@@ -256,11 +304,6 @@ plan parse_plan(const std::string & manifest_json, bool decode, bool verify = fa
     if (p.residual_dtype != "f32") {
         fail(section, "residual.dtype", "expected f32");
     }
-    const std::vector<int64_t> want_residual = { group_rows, 4, 2560 };
-    if (p.residual_shape != want_residual) {
-        fail(section, "residual.shape", decode ? "expected [1,4,2560]"
-             : p.layer_first ? "expected [page_rows*max_pages,4,2560]" : "expected [256,4,2560]");
-    }
     p.residual_bytes = dtype_bytes(p.residual_dtype);
     for (int64_t d : p.residual_shape) {
         p.residual_bytes *= (size_t) d;
@@ -290,17 +333,6 @@ plan parse_plan(const std::string & manifest_json, bool decode, bool verify = fa
         p.scratch.push_back(std::move(t));
     }
 
-    require_scratch(p, p.residual_mid, "f32", section, { group_rows, 4, 2560 });
-    require_scratch(p, "mixed_attn", "bf16", section, { p.rows, 2560 });
-    require_scratch(p, "injection_attn", "bf16", section, { p.rows, 4 });
-    require_scratch(p, "mixed_ffn", "bf16", section, { group_rows, 2560 });
-    require_scratch(p, "injection_ffn", "bf16", section, { group_rows, 4 });
-    require_scratch(p, "moe_out", "bf16", section, { group_rows, 2560 });
-    require_scratch(p, "head_mixed", "bf16", section, { p.rows, 2560 });
-    if (p.layer_first) {
-        require_scratch(p, "moe_scratch", "bf16", section, { 4, group_rows + 1, 2560 });
-    }
-
     if (!j.contains("calls") || !j.at("calls").is_array()) {
         fail(section, "calls", "must be an array");
     }
@@ -320,7 +352,144 @@ plan parse_plan(const std::string & manifest_json, bool decode, bool verify = fa
         p.calls.push_back(c);
     }
 
-    const std::vector<call> want = expected_calls();
+    // Model dimensions: the manifest's model_config is authoritative when it
+    // is present.  Older Flash-Next manifests carry only kernel descriptors,
+    // so infer the same fields from the residual, head and QSA IO shapes plus
+    // the validated call order.
+    model_config & m = p.model;
+    if (p.residual_shape.size() != 3) {
+        fail(section, "residual.shape", "expected [rows,branches,hidden]");
+    }
+    m.hidden   = (int) p.residual_shape[2];
+    m.branches = (int) p.residual_shape[1];
+    const json * mc = root.contains("model_config") ? &root.at("model_config") : nullptr;
+    if (mc) {
+        if (!mc->is_object()) {
+            fail("model_config", "", "must be an object");
+        }
+        if (mc->contains("hidden"))   m.hidden   = (int) integer(*mc, "hidden", "model_config", "");
+        if (mc->contains("branches")) m.branches = (int) integer(*mc, "branches", "model_config", "");
+        if (mc->contains("vocab"))    m.vocab    = (int) integer(*mc, "vocab", "model_config", "");
+        if (mc->contains("rotary"))   m.rotary   = (int) integer(*mc, "rotary", "model_config", "");
+        if (mc->contains("index_compress_ratio")) {
+            m.index_compress_ratio = (int) integer(*mc, "index_compress_ratio", "model_config", "");
+        }
+        if (mc->contains("n_layers")) m.n_layers = (int) integer(*mc, "n_layers", "model_config", "");
+        if (mc->contains("n_gdn"))    m.n_gdn    = (int) integer(*mc, "n_gdn", "model_config", "");
+        if (mc->contains("n_qsa"))    m.n_qsa    = (int) integer(*mc, "n_qsa", "model_config", "");
+        if (mc->contains("layer_types")) m.layer_types = strings(*mc, "layer_types", "model_config", "");
+        if (mc->contains("ple_layers"))  m.ple_layers  = ints(*mc, "ple_layers", "model_config", "");
+    }
+
+    // Derive the dimensions that were not in model_config from the calls.
+    const int explicit_n_layers = m.n_layers;
+    const int explicit_n_gdn = m.n_gdn;
+    const int explicit_n_qsa = m.n_qsa;
+    const std::vector<int> explicit_ple = m.ple_layers;
+    int max_layer = -1;
+    m.n_gdn = m.n_qsa = 0;
+    std::vector<std::string> call_types;
+    for (size_t i = 0; i < p.calls.size(); ++i) {
+        const call & c = p.calls[i];
+        if (c.kernel == kind::gdn || c.kernel == kind::qsa) {
+            max_layer = std::max(max_layer, c.layer);
+            ++(c.kernel == kind::gdn ? m.n_gdn : m.n_qsa);
+        }
+        if (c.kernel == kind::ple && m.ple_layers.empty()) {
+            for (size_t n = i + 1; n < p.calls.size(); ++n) {
+                if (p.calls[n].layer >= 0) {
+                    m.ple_layers.push_back(p.calls[n].layer);
+                    break;
+                }
+            }
+        }
+    }
+    if (m.n_layers == 0) {
+        m.n_layers = max_layer + 1;
+    } else if (explicit_n_layers && explicit_n_layers != max_layer + 1) {
+        fail(section, "model.n_layers", "is " + std::to_string(explicit_n_layers) +
+                                        ", but the calls reach layer " + std::to_string(max_layer));
+    }
+    if (explicit_n_gdn && explicit_n_gdn != m.n_gdn) {
+        fail(section, "model.n_gdn", "is " + std::to_string(explicit_n_gdn) +
+                                     ", calls have " + std::to_string(m.n_gdn));
+    }
+    if (explicit_n_qsa && explicit_n_qsa != m.n_qsa) {
+        fail(section, "model.n_qsa", "is " + std::to_string(explicit_n_qsa) +
+                                     ", calls have " + std::to_string(m.n_qsa));
+    }
+    if (!explicit_ple.empty() && explicit_ple != m.ple_layers) {
+        fail(section, "model.ple_layers", "do not match the PLE call positions");
+    }
+    if ((int) call_types.size() < m.n_layers) {
+        call_types.assign((size_t) m.n_layers, std::string());
+    }
+    for (const call & c : p.calls) {
+        if (c.kernel == kind::gdn) {
+            call_types[(size_t) c.layer] = "linear_attention";
+        } else if (c.kernel == kind::qsa) {
+            call_types[(size_t) c.layer] = "full_attention";
+        }
+    }
+    if (m.layer_types.empty()) {
+        m.layer_types = call_types;
+    } else {
+        for (int layer = 0; layer < m.n_layers; ++layer) {
+            if (m.layer_types[(size_t) layer] != call_types[(size_t) layer]) {
+                fail(section, "model.layer_types", "layer " + std::to_string(layer) +
+                                                   " disagrees with the call order");
+            }
+        }
+    }
+    if (m.vocab == 0 && root.contains("kernels") && root.at("kernels").is_object()) {
+        const json & kernels = root.at("kernels");
+        const char * head = decode ? (verify ? "ver_head" : "dec_head") : "head";
+        if (kernels.contains(head) && kernels.at(head).is_object() && kernels.at(head).contains("out")) {
+            for (const auto & o : kernels.at(head).at("out")) {
+                if (o.value("name", "") == "logits" && o.contains("shape") && o.at("shape").size() == 2) {
+                    m.vocab = (int) o.at("shape").at(1).get<int64_t>();
+                }
+            }
+        }
+    }
+    if (m.rotary == 0 && root.contains("kernels") && root.at("kernels").is_object()) {
+        const json & kernels = root.at("kernels");
+        const char * qsa = decode ? (verify ? "ver_qsa" : "dec_qsa") : "layer_qsa";
+        if (kernels.contains(qsa) && kernels.at(qsa).is_object() && kernels.at(qsa).contains("in")) {
+            for (const auto & in : kernels.at(qsa).at("in")) {
+                if (in.value("name", "") == "q_cos" && in.contains("shape") && in.at("shape").size() == 2) {
+                    m.rotary = (int) in.at("shape").at(1).get<int64_t>();
+                }
+            }
+        }
+    }
+    if (m.layer_types.size() != (size_t) m.n_layers) {
+        fail(section, "model.layers", "layer_types has " + std::to_string(m.layer_types.size()) +
+                                      " entries, n_layers is " + std::to_string(m.n_layers));
+    }
+    if (m.hidden <= 0 || m.branches <= 0 || m.n_layers <= 0) {
+        fail(section, "model", "hidden/branches/n_layers must all be positive");
+    }
+    if (m.index_compress_ratio <= 0 || m.rotary <= 0) {
+        fail(section, "model", "rotary and index_compress_ratio must both be positive");
+    }
+    const std::vector<int64_t> want_residual = { group_rows, m.branches, m.hidden };
+    if (p.residual_shape != want_residual) {
+        fail(section, "residual.shape", "expected [rows," + std::to_string(m.branches) + "," +
+                                       std::to_string(m.hidden) + "]");
+    }
+    require_scratch(p, p.residual_mid, "f32", section, { group_rows, m.branches, m.hidden });
+    require_scratch(p, "mixed_attn", "bf16", section, { p.rows, m.hidden });
+    require_scratch(p, "injection_attn", "bf16", section, { p.rows, m.branches });
+    require_scratch(p, "mixed_ffn", "bf16", section, { group_rows, m.hidden });
+    require_scratch(p, "injection_ffn", "bf16", section, { group_rows, m.branches });
+    require_scratch(p, "moe_out", "bf16", section, { group_rows, m.hidden });
+    require_scratch(p, "head_mixed", "bf16", section, { p.rows, m.hidden });
+    if (p.layer_first) {
+        require_scratch(p, "moe_scratch", "bf16", section, { m.branches, group_rows + 1, m.hidden });
+    }
+
+    const std::vector<call> want = expected_calls(m);
     if (p.calls.size() != want.size()) {
         fail(section, "calls", "schedule has " + std::to_string(p.calls.size()) + " entries, expected " +
                           std::to_string(want.size()));

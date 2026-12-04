@@ -29,9 +29,13 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr int64_t HIDDEN = 2560;
-constexpr int64_t BRANCHES = 4;
-constexpr int64_t VOCAB = 248320;
+// Dimensions come from the manifest's model_config; the defaults keep the
+// Flash-Next fixtures working when they predate that field.
+int64_t HIDDEN = 2560;
+int64_t BRANCHES = 4;
+int64_t VOCAB = 248320;
+int64_t ROTARY = 32;
+int64_t COMPRESS = 4;
 
 struct io {
     std::string          name;
@@ -150,36 +154,52 @@ void check_declared_bytes(const io & d, const std::string & where) {
     }
 }
 
-std::map<std::string, size_t> parse_bank_index(const std::string & path) {
+struct bank_entry {
+    size_t      off   = 0;
+    size_t      bytes = 0;
+    std::string file;
+};
+
+std::map<std::string, bank_entry> parse_bank_index(const std::string & path) {
     std::ifstream f(path);
     if (!f.good()) fail(path, "cannot read bank index");
     json j;
     f >> j;
     if (!j.contains("banks") || !j.at("banks").is_object()) fail(path, "banks must be an object");
-    std::map<std::string, size_t> out;
-    struct range { size_t off, end; std::string name; };
+    std::map<std::string, bank_entry> out;
+    std::map<std::string, size_t> file_bytes;
+    const std::string default_file = j.value("file", "qwen4exp-banks.bin");
+    if (j.contains("bytes")) file_bytes[default_file] = (size_t) j.at("bytes").get<uint64_t>();
+    if (j.contains("files")) {
+        for (const auto & f : j.at("files")) {
+            file_bytes[f.at("file").get<std::string>()] = (size_t) f.at("bytes").get<uint64_t>();
+        }
+    }
+    struct range { size_t off, end; std::string file, name; };
     std::vector<range> ranges;
-    size_t file_bytes = 0;
-    if (j.contains("bytes")) file_bytes = (size_t) j.at("bytes").get<uint64_t>();
     for (auto it = j.at("banks").begin(); it != j.at("banks").end(); ++it) {
         const json & b = it.value();
         if (!b.contains("off") || !b.contains("bytes")) fail(path, it.key() + " lacks off/bytes");
         const size_t off = (size_t) b.at("off").get<uint64_t>();
         const size_t n = tensor_bytes(b, path + ".banks." + it.key());
+        const std::string file = b.value("file", default_file);
         if (off > SIZE_MAX - n) fail(path, it.key() + " range overflows");
-        if (file_bytes && off + n > file_bytes) fail(path, it.key() + " exceeds bank file");
+        auto fit = file_bytes.find(file);
+        if (fit == file_bytes.end()) fail(path, it.key() + " names unknown file " + file);
+        if (off + n > fit->second) fail(path, it.key() + " exceeds bank file " + file);
         if (j.contains("align")) {
             const size_t align = (size_t) j.at("align").get<uint64_t>();
             if (align && off % align) fail(path, it.key() + " is not aligned");
         }
-        ranges.push_back({off, off + n, it.key()});
-        out[it.key()] = n;
+        ranges.push_back({off, off + n, file, it.key()});
+        out[it.key()] = {off, n, file};
     }
     std::sort(ranges.begin(), ranges.end(), [](const range & a, const range & b) {
-        return a.off < b.off || (a.off == b.off && a.name < b.name);
+        return a.file < b.file || (a.file == b.file &&
+               (a.off < b.off || (a.off == b.off && a.name < b.name)));
     });
     for (size_t i = 1; i < ranges.size(); ++i) {
-        if (ranges[i].off < ranges[i - 1].end) {
+        if (ranges[i].file == ranges[i - 1].file && ranges[i].off < ranges[i - 1].end) {
             fail(path, ranges[i - 1].name + " overlaps " + ranges[i].name);
         }
     }
@@ -274,15 +294,15 @@ size_t dynamic_capacity(const std::map<std::string, size_t> & caps, const std::s
 }
 
 void check_assets(const std::map<std::string, kernel_io> & kernels,
-                  const std::map<std::string, size_t> & banks) {
+                  const std::map<std::string, bank_entry> & banks) {
     size_t checked = 0;
     for (const auto & [role, k] : kernels) {
         for (const io & d : k.in) {
             if (is_state(d.name) || is_dynamic(d.name) || is_layered_io(d.name)) continue;
             auto it = banks.find(d.name);
             if (it == banks.end()) fail(role, "input " + d.name + " is not in the bank index");
-            if (it->second != d.bytes) {
-                fail(role, "bank " + d.name + " is " + std::to_string(it->second) +
+            if (it->second.bytes != d.bytes) {
+                fail(role, "bank " + d.name + " is " + std::to_string(it->second.bytes) +
                            " bytes, kernel wants " + std::to_string(d.bytes));
             }
             ++checked;
@@ -358,8 +378,8 @@ void require_dynamic(const std::map<std::string, size_t> & caps, const std::stri
 
 void check_page_dynamic(const std::map<std::string, size_t> & caps, int64_t context,
                         int64_t page_c0, int total_pages, bool check_rope) {
-    constexpr int rows = 256;
-    constexpr int pooled = (rows + 3) / 4;
+    const int rows = 256;
+    const int pooled = (int) ((rows + COMPRESS - 1) / COMPRESS);
     constexpr size_t scalar = sizeof(int32_t);
     const size_t x_bytes = (size_t) rows * BRANCHES * HIDDEN * sizeof(uint16_t);
     const size_t ple_bytes = (size_t) rows * HIDDEN * sizeof(uint16_t);
@@ -379,10 +399,10 @@ void check_page_dynamic(const std::map<std::string, size_t> & caps, int64_t cont
     }
     require_dynamic(caps, "cache_location", 2 * scalar, where);
 
-    const size_t q_bf16 = (size_t) rows * 32 * sizeof(uint16_t);
-    const size_t q_f32  = (size_t) rows * 32 * sizeof(float);
-    const size_t i_bf16 = (size_t) pooled * 32 * sizeof(uint16_t);
-    const size_t i_f32  = (size_t) pooled * 32 * sizeof(float);
+    const size_t q_bf16 = (size_t) rows * ROTARY * sizeof(uint16_t);
+    const size_t q_f32  = (size_t) rows * ROTARY * sizeof(float);
+    const size_t i_bf16 = (size_t) pooled * ROTARY * sizeof(uint16_t);
+    const size_t i_f32  = (size_t) pooled * ROTARY * sizeof(float);
     const size_t q_cos  = dynamic_capacity(caps, "q_cos");
     const size_t i_cos  = dynamic_capacity(caps, "index_cos");
     if (!(q_cos == q_bf16 || q_cos == q_f32)) {
@@ -571,6 +591,14 @@ void check_manifest(const std::string & path, const std::string & bank_path) {
     if (!root.contains("prefill_layers")) fail(path, "no prefill_layers");
     const plan p = parse_prefill(text);
     if (!p.layer_first) fail(path, "not a layer-first plan");
+    HIDDEN   = p.model.hidden;
+    BRANCHES = p.model.branches;
+    VOCAB    = p.model.vocab;
+    ROTARY   = p.model.rotary;
+    COMPRESS = p.model.index_compress_ratio;
+    if (HIDDEN <= 0 || BRANCHES <= 0 || VOCAB <= 0 || ROTARY <= 0 || COMPRESS <= 0) {
+        fail(path, "model_config is incomplete");
+    }
     if (!root.contains("context") || !root.at("context").is_number_integer()) {
         fail(path, "context must be an integer");
     }

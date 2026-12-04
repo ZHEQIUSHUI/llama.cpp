@@ -35,7 +35,7 @@ static uint8_t byte_of(const std::string & name, int layer, size_t i, int salt) 
 static std::map<std::string, state_buffer> make_states() {
     std::map<std::string, state_buffer> states;
     for (const char * name : { "qsa_cache", "qsa_raw", "qsa_pooled", "gdn_state", "gdn_conv", "ple_state" }) {
-        const int n_layers = layers(name);
+        const int n_layers = layers(name, { 36, 12 });
         if (n_layers <= 0) {
             throw std::runtime_error(std::string("unknown state ") + name);
         }

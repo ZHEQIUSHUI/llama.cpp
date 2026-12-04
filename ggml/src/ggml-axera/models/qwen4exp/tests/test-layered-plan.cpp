@@ -16,6 +16,17 @@
 
 using namespace axera::qwen4exp_layers;
 
+static std::string model_config_json() {
+    std::ostringstream s;
+    s << R"({"hidden":2560,"branches":4,"vocab":248320,"rotary":32,"n_layers":48,"n_gdn":36,"n_qsa":12,"layer_types":[)";
+    for (int layer = 0; layer < 48; ++layer) {
+        if (layer) s << ",";
+        s << R"(")" << (layer % 4 == 3 ? "full_attention" : "linear_attention") << R"(")";
+    }
+    s << R"(],"ple_layers":[1]})";
+    return s.str();
+}
+
 static std::string make_manifest(bool decode, bool complete = true, int bad_qsa = -1,
                                  bool bad_scratch = false) {
     const char * section = decode ? "decode_layers" : "prefill_layers";
@@ -50,7 +61,7 @@ static std::string make_manifest(bool decode, bool complete = true, int bad_qsa 
     }
     calls.push_back(std::string(R"({"kernel":")") + head + R"("})");
 
-    s << R"({"kernels":{")" << gdn << R"(":{},")" << qsa << R"(":{},")" << ple << R"(":{},")"
+    s << R"({"model_config":)" << model_config_json() << R"(,"kernels":{")" << gdn << R"(":{},")" << qsa << R"(":{},")" << ple << R"(":{},")"
       << head << R"(":{}},")" << section << R"(":{)"
       << R"("version":1,"rows":)" << rows << R"(,"cores":4,)"
       << R"("residual":{"dtype":"f32","shape":[)" << rows
@@ -165,7 +176,7 @@ static std::string make_layer_first_manifest(int pages) {
     auto role = [&](const char * name, const std::string & body) {
         s << R"(")" << name << R"(":{)" << body << "},";
     };
-    s << R"({"kernels":{)";
+    s << R"({"model_config":)" << model_config_json() << R"(,"kernels":{)";
     for (const char * name : { "pre_gdn", "pre_qsa", "pre_moe_256", "pre_moe_1024",
                                "pre_moe_4096", "layer_gdn", "layer_qsa", "ple", "head" }) {
         s << R"(")" << name << R"(":{},)";

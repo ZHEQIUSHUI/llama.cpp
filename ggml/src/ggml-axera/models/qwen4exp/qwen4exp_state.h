@@ -27,8 +27,14 @@ struct range_ops {
     std::function<void(void *, size_t)> flush;
 };
 
+// The GDN/QSA layer counts of one model.  The PLE state is always one row.
+struct layout {
+    int gdn = 0;
+    int qsa = 0;
+};
+
 // The number of layer rows in one state tensor; 0 for an unknown name.
-int layers(const std::string & name);
+int layers(const std::string & name, const layout & model);
 
 // memset to zero followed by a cache flush.
 void reset(void * p, size_t bytes, const range_ops & ops);
@@ -71,8 +77,10 @@ struct decode_scalars {
     int32_t cos_block_base = 0;
 };
 
-// The scalar decode inputs for a batch of T cells at c0.
-decode_scalars scalars(int64_t c0, int T);
+// The scalar decode inputs for a batch of T cells at c0.  The indexer's
+// compressed cache block holds ``index_compress`` cells (4 for both Qwen4
+// sizes).
+decode_scalars scalars(int64_t c0, int T, int index_compress = 4);
 
 // GDN's prior-state scale: a fresh prefill page does not read an old state.
 float state_active(int64_t c0);
