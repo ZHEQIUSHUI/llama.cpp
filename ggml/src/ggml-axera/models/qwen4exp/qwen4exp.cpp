@@ -373,8 +373,8 @@ class qwen4exp final : public model {
     void gather_ngram(const int32_t * tokens, int T, int64_t c0);
     void gather_token_rows(const int32_t * tokens, int T);
     void gather_embd_rows(const ggml_tensor * embd, int T);
-    void gather_mixed_rows(const ggml_tensor * embd, const int32_t * tokens, int T,
-                           std::vector<int32_t> & real_tokens);
+    void gather_mixed_rows(const ggml_tensor * embd, const ggml_tensor * slots,
+                           const ggml_tensor * token_ids, int T, std::vector<int32_t> & real_tokens);
     int32_t pos_at(int64_t cell, int axis, const int32_t * batch_pos4, int64_t batch_c0, int batch_T) const;
     void fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_t * positions = nullptr,
                    const int32_t * pos4 = nullptr, bool mrope = false, bool verify = false,
@@ -1880,7 +1880,8 @@ void qwen4exp::gather_embd_rows(const ggml_tensor * embd, int T) {
     });
 }
 
-void qwen4exp::gather_mixed_rows(const ggml_tensor * embd, const int32_t * tokens, int T,
+void qwen4exp::gather_mixed_rows(const ggml_tensor * embd, const ggml_tensor * slots,
+                                 const ggml_tensor * token_ids, int T,
                                  std::vector<int32_t> & real_tokens) {
     axera_timer timer("qwen4exp host_gather_mixed_rows");
     if (embd->type != GGML_TYPE_F32 || embd->ne[0] != hidden || embd->ne[1] != T || !ggml_is_contiguous(embd)) {
@@ -1888,11 +1889,33 @@ void qwen4exp::gather_mixed_rows(const ggml_tensor * embd, const int32_t * token
                    ggml_type_name(embd->type), (long long) embd->ne[0], (long long) embd->ne[1],
                    ggml_is_contiguous(embd) ? "" : " non-contiguous", hidden, T);
     }
+    // The sanitized mixed batch stores token 0 on every embedding row (a valid
+    // id), so inp_tokens cannot tell an image row from text.  inp_mixed_slots
+    // and inp_mixed_tokens are the graph's exact token-row list: every other
+    // row is an embedding row.
+    if (!slots || !token_ids || slots->type != GGML_TYPE_I64 || token_ids->type != GGML_TYPE_I32 ||
+        slots->ne[0] != token_ids->ne[0] || slots->ne[0] > T) {
+        GGML_ABORT("axera qwen4exp: mixed batch has bad slots/token ids (%s [%lld], %s [%lld]) for %d rows\n",
+                   slots ? ggml_type_name(slots->type) : "none", slots ? (long long) slots->ne[0] : -1,
+                   token_ids ? ggml_type_name(token_ids->type) : "none",
+                   token_ids ? (long long) token_ids->ne[0] : -1, T);
+    }
+    std::vector<int32_t> row_token((size_t) T, -1);  // -1: embedding row
+    const int64_t * slot_data = (const int64_t *) slots->data;
+    const int32_t * id_data   = (const int32_t *) token_ids->data;
+    for (int64_t j = 0; j < slots->ne[0]; ++j) {
+        const int64_t r = slot_data[j];
+        if (r < 0 || r >= T) {
+            GGML_ABORT("axera qwen4exp: mixed token row %lld points at %lld of %d\n",
+                       (long long) j, (long long) r, T);
+        }
+        row_token[(size_t) r] = id_data[j];
+    }
     real_tokens.resize((size_t) T);
     xb.resize((size_t) T * branches * hidden);
     const float * src = (const float *) embd->data;
     axera_host_pool().run(T, [&](int64_t r) {
-        const int32_t id = tokens[r];
+        const int32_t id = row_token[(size_t) r];
         std::vector<ggml_bf16_t> row((size_t) hidden);
         if (id >= 0) {
             if (id >= tok_table->ne[1]) {
@@ -2519,7 +2542,12 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         if (!mixed_embd) {
             GGML_ABORT("axera qwen4exp: mixed batch has no inp_mixed_embd\n");
         }
-        gather_mixed_rows(mixed_embd, text_tokens, T, image_tokens);
+        ggml_tensor * mixed_slots = names.find("inp_mixed_slots");
+        ggml_tensor * mixed_ids   = names.find("inp_mixed_tokens");
+        if (!mixed_slots || !mixed_ids) {
+            GGML_ABORT("axera qwen4exp: mixed batch has no inp_mixed_slots/inp_mixed_tokens\n");
+        }
+        gather_mixed_rows(mixed_embd, mixed_slots, mixed_ids, T, image_tokens);
         tokens = image_tokens.data();
     } else {
         gather_token_rows(tokens, T);
