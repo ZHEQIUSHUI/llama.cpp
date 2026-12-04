@@ -330,36 +330,69 @@ void qwen4exp::load_weights() {
     }
     nlohmann::json j;
     f >> j;
-    const std::string bpath = asset_path(man, j.at("file").get<std::string>().c_str());
-    const int fd = open(bpath.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        GGML_ABORT("axera qwen4exp: cannot open bank file %s: %s\n", bpath.c_str(), strerror(errno));
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || (uint64_t) st.st_size != j.at("bytes").get<uint64_t>()) {
-        GGML_ABORT("axera qwen4exp: bank file %s size %lld, index %llu\n", bpath.c_str(), (long long) st.st_size,
-                   (unsigned long long) j.at("bytes").get<uint64_t>());
-    }
+    const std::string default_file = j.at("file").get<std::string>();
+    struct bank_file {
+        std::string path;
+        int         fd   = -1;
+        size_t      size = 0;
+        ~bank_file() {
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+    };
+    std::map<std::string, bank_file> files;
+    auto get_file = [&](const std::string & name) -> bank_file & {
+        auto [it, inserted] = files.emplace(name, bank_file{});
+        if (!inserted) {
+            return it->second;
+        }
+        it->second.path = asset_path(man, name.c_str());
+        it->second.fd = open(it->second.path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (it->second.fd < 0) {
+            GGML_ABORT("axera qwen4exp: cannot open bank file %s: %s\n", it->second.path.c_str(),
+                       strerror(errno));
+        }
+        struct stat st;
+        if (fstat(it->second.fd, &st) != 0 || st.st_size <= 0) {
+            GGML_ABORT("axera qwen4exp: cannot stat bank file %s: %s\n", it->second.path.c_str(),
+                       strerror(errno));
+        }
+        it->second.size = (size_t) st.st_size;
+        if (name == default_file && it->second.size != j.at("bytes").get<size_t>()) {
+            GGML_ABORT("axera qwen4exp: bank file %s size %zu, index %zu\n", it->second.path.c_str(),
+                       it->second.size, j.at("bytes").get<size_t>());
+        }
+        return it->second;
+    };
     size_t total = 0;
     for (auto it = j.at("banks").begin(); it != j.at("banks").end(); ++it) {
         total += it.value().at("bytes").get<size_t>();
     }
-    GGML_LOG_INFO("axera qwen4exp: loading %zu weight banks, %.3f GiB from %s\n", (size_t) j.at("banks").size(),
-                  total / 1073741824.0, bpath.c_str());
+    GGML_LOG_INFO("axera qwen4exp: loading %zu weight banks, %.3f GiB (default %s)\n",
+                  (size_t) j.at("banks").size(), total / 1073741824.0, default_file.c_str());
     std::vector<char> buf(64u << 20);
     size_t done = 0, last_log = 0;
     const int64_t t0 = ggml_time_us();
     for (auto it = j.at("banks").begin(); it != j.at("banks").end(); ++it) {
         const std::string name = it.key();
+        const std::string file = it.value().value("file", default_file);
         const uint64_t off = it.value().at("off").get<uint64_t>();
         const size_t   n   = it.value().at("bytes").get<size_t>();
+        bank_file &     bf  = get_file(file);
+        if (off > bf.size || n > bf.size - off) {
+            GGML_ABORT("axera qwen4exp: bank %s range [%llu,%llu) exceeds %s (%zu bytes)\n",
+                       name.c_str(), (unsigned long long) off,
+                       (unsigned long long) (off + n), bf.path.c_str(), bf.size);
+        }
         axera_cmm      c   = axera_cmm_alloc_raw(n);
         size_t         p   = 0;
         while (p < n) {
             const size_t k = std::min(n - p, buf.size());
             size_t       got = 0;
             while (got < k) {
-                ssize_t r = pread(fd, (char *) c->vir + p + got, k - got, (off_t) (off + p + got));
+                ssize_t r = pread(bf.fd, (char *) c->vir + p + got, k - got,
+                                  (off_t) (off + p + got));
                 if (r < 0 && errno == EINTR) {
                     continue;
                 }
@@ -382,11 +415,10 @@ void qwen4exp::load_weights() {
                               total / 1073741824.0, (ggml_time_us() - t0) / 1e6);
             }
         }
-        posix_fadvise(fd, (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
+        posix_fadvise(bf.fd, (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
         weights[name] = std::move(c);
         weight_bytes[name] = n;
     }
-    close(fd);
     GGML_LOG_INFO("axera qwen4exp: weight banks loaded in %.1f s\n", (ggml_time_us() - t0) / 1e6);
 }
 
@@ -840,6 +872,26 @@ void qwen4exp::init_layered_group(const qwen4exp_layers::plan & p, layered_runti
                   p.max_pages, group_res / 1048576.0, scratch_total / 1048576.0, logits / 1048576.0);
 }
 
+// Optional GGML_AXERA_Q4E_DUMP_LAYERS="0,1,2" restricts the per-call mixer
+// dumps (res_in / res_mid / 4 HC auxiliaries) to the listed layers so a board
+// dump stays small; defaults to layers 0..2.  res_out/ple/head always dump.
+static bool dump_layer_selected(int layer) {
+    static const std::set<int> sel = [] {
+        std::set<int> s;
+        const char * e = std::getenv("GGML_AXERA_Q4E_DUMP_LAYERS");
+        const std::string spec = (e && *e) ? e : "0,1,2,3";
+        std::stringstream ss(spec);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (!tok.empty()) {
+                s.insert(std::atoi(tok.c_str()));
+            }
+        }
+        return s;
+    }();
+    return sel.count(layer) != 0;
+}
+
 void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
                                       const qwen4exp_layers::group_visit & v, int pages) {
     std::string role;
@@ -935,14 +987,18 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
         // still pending in the shared MoE batch buffer.
         auto zero_aux = [&](const char * name, size_t off, size_t bytes) {
             const axera_cmm & c = rt.scratch.at(name);
+            if (off > c->size || bytes > c->size - off) {
+                GGML_ABORT("axera qwen4exp: zero %s range [%zu,%zu) exceeds %zu bytes\n", name, off,
+                           off + bytes, c->size);
+            }
             uint8_t * p = (uint8_t *) c->vir + off;
             std::memset(p, 0, bytes);
             flush_range(c, p, bytes);
         };
         zero_aux("mixed_attn", 0, page_ffn);
         zero_aux("injection_attn", 0, page_inj);
-        zero_aux("mixed_ffn", poff, page_ffn);
-        zero_aux("injection_ffn", poff, page_inj);
+        zero_aux("mixed_ffn", (size_t) v.page * page_ffn, page_ffn);
+        zero_aux("injection_ffn", (size_t) v.page * page_inj, page_inj);
     }
 
     axera_timer timer(v.moe ? "qwen4exp pre_moe" : "qwen4exp pre_mixer");
@@ -980,6 +1036,34 @@ void qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_r
                 }();
                 std::snprintf(path, sizeof(path), "%s/head_logits_page%02d.f32", dump_dir, v.page);
                 dump_cmm_range(rt.logits, 0, (size_t) rows * VOCAB * sizeof(float), path);
+            } else if ((v.step->kernel == qwen4exp_layers::kind::gdn ||
+                        v.step->kernel == qwen4exp_layers::kind::qsa) &&
+                       dump_layer_selected(v.step->layer)) {
+                // Layer-first mixer call.  Dump the residual actually fed in,
+                // the residual-after-mixer that becomes the trailing MoE input,
+                // and the four HC auxiliaries so a board dump can be compared
+                // call-by-call with the CPU reference to find the first bad
+                // launch (mixer vs pre_moe).
+                const int layer = v.step->layer;
+                std::snprintf(path, sizeof(path), "%s/mixer_res_in_layer%02d_page%02d.bin",
+                              dump_dir, layer, v.page);
+                dump_cmm_range(rt.res[v.res_in], poff, page_res, path);
+                std::snprintf(path, sizeof(path), "%s/mixer_res_mid_layer%02d_page%02d.bin",
+                              dump_dir, layer, v.page);
+                dump_cmm_range(rt.scratch.at("res_mid"), poff, page_res, path);
+                std::snprintf(path, sizeof(path), "%s/mixer_mixed_attn_layer%02d_page%02d.bin",
+                              dump_dir, layer, v.page);
+                dump_cmm_range(rt.scratch.at("mixed_attn"), 0, page_ffn, path);
+                std::snprintf(path, sizeof(path), "%s/mixer_injection_attn_layer%02d_page%02d.bin",
+                              dump_dir, layer, v.page);
+                dump_cmm_range(rt.scratch.at("injection_attn"), 0, page_inj, path);
+                std::snprintf(path, sizeof(path), "%s/mixer_mixed_ffn_layer%02d_page%02d.bin",
+                              dump_dir, layer, v.page);
+                dump_cmm_range(rt.scratch.at("mixed_ffn"), (size_t) v.page * page_ffn, page_ffn, path);
+                std::snprintf(path, sizeof(path), "%s/mixer_injection_ffn_layer%02d_page%02d.bin",
+                              dump_dir, layer, v.page);
+                dump_cmm_range(rt.scratch.at("injection_ffn"), (size_t) v.page * page_inj, page_inj,
+                               path);
             }
         }
     }
