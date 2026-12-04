@@ -139,10 +139,13 @@ struct adapter_row {
 constexpr adapter_row adapters[] = {
     { "qwen38_27b",     make_qwen38,         make_qwen35_vit_full,      true,  true,  true,  true  },
     { "qwen4exp",       make_qwen4exp,       nullptr,                   true,  true,  false, true  },
-    // Qwen4's two GGUF model_type spellings share this adapter.  qwen4_exp is
-    // the Flash-Next name; qwen4_moe is the 35B-A3B text tower.
+    // Qwen4's GGUF model_type spellings share this adapter.  qwen4_exp is the
+    // Flash-Next name; qwen4_moe is the 35B-A3B text tower.  The HF text
+    // config uses the *_text spellings, so accept those too.
     { "qwen4_exp",      make_qwen4exp,       nullptr,                   true,  true,  false, true  },
+    { "qwen4_exp_text", make_qwen4exp,       nullptr,                   true,  true,  false, true  },
     { "qwen4_moe",      make_qwen4exp,       nullptr,                   true,  true,  false, true  },
+    { "qwen4_moe_text", make_qwen4exp,       nullptr,                   true,  true,  false, true  },
     { "qwen35_whole",   make_qwen35_whole,   make_qwen35_vit_full,      true,  false, false, true  },
     // the Qwen3.5-0.8B design with the head merged into its kernels
     { "minicpm_ocr",    make_qwen35_whole,   make_minicpm_ocr_vit_full, false, false, false, false },

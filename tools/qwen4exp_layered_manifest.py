@@ -49,15 +49,82 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ple-vocab", type=int, help="PLE table rows (per_layer_token_embd ne[1])")
     ap.add_argument("--gguf-metadata", type=Path,
                     help="read PLE row width/vocab from this GGUF instead of guessing")
+    ap.add_argument("--io-json", type=Path,
+                    help="merge real kernel IO (a directory of <role>.json, or one role->object JSON) "
+                         "over the geometry descriptors; bytes must agree")
     return ap.parse_args()
 
 
+DTYPE_CODES = {
+    "float32": 3, "f32": 3,
+    "int32": 6, "i32": 6,
+    "float8_e8m0fnu": 8, "e8m0": 8,
+    "bfloat16": 9, "bf16": 9,
+    "float8_e4m3fn": 11, "fp8": 11,
+    "float4_e2m1fn_x2": 15, "fp4": 15,
+}
+
+
+def load_io_overrides(path: Path) -> dict:
+    if path.is_dir():
+        out = {}
+        for p in sorted(path.glob("*.json")):
+            out[p.stem] = json.loads(p.read_text())
+        return out
+    obj = json.loads(path.read_text())
+    if not isinstance(obj, dict):
+        raise SystemExit(f"{path}: expected a role -> IO object mapping")
+    return obj
+
+
+def normalize_real_io(role: str, real: dict) -> dict:
+    out = {}
+    for side, keys in (("in", ("inputs", "in")), ("out", ("outputs", "out"))):
+        seq = next((real[k] for k in keys if isinstance(real.get(k), list)), None)
+        if seq is None:
+            continue
+        descs = []
+        for d in seq:
+            dtype = d.get("dtype")
+            if isinstance(dtype, str):
+                if dtype not in DTYPE_CODES:
+                    raise SystemExit(f"{role}.{side}.{d.get('name')}: unknown dtype {dtype}")
+                dtype = DTYPE_CODES[dtype]
+            descs.append({
+                "name": d["name"],
+                "dtype": dtype,
+                "shape": [int(x) for x in d["shape"]],
+                "bytes": int(d["bytes"]),
+            })
+        out[side] = descs
+    return out
+
+
+def merge_real_io(role: str, desc: dict, real: dict) -> None:
+    normalized = normalize_real_io(role, real)
+    for side in ("in", "out"):
+        if side not in normalized:
+            continue
+        by_name = {d["name"]: d for d in desc[side]}
+        for rd in normalized[side]:
+            old = by_name.get(rd["name"])
+            if old is None:
+                raise SystemExit(f"{role}.{side}.{rd['name']}: real IO name is not in the geometry/ABI")
+            if old["bytes"] != rd["bytes"]:
+                raise SystemExit(f"{role}.{side}.{rd['name']}: real {rd['bytes']} B != geometry "
+                                 f"{old['bytes']} B")
+            old["dtype"] = rd["dtype"]
+            old["shape"] = rd["shape"]
+
+
 def add_role(kernels: dict, g: geo.Geometry, role: str, kernels_dir: Path,
-             allow_missing: bool) -> dict:
+             allow_missing: bool, io_overrides: dict) -> dict:
     desc = g.role(role)
     path = kernels_dir / desc["file"]
     if not allow_missing and not path.exists():
         raise SystemExit(f"missing compiled kernel {path}")
+    if role in io_overrides:
+        merge_real_io(role, desc, io_overrides[role])
     kernels[role] = desc
     return desc
 
@@ -103,6 +170,7 @@ def main() -> None:
         g.qsa_raw = [1, 2 * g.context + 4, g.idx_dim]
     if args.layer_first_pages not in (1, 4, 8, 16):
         raise SystemExit("--layer-first-pages must be 1, 4, 8 or 16")
+    io_overrides = load_io_overrides(args.io_json) if args.io_json else {}
 
     out = {
         "format": 1,
@@ -122,13 +190,13 @@ def main() -> None:
     }
 
     for role in PREFILL_ROLES:
-        add_role(out["kernels"], g, role, args.kernels_dir, args.allow_missing)
+        add_role(out["kernels"], g, role, args.kernels_dir, args.allow_missing, io_overrides)
     if not args.no_decode:
         for role in DECODE_ROLES:
-            add_role(out["kernels"], g, role, args.kernels_dir, args.allow_missing)
+            add_role(out["kernels"], g, role, args.kernels_dir, args.allow_missing, io_overrides)
     if args.verify:
         for role in VERIFY_ROLES:
-            add_role(out["kernels"], g, role, args.kernels_dir, args.allow_missing)
+            add_role(out["kernels"], g, role, args.kernels_dir, args.allow_missing, io_overrides)
 
     pages = args.layer_first_pages
     out["prefill_layers"] = g.section("prefill", max_pages=pages, head_pages=args.head_pages)
@@ -141,10 +209,10 @@ def main() -> None:
             raise SystemExit("no pre_moe_*.axmodel tiers exist")
         out["prefill_layers"]["moe"] = tiers
         for t in tiers:
-            add_role(out["kernels"], g, t["kernel"], args.kernels_dir, args.allow_missing)
+            add_role(out["kernels"], g, t["kernel"], args.kernels_dir, args.allow_missing, io_overrides)
     else:
         for t in out["prefill_layers"]["moe"]:
-            add_role(out["kernels"], g, t["kernel"], args.kernels_dir, True)
+            add_role(out["kernels"], g, t["kernel"], args.kernels_dir, True, io_overrides)
 
     if not args.no_decode:
         out["decode_layers"] = g.section("decode")
