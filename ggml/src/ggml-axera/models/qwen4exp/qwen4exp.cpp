@@ -3520,12 +3520,17 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         const bool has_short_tail = after_prefix > 0 && after_prefix % PAGE != 0;
         // GGML_AXERA_Q4E_PREFILL_LAYERS is an old pre-r15 name with no reader;
         // leaving it unset is the board-validated one-layer-per-call schedule.
-        // Tail prefill is opt-in for release runs: the board-validated path
-        // sends the short tail through decode.  The manifest's tail_prefill
-        // still has to be true before =1 is accepted below.
+        // Unset means "follow the manifest": a package that ships tail-capable
+        // GDN/QSA/PLE kernels and sets prefill_layers.tail_prefill=true gets
+        // tail prefill by default.  =0 forces the old tail-through-decode
+        // path; =1 requires the manifest to advertise support (aborts below
+        // otherwise).
         const char * tail_env = std::getenv("GGML_AXERA_Q4E_TAIL_PREFILL");
-        const bool tail_prefill = tail_env && *tail_env && std::atoi(tail_env) != 0;
-        if (has_short_tail && tail_prefill) {
+        const bool tail_env_set = tail_env && *tail_env;
+        const bool tail_prefill = tail_env_set
+            ? (std::atoi(tail_env) != 0)
+            : layered_plan.tail_prefill;
+        if (tail_prefill) {
             if (!layered_plan.layer_first) {
                 GGML_ABORT("axera qwen4exp: GGML_AXERA_Q4E_TAIL_PREFILL requires layer-first prefill; "
                            "the manifest has prefill_layers v1\n");
@@ -3681,7 +3686,8 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         }
         if (prof_tail_decode_ms > 0.0) {
             std::fprintf(stderr,
-                         "qwen4exp summary: tail decode %.1f ms (GGML_AXERA_Q4E_TAIL_PREFILL is off)\n",
+                         "qwen4exp summary: tail decode %.1f ms (tail_prefill is off: manifest "
+                         "tail_prefill=false or GGML_AXERA_Q4E_TAIL_PREFILL=0)\n",
                          prof_tail_decode_ms);
         }
         std::fprintf(stderr, "qwen4exp summary: kernel-out %.1f ms\n",
