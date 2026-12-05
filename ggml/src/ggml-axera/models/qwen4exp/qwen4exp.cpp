@@ -358,6 +358,7 @@ class qwen4exp final : public model {
     bool                 dump_first_group = true;
     bool                 dump_group = false;
     int                  dump_pages = 0;
+    std::string          dump_suffix;
 
     void init(const std::map<std::string, ggml_tensor *> & t);
     void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen, bool verify = false);
@@ -1289,19 +1290,21 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
             char path[1024];
             if (v.moe) {
                 for (int page = 0; page < dump_pages; ++page) {
-                    std::snprintf(path, sizeof(path), "%s/res_out_layer%02d_page%02d.bin", dump_dir,
-                                  v.layer, page);
+                    std::snprintf(path, sizeof(path), "%s/res_out_layer%02d_page%02d%s.bin", dump_dir,
+                                  v.layer, page, dump_suffix.c_str());
                     dump_cmm_range(rt.res[v.res_out], (size_t) page * page_res, page_res, path);
                 }
             } else if (v.step->kernel == qwen4exp_layers::kind::ple) {
-                std::snprintf(path, sizeof(path), "%s/res_out_ple_page%02d.bin", dump_dir, v.page);
+                std::snprintf(path, sizeof(path), "%s/res_out_ple_page%02d%s.bin", dump_dir, v.page,
+                              dump_suffix.c_str());
                 dump_cmm_range(rt.res[v.res_out], poff, page_res, path);
             } else if (v.step->kernel == qwen4exp_layers::kind::head) {
                 static const int rows = [] {
                     const char * e = std::getenv("GGML_AXERA_Q4E_DUMP_ROWS");
                     return e ? std::max(1, std::min(PAGE, std::atoi(e))) : 8;
                 }();
-                std::snprintf(path, sizeof(path), "%s/head_logits_page%02d.f32", dump_dir, v.page);
+                std::snprintf(path, sizeof(path), "%s/head_logits_page%02d%s.f32", dump_dir, v.page,
+                              dump_suffix.c_str());
                 dump_cmm_range(rt.logits, 0, (size_t) rows * vocab * sizeof(float), path);
             } else if ((v.step->kernel == qwen4exp_layers::kind::gdn ||
                         v.step->kernel == qwen4exp_layers::kind::qsa) &&
@@ -1312,23 +1315,23 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
                 // call-by-call with the CPU reference to find the first bad
                 // launch (mixer vs pre_moe).
                 const int layer = v.step->layer;
-                std::snprintf(path, sizeof(path), "%s/mixer_res_in_layer%02d_page%02d.bin",
-                              dump_dir, layer, v.page);
+                std::snprintf(path, sizeof(path), "%s/mixer_res_in_layer%02d_page%02d%s.bin",
+                              dump_dir, layer, v.page, dump_suffix.c_str());
                 dump_cmm_range(rt.res[v.res_in], poff, page_res, path);
-                std::snprintf(path, sizeof(path), "%s/mixer_res_mid_layer%02d_page%02d.bin",
-                              dump_dir, layer, v.page);
+                std::snprintf(path, sizeof(path), "%s/mixer_res_mid_layer%02d_page%02d%s.bin",
+                              dump_dir, layer, v.page, dump_suffix.c_str());
                 dump_cmm_range(rt.scratch.at("res_mid"), poff, page_res, path);
-                std::snprintf(path, sizeof(path), "%s/mixer_mixed_attn_layer%02d_page%02d.bin",
-                              dump_dir, layer, v.page);
+                std::snprintf(path, sizeof(path), "%s/mixer_mixed_attn_layer%02d_page%02d%s.bin",
+                              dump_dir, layer, v.page, dump_suffix.c_str());
                 dump_cmm_range(rt.scratch.at("mixed_attn"), 0, page_ffn, path);
-                std::snprintf(path, sizeof(path), "%s/mixer_injection_attn_layer%02d_page%02d.bin",
-                              dump_dir, layer, v.page);
+                std::snprintf(path, sizeof(path), "%s/mixer_injection_attn_layer%02d_page%02d%s.bin",
+                              dump_dir, layer, v.page, dump_suffix.c_str());
                 dump_cmm_range(rt.scratch.at("injection_attn"), 0, page_inj, path);
-                std::snprintf(path, sizeof(path), "%s/mixer_mixed_ffn_layer%02d_page%02d.bin",
-                              dump_dir, layer, v.page);
+                std::snprintf(path, sizeof(path), "%s/mixer_mixed_ffn_layer%02d_page%02d%s.bin",
+                              dump_dir, layer, v.page, dump_suffix.c_str());
                 dump_cmm_range(rt.scratch.at("mixed_ffn"), (size_t) v.page * page_ffn, page_ffn, path);
-                std::snprintf(path, sizeof(path), "%s/mixer_injection_ffn_layer%02d_page%02d.bin",
-                              dump_dir, layer, v.page);
+                std::snprintf(path, sizeof(path), "%s/mixer_injection_ffn_layer%02d_page%02d%s.bin",
+                              dump_dir, layer, v.page, dump_suffix.c_str());
                 dump_cmm_range(rt.scratch.at("injection_ffn"), (size_t) v.page * page_inj, page_inj,
                                path);
             }
@@ -1479,6 +1482,43 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             GGML_ABORT("axera qwen4exp: %s\n", err.what());
         }
 
+        // P1: when one llama ubatch contains several 256-row pages, the
+        // board-validated `-ub 256` schedule runs every layer of page p before
+        // touching page p+1.  Keep layer-first as the default only if the
+        // caller explicitly opts out.  Splitting here reuses the same kernel
+        // sequence per page and lets the per-page MoE tier (and its
+        // allowed_rows contract) match the one-page invocation exactly.
+        const char * serial_env = std::getenv("GGML_AXERA_Q4E_PAGE_SERIAL");
+        const bool page_serial = !serial_env || std::atoi(serial_env) != 0;
+        if (page_serial) {
+            std::vector<qwen4exp_layers::prefill_run> per_page;
+            per_page.reserve((size_t) T / PREFILL_ROWS + 1);
+            for (const qwen4exp_layers::prefill_run & run : runs) {
+                for (int i = 0; i < run.pages; ++i) {
+                    const int valid = i == run.pages - 1 ? run.valid_last : PREFILL_ROWS;
+                    qwen4exp_layers::prefill_run r;
+                    r.first_page = run.first_page + i;
+                    r.pages      = 1;
+                    r.rows       = valid;
+                    r.valid_last = valid;
+                    r.tier       = run.tier;
+                    try {
+                        const std::vector<qwen4exp_layers::prefill_run> one =
+                            qwen4exp_layers::plan_prefill_runs(layered_plan, valid);
+                        if (one.size() == 1) {
+                            r.tier = one.front().tier;
+                        }
+                    } catch (const std::invalid_argument &) {
+                        // A partial tail page can fail an exact allowed_rows
+                        // contract on its own.  Keep the group tier for it; the
+                        // final page still carries valid_tokens=valid.
+                    }
+                    per_page.push_back(r);
+                }
+            }
+            runs.swap(per_page);
+        }
+
         auto set_map_i32 = [&](std::map<std::string, axera_cmm> & m, const char * name, int32_t v) {
             auto it = m.find(name);
             if (it != m.end()) {
@@ -1551,9 +1591,18 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             zero_rows("injection_ffn", (size_t) branches * sizeof(ggml_bf16_t), run.rows, tier.rows);
             zero_rows("moe_out", (size_t) hidden * sizeof(ggml_bf16_t), run.rows, tier.rows);
 
-            if (dump_dir && *dump_dir && dump_first_group && run.first_page == 0) {
+            const char * dump_all_env = std::getenv("GGML_AXERA_Q4E_DUMP_ALL");
+            const bool dump_all = dump_all_env && std::atoi(dump_all_env) != 0;
+            dump_suffix.clear();
+            if (dump_dir && *dump_dir && (dump_all || (dump_first_group && run.first_page == 0))) {
                 dump_group = true;
                 dump_pages = chunk;
+                if (dump_all) {
+                    char suffix[32];
+                    std::snprintf(suffix, sizeof(suffix), "_c%04lld",
+                                  (long long) (c0 + (int64_t) run.first_page * PREFILL_ROWS));
+                    dump_suffix = suffix;
+                }
             }
 
             for (int page = 0; page < chunk; ++page) {
@@ -2713,10 +2762,17 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         }
         graph_to_out[out_rows[r]] = r;
     }
-    if (const char * dump_dir = std::getenv("GGML_AXERA_Q4E_DUMP"); dump_dir && *dump_dir && c0 == 0) {
-        mkdir(dump_dir, 0777);
+    const char * dump_dir_env = std::getenv("GGML_AXERA_Q4E_DUMP");
+    const char * dump_all_env = std::getenv("GGML_AXERA_Q4E_DUMP_ALL");
+    const bool dump_all = dump_all_env && std::atoi(dump_all_env) != 0;
+    if (dump_dir_env && *dump_dir_env && (dump_all || c0 == 0)) {
+        mkdir(dump_dir_env, 0777);
         char path[1024];
-        std::snprintf(path, sizeof(path), "%s/tokens.txt", dump_dir);
+        if (dump_all) {
+            std::snprintf(path, sizeof(path), "%s/tokens_c%04lld.txt", dump_dir_env, (long long) c0);
+        } else {
+            std::snprintf(path, sizeof(path), "%s/tokens.txt", dump_dir_env);
+        }
         if (FILE * f = std::fopen(path, "w")) {
             for (int r = 0; r < T; ++r) {
                 std::fprintf(f, "%d\n", tokens[r]);
