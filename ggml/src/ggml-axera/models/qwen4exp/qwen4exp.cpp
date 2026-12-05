@@ -3623,6 +3623,17 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                     std::chrono::steady_clock::now() - tail_t0).count();
             }
         }
+        // Optional: pay the prefill -> decode state transition (per-layer
+        // memcpy + CMM invalidate/flush) at the end of the prompt instead of
+        // on the first generated token.  Total time is unchanged; this only
+        // makes the first decode token, and the reported tok/s, match steady
+        // state.  Off by default so the board-validated path is unchanged.
+        const char * eager_env = std::getenv("GGML_AXERA_Q4E_PRE_TO_DEC_EAGER");
+        if (tail_prefill && has_short_tail && (dec || layered_dec) &&
+            state_owner == state_side::prefill && eager_env && std::atoi(eager_env) != 0) {
+            copy_prefill_to_decode(true);
+            state_owner = state_side::decode;
+        }
     } else {
         int64_t done = 0;
         if (c0 == 0 && T >= PREFILL_ROWS) {
