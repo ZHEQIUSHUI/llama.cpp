@@ -184,6 +184,28 @@ static void write_float_rows(const std::vector<float> & src, size_t rows, size_t
     std::fclose(f);
 }
 
+static size_t read_cmm_bf16_rows(const axera_cmm & c, size_t off, size_t rows, size_t row_elems,
+                                 std::vector<float> & dst) {
+    const size_t n = rows * row_elems;
+    const size_t bytes = n * sizeof(ggml_bf16_t);
+    if (off > c->size || bytes > c->size - off || n > dst.size()) {
+        GGML_ABORT("axera qwen4exp: selfcheck bf16 read [%zu,%zu) from %zu bytes\n", off,
+                   off + bytes, c->size);
+    }
+    uint8_t * p = (uint8_t *) c->vir + off;
+    invalidate_range(c, p, bytes);
+    const ggml_bf16_t * src = (const ggml_bf16_t *) p;
+    size_t nf = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = ggml_bf16_to_fp32(src[i]);
+        dst[i] = v;
+        if (!std::isfinite(v)) {
+            ++nf;
+        }
+    }
+    return nf;
+}
+
 struct selfcheck_cmp {
     size_t pre_nf = 0;
     size_t dec_nf = 0;
@@ -223,6 +245,18 @@ static selfcheck_cmp compare_float_rows(const std::vector<float> & pre,
     }
     return r;
 }
+
+struct selfcheck_page_data {
+    std::vector<std::vector<float>> out;
+    std::vector<std::vector<float>> mid;
+    std::vector<std::vector<float>> mixed_attn;
+    std::vector<std::vector<float>> injection_attn;
+    std::vector<std::vector<float>> mixed_ffn;
+    std::vector<std::vector<float>> injection_ffn;
+    std::vector<float> ple;
+    // Four non-finite counts per layer, in the order above.
+    std::vector<size_t> aux_nf;
+};
 
 static std::string asset_path(const manifest & m, const char * name) {
     const std::string a = m.dir + "/" + name;
@@ -476,9 +510,7 @@ class qwen4exp final : public model {
     void run_layered_decode(int64_t c0, int src_row);
     void run_selfcheck_page(int64_t page_c0, int src_row, const int32_t * positions,
                             const int32_t * pos4, bool mrope, int rows,
-                            const std::vector<std::vector<float>> & pre_out,
-                            const std::vector<std::vector<float>> & pre_mid,
-                            const std::vector<float> & pre_ple, const std::string & dir,
+                            const selfcheck_page_data & pre, const std::string & dir,
                             int page_index, int token_cap);
     void run_layered_loop40(int64_t c0);
     void run_dec_head_full(int64_t c0);
@@ -1730,18 +1762,27 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 GGML_LOG_WARN("axera qwen4exp: selfcheck needs one-page serial groups; page %d is in a %d-page group\n",
                               selfcheck_page, chunk);
             }
-            std::vector<std::vector<float>> selfcheck_pre_out;
-            std::vector<std::vector<float>> selfcheck_pre_mid;
-            std::vector<float> selfcheck_pre_ple;
+            selfcheck_page_data selfcheck_pre;
             if (selfcheck_run) {
                 if (mkdir(selfcheck_env, 0777) != 0 && errno != EEXIST) {
                     GGML_LOG_WARN("axera qwen4exp: cannot create selfcheck dir %s: %s\n", selfcheck_env,
                                   strerror(errno));
                 }
                 const size_t page_elems = (size_t) PREFILL_ROWS * branches * hidden;
-                selfcheck_pre_out.assign((size_t) n_layers, std::vector<float>(page_elems, 0.0f));
-                selfcheck_pre_mid.assign((size_t) n_layers, std::vector<float>(page_elems, 0.0f));
-                selfcheck_pre_ple.assign(page_elems, 0.0f);
+                const size_t ffn_elems = (size_t) PREFILL_ROWS * hidden;
+                const size_t inj_elems = (size_t) PREFILL_ROWS * branches;
+                selfcheck_pre.out.assign((size_t) n_layers, std::vector<float>(page_elems, 0.0f));
+                selfcheck_pre.mid.assign((size_t) n_layers, std::vector<float>(page_elems, 0.0f));
+                selfcheck_pre.mixed_attn.assign((size_t) n_layers,
+                                                std::vector<float>(ffn_elems, 0.0f));
+                selfcheck_pre.injection_attn.assign((size_t) n_layers,
+                                                     std::vector<float>(inj_elems, 0.0f));
+                selfcheck_pre.mixed_ffn.assign((size_t) n_layers,
+                                               std::vector<float>(ffn_elems, 0.0f));
+                selfcheck_pre.injection_ffn.assign((size_t) n_layers,
+                                                   std::vector<float>(inj_elems, 0.0f));
+                selfcheck_pre.ple.assign(page_elems, 0.0f);
+                selfcheck_pre.aux_nf.assign((size_t) n_layers * 4, 0);
                 // state_pre still holds the state at the start of this page.
                 // Keep that snapshot in the decode buffers while prefill runs;
                 // the decode replay below consumes it and restores the page-end
@@ -1872,7 +1913,7 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     if (selfcheck_run && v.layer >= 0) {
                         read_cmm_rows(layered_rt.res[v.res_out], 0, (size_t) run.valid_last,
                                       (size_t) branches * hidden,
-                                      selfcheck_pre_out[(size_t) v.layer]);
+                                      selfcheck_pre.out[(size_t) v.layer]);
                     }
                     prof_prefill_kernel_ms += ms;
                     if (group_has_tail) {
@@ -1903,12 +1944,27 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 if (selfcheck_run) {
                     if (c.layer >= 0 && (c.kernel == qwen4exp_layers::kind::gdn ||
                                          c.kernel == qwen4exp_layers::kind::qsa)) {
+                        const size_t rows = (size_t) run.valid_last;
+                        const size_t layer = (size_t) c.layer;
+                        const size_t ffn_elems = (size_t) hidden;
                         read_cmm_rows(layered_rt.scratch.at("res_mid"), 0, (size_t) run.valid_last,
                                       (size_t) branches * hidden,
-                                      selfcheck_pre_mid[(size_t) c.layer]);
+                                      selfcheck_pre.mid[(size_t) c.layer]);
+                        selfcheck_pre.aux_nf[layer * 4 + 0] = read_cmm_bf16_rows(
+                            layered_rt.scratch.at("mixed_attn"), 0, rows, ffn_elems,
+                            selfcheck_pre.mixed_attn[layer]);
+                        selfcheck_pre.aux_nf[layer * 4 + 1] = read_cmm_bf16_rows(
+                            layered_rt.scratch.at("injection_attn"), 0, rows, (size_t) branches,
+                            selfcheck_pre.injection_attn[layer]);
+                        selfcheck_pre.aux_nf[layer * 4 + 2] = read_cmm_bf16_rows(
+                            layered_rt.scratch.at("mixed_ffn"), 0, rows, ffn_elems,
+                            selfcheck_pre.mixed_ffn[layer]);
+                        selfcheck_pre.aux_nf[layer * 4 + 3] = read_cmm_bf16_rows(
+                            layered_rt.scratch.at("injection_ffn"), 0, rows, (size_t) branches,
+                            selfcheck_pre.injection_ffn[layer]);
                     } else if (c.kernel == qwen4exp_layers::kind::ple) {
                         read_cmm_rows(layered_rt.res[v.res_out], 0, (size_t) run.valid_last,
-                                      (size_t) branches * hidden, selfcheck_pre_ple);
+                                      (size_t) branches * hidden, selfcheck_pre.ple);
                     }
                 }
                 prof_prefill_kernel_ms += ms;
@@ -1994,9 +2050,8 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 const int32_t * sc_pos4 = mrope
                     ? pos4 + (size_t) run.first_page * PREFILL_ROWS * 4 : nullptr;
                 run_selfcheck_page(chunk_c0, (int) chunk_src, sc_pos, sc_pos4, mrope,
-                                   run.valid_last, selfcheck_pre_out, selfcheck_pre_mid,
-                                   selfcheck_pre_ple, selfcheck_env, selfcheck_page,
-                                   selfcheck_tokens);
+                                   run.valid_last, selfcheck_pre, selfcheck_env,
+                                   selfcheck_page, selfcheck_tokens);
             }
             if (dump_group) {
                 dump_group = false;
@@ -2108,9 +2163,7 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
 
 void qwen4exp::run_selfcheck_page(int64_t page_c0, int src_row, const int32_t * positions,
                                   const int32_t * pos4, bool mrope, int rows,
-                                  const std::vector<std::vector<float>> & pre_out,
-                                  const std::vector<std::vector<float>> & pre_mid,
-                                  const std::vector<float> & pre_ple, const std::string & dir,
+                                  const selfcheck_page_data & pre, const std::string & dir,
                                   int page_index, int token_cap) {
     const int n = token_cap > 0 ? std::min(rows, token_cap) : rows;
     const size_t row_elems = (size_t) branches * hidden;
@@ -2136,39 +2189,53 @@ void qwen4exp::run_selfcheck_page(int64_t page_c0, int src_row, const int32_t * 
     char path[1024];
     for (int layer = 0; layer < n_layers; ++layer) {
         const char * kind = layer_qsa[(size_t) layer] ? "QSA" : "GDN";
-        const selfcheck_cmp mid = compare_float_rows(pre_mid[(size_t) layer],
+        const selfcheck_cmp mid = compare_float_rows(pre.mid[(size_t) layer],
                                                      selfcheck_dec_mid[(size_t) layer], elems);
-        const selfcheck_cmp out = compare_float_rows(pre_out[(size_t) layer],
+        const selfcheck_cmp out = compare_float_rows(pre.out[(size_t) layer],
                                                      selfcheck_dec_out[(size_t) layer], elems);
+        const size_t * nf = pre.aux_nf.data() + (size_t) layer * 4;
         std::fprintf(stderr,
                      "qwen4exp selfcheck page=%02d layer=%02d kind=%s rows=%d "
+                     "prefill_aux_nf mixed_attn=%zu injection_attn=%zu mixed_ffn=%zu injection_ffn=%zu "
                      "res_mid pre_nf=%zu dec_nf=%zu cos=%.9f maxabs=%.6g pre_absmax=%.6g dec_absmax=%.6g "
                      "res_out pre_nf=%zu dec_nf=%zu cos=%.9f maxabs=%.6g pre_absmax=%.6g dec_absmax=%.6g\n",
-                     page_index, layer, kind, n,
+                     page_index, layer, kind, n, nf[0], nf[1], nf[2], nf[3],
                      mid.pre_nf, mid.dec_nf, mid.cos, mid.max_abs, mid.pre_absmax, mid.dec_absmax,
                      out.pre_nf, out.dec_nf, out.cos, out.max_abs, out.pre_absmax, out.dec_absmax);
 
         std::snprintf(path, sizeof(path), "%s/pre_res_mid_layer%02d_page%02d.bin", dir.c_str(),
                       layer, page_index);
-        write_float_rows(pre_mid[(size_t) layer], (size_t) n, row_elems, path);
+        write_float_rows(pre.mid[(size_t) layer], (size_t) n, row_elems, path);
         std::snprintf(path, sizeof(path), "%s/dec_res_mid_layer%02d_page%02d.bin", dir.c_str(),
                       layer, page_index);
         write_float_rows(selfcheck_dec_mid[(size_t) layer], (size_t) n, row_elems, path);
         std::snprintf(path, sizeof(path), "%s/pre_res_out_layer%02d_page%02d.bin", dir.c_str(),
                       layer, page_index);
-        write_float_rows(pre_out[(size_t) layer], (size_t) n, row_elems, path);
+        write_float_rows(pre.out[(size_t) layer], (size_t) n, row_elems, path);
         std::snprintf(path, sizeof(path), "%s/dec_res_out_layer%02d_page%02d.bin", dir.c_str(),
                       layer, page_index);
         write_float_rows(selfcheck_dec_out[(size_t) layer], (size_t) n, row_elems, path);
+        std::snprintf(path, sizeof(path), "%s/pre_mixed_attn_layer%02d_page%02d.f32", dir.c_str(),
+                      layer, page_index);
+        write_float_rows(pre.mixed_attn[(size_t) layer], (size_t) n, (size_t) hidden, path);
+        std::snprintf(path, sizeof(path), "%s/pre_injection_attn_layer%02d_page%02d.f32", dir.c_str(),
+                      layer, page_index);
+        write_float_rows(pre.injection_attn[(size_t) layer], (size_t) n, (size_t) branches, path);
+        std::snprintf(path, sizeof(path), "%s/pre_mixed_ffn_layer%02d_page%02d.f32", dir.c_str(),
+                      layer, page_index);
+        write_float_rows(pre.mixed_ffn[(size_t) layer], (size_t) n, (size_t) hidden, path);
+        std::snprintf(path, sizeof(path), "%s/pre_injection_ffn_layer%02d_page%02d.f32", dir.c_str(),
+                      layer, page_index);
+        write_float_rows(pre.injection_ffn[(size_t) layer], (size_t) n, (size_t) branches, path);
     }
-    const selfcheck_cmp ple = compare_float_rows(pre_ple, selfcheck_dec_ple, elems);
+    const selfcheck_cmp ple = compare_float_rows(pre.ple, selfcheck_dec_ple, elems);
     std::fprintf(stderr,
                  "qwen4exp selfcheck page=%02d layer=PLE kind=PLE rows=%d "
                  "res_out pre_nf=%zu dec_nf=%zu cos=%.9f maxabs=%.6g pre_absmax=%.6g dec_absmax=%.6g\n",
                  page_index, n, ple.pre_nf, ple.dec_nf, ple.cos, ple.max_abs,
                  ple.pre_absmax, ple.dec_absmax);
     std::snprintf(path, sizeof(path), "%s/pre_res_out_ple_page%02d.bin", dir.c_str(), page_index);
-    write_float_rows(pre_ple, (size_t) n, row_elems, path);
+    write_float_rows(pre.ple, (size_t) n, row_elems, path);
     std::snprintf(path, sizeof(path), "%s/dec_res_out_ple_page%02d.bin", dir.c_str(), page_index);
     write_float_rows(selfcheck_dec_ple, (size_t) n, row_elems, path);
     std::fflush(stderr);
