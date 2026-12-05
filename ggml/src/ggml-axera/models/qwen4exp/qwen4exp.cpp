@@ -149,6 +149,81 @@ static void dump_cmm_range(const axera_cmm & c, size_t off, size_t bytes, const 
     std::fclose(f);
 }
 
+// Selfcheck helpers.  These copy a kernel-written range back to host memory
+// after invalidating it, and compare two host row tensors without letting a
+// non-finite element poison the cosine.  They are diagnostic-only.
+static void read_cmm_rows(const axera_cmm & c, size_t off, size_t rows, size_t row_elems,
+                          std::vector<float> & dst, size_t dst_row = 0) {
+    const size_t bytes = rows * row_elems * sizeof(float);
+    if (off > c->size || bytes > c->size - off ||
+        (dst_row + rows) * row_elems > dst.size()) {
+        GGML_ABORT("axera qwen4exp: selfcheck read [%zu,%zu) rows from %zu bytes\n", off,
+                   off + bytes, c->size);
+    }
+    uint8_t * p = (uint8_t *) c->vir + off;
+    invalidate_range(c, p, bytes);
+    std::memcpy(dst.data() + dst_row * row_elems, p, bytes);
+}
+
+static void write_float_rows(const std::vector<float> & src, size_t rows, size_t row_elems,
+                             const std::string & path) {
+    const size_t bytes = rows * row_elems * sizeof(float);
+    if (bytes > src.size() * sizeof(float)) {
+        GGML_ABORT("axera qwen4exp: selfcheck dump %s needs %zu bytes, have %zu\n", path.c_str(),
+                   bytes, src.size() * sizeof(float));
+    }
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (!f) {
+        GGML_LOG_WARN("axera qwen4exp: cannot write selfcheck dump %s: %s\n", path.c_str(),
+                      strerror(errno));
+        return;
+    }
+    if (std::fwrite(src.data(), 1, bytes, f) != bytes) {
+        GGML_LOG_WARN("axera qwen4exp: short selfcheck write to %s\n", path.c_str());
+    }
+    std::fclose(f);
+}
+
+struct selfcheck_cmp {
+    size_t pre_nf = 0;
+    size_t dec_nf = 0;
+    double cos = std::nan("");
+    double max_abs = 0.0;
+    double pre_absmax = 0.0;
+    double dec_absmax = 0.0;
+};
+
+static selfcheck_cmp compare_float_rows(const std::vector<float> & pre,
+                                        const std::vector<float> & dec, size_t n) {
+    selfcheck_cmp r;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double a = pre[i];
+        const double b = dec[i];
+        const bool fa = std::isfinite(a);
+        const bool fb = std::isfinite(b);
+        if (!fa) {
+            ++r.pre_nf;
+        }
+        if (!fb) {
+            ++r.dec_nf;
+        }
+        if (!fa || !fb) {
+            continue;
+        }
+        dot += a * b;
+        na += a * a;
+        nb += b * b;
+        r.max_abs = std::max(r.max_abs, std::abs(a - b));
+        r.pre_absmax = std::max(r.pre_absmax, std::abs(a));
+        r.dec_absmax = std::max(r.dec_absmax, std::abs(b));
+    }
+    if (na > 0.0 && nb > 0.0) {
+        r.cos = dot / std::sqrt(na * nb);
+    }
+    return r;
+}
+
 static std::string asset_path(const manifest & m, const char * name) {
     const std::string a = m.dir + "/" + name;
     struct stat st;
@@ -359,6 +434,11 @@ class qwen4exp final : public model {
     bool                 dump_group = false;
     int                  dump_pages = 0;
     std::string          dump_suffix;
+    bool                 selfcheck_dec_active = false;
+    int                  selfcheck_dec_row = 0;
+    std::vector<std::vector<float>> selfcheck_dec_out;
+    std::vector<std::vector<float>> selfcheck_dec_mid;
+    std::vector<float>   selfcheck_dec_ple;
 
     void init(const std::map<std::string, ggml_tensor *> & t);
     void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen, bool verify = false);
@@ -394,6 +474,12 @@ class qwen4exp final : public model {
                              const int32_t * pos4, bool mrope, const int32_t * out_rows,
                              ggml_tensor * logits);
     void run_layered_decode(int64_t c0, int src_row);
+    void run_selfcheck_page(int64_t page_c0, int src_row, const int32_t * positions,
+                            const int32_t * pos4, bool mrope, int rows,
+                            const std::vector<std::vector<float>> & pre_out,
+                            const std::vector<std::vector<float>> & pre_mid,
+                            const std::vector<float> & pre_ple, const std::string & dir,
+                            int page_index, int token_cap);
     void run_layered_loop40(int64_t c0);
     void run_dec_head_full(int64_t c0);
     bool run_dec_head_topk();
@@ -1621,6 +1707,47 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             const int64_t chunk_c0 = c0 + (int64_t) run.first_page * PREFILL_ROWS;
             const int64_t chunk_src = src_row + (int64_t) run.first_page * PREFILL_ROWS;
             const int32_t * chunk_out = out_rows ? out_rows + (size_t) run.first_page * PREFILL_ROWS : nullptr;
+
+            const char * selfcheck_env = std::getenv("GGML_AXERA_Q4E_SELFCHECK");
+            const int selfcheck_pages = [] {
+                const char * e = std::getenv("GGML_AXERA_Q4E_SELFCHECK_PAGES");
+                return e ? std::max(0, std::atoi(e)) : 2;
+            }();
+            const int selfcheck_tokens = [] {
+                const char * e = std::getenv("GGML_AXERA_Q4E_SELFCHECK_TOKENS");
+                return e ? std::max(0, std::atoi(e)) : 0;
+            }();
+            const int selfcheck_page = (int) (chunk_c0 / PAGE);
+            const bool selfcheck_possible = layered_dec && !man.has("dec_loop40");
+            const bool selfcheck_run = selfcheck_env && *selfcheck_env && selfcheck_possible &&
+                chunk == 1 && selfcheck_page >= 0 && selfcheck_page < selfcheck_pages;
+            if (selfcheck_env && *selfcheck_env && !selfcheck_possible &&
+                selfcheck_page < selfcheck_pages) {
+                GGML_LOG_WARN("axera qwen4exp: selfcheck needs layered decode without dec_loop40; skipping page %d\n",
+                              selfcheck_page);
+            } else if (selfcheck_env && *selfcheck_env && chunk != 1 &&
+                       selfcheck_page < selfcheck_pages) {
+                GGML_LOG_WARN("axera qwen4exp: selfcheck needs one-page serial groups; page %d is in a %d-page group\n",
+                              selfcheck_page, chunk);
+            }
+            std::vector<std::vector<float>> selfcheck_pre_out;
+            std::vector<std::vector<float>> selfcheck_pre_mid;
+            std::vector<float> selfcheck_pre_ple;
+            if (selfcheck_run) {
+                if (mkdir(selfcheck_env, 0777) != 0 && errno != EEXIST) {
+                    GGML_LOG_WARN("axera qwen4exp: cannot create selfcheck dir %s: %s\n", selfcheck_env,
+                                  strerror(errno));
+                }
+                const size_t page_elems = (size_t) PREFILL_ROWS * branches * hidden;
+                selfcheck_pre_out.assign((size_t) n_layers, std::vector<float>(page_elems, 0.0f));
+                selfcheck_pre_mid.assign((size_t) n_layers, std::vector<float>(page_elems, 0.0f));
+                selfcheck_pre_ple.assign(page_elems, 0.0f);
+                // state_pre still holds the state at the start of this page.
+                // Keep that snapshot in the decode buffers while prefill runs;
+                // the decode replay below consumes it and restores the page-end
+                // state from state_pre afterwards.
+                copy_prefill_to_decode(true);
+            }
             float * seed = (float *) layered_rt.res[0]->vir;
             const size_t n = (size_t) run.rows * branches * hidden;
             GGML_ASSERT((size_t) chunk_src * branches * hidden + n <= xb.size());
@@ -1742,6 +1869,11 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                         ms = run_layered_group_step(layered_plan, layered_rt, v, chunk,
                                                     run.rows, run.tier);
                     }
+                    if (selfcheck_run && v.layer >= 0) {
+                        read_cmm_rows(layered_rt.res[v.res_out], 0, (size_t) run.valid_last,
+                                      (size_t) branches * hidden,
+                                      selfcheck_pre_out[(size_t) v.layer]);
+                    }
                     prof_prefill_kernel_ms += ms;
                     if (group_has_tail) {
                         prof_tail_kernel_ms += ms;
@@ -1768,6 +1900,17 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     set_map_i32(pd, "qsa_index", c.index);
                 }
                 const double ms = run_layered_group_step(layered_plan, layered_rt, v, chunk);
+                if (selfcheck_run) {
+                    if (c.layer >= 0 && (c.kernel == qwen4exp_layers::kind::gdn ||
+                                         c.kernel == qwen4exp_layers::kind::qsa)) {
+                        read_cmm_rows(layered_rt.scratch.at("res_mid"), 0, (size_t) run.valid_last,
+                                      (size_t) branches * hidden,
+                                      selfcheck_pre_mid[(size_t) c.layer]);
+                    } else if (c.kernel == qwen4exp_layers::kind::ple) {
+                        read_cmm_rows(layered_rt.res[v.res_out], 0, (size_t) run.valid_last,
+                                      (size_t) branches * hidden, selfcheck_pre_ple);
+                    }
+                }
                 prof_prefill_kernel_ms += ms;
                 if (mixer_flush) {
                     // Invalidate the state DDR the kernel just wrote so the next
@@ -1846,6 +1989,15 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     }
                 }
             }
+            if (selfcheck_run) {
+                const int32_t * sc_pos = positions + (size_t) run.first_page * PREFILL_ROWS;
+                const int32_t * sc_pos4 = mrope
+                    ? pos4 + (size_t) run.first_page * PREFILL_ROWS * 4 : nullptr;
+                run_selfcheck_page(chunk_c0, (int) chunk_src, sc_pos, sc_pos4, mrope,
+                                   run.valid_last, selfcheck_pre_out, selfcheck_pre_mid,
+                                   selfcheck_pre_ple, selfcheck_env, selfcheck_page,
+                                   selfcheck_tokens);
+            }
             if (dump_group) {
                 dump_group = false;
                 dump_first_group = false;
@@ -1920,6 +2072,7 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
     }
 
     const std::vector<qwen4exp_layers::visit> path = qwen4exp_layers::execution_path(layered_dec_plan);
+    const size_t row_elems = (size_t) branches * hidden;
     for (const qwen4exp_layers::visit & v : path) {
         const qwen4exp_layers::call & c = *v.step;
         if (c.layer >= 0) {
@@ -1932,7 +2085,101 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
         }
         run_layered_call(layered_dec_plan, layered_dec_rt, true, c, v.res_in, v.res_out,
                          "p" + std::to_string(c0 / PAGE));
+        if (selfcheck_dec_active) {
+            if (c.layer >= 0 && (c.kernel == qwen4exp_layers::kind::gdn ||
+                                 c.kernel == qwen4exp_layers::kind::qsa)) {
+                if ((size_t) c.layer >= selfcheck_dec_out.size()) {
+                    GGML_ABORT("axera qwen4exp: selfcheck decode layer %d is outside the plan\n", c.layer);
+                }
+                read_cmm_rows(layered_dec_rt.res[v.res_out], 0, 1, row_elems,
+                              selfcheck_dec_out[(size_t) c.layer], (size_t) selfcheck_dec_row);
+                const auto mid = layered_dec_rt.scratch.find("res_mid");
+                if (mid != layered_dec_rt.scratch.end()) {
+                    read_cmm_rows(mid->second, 0, 1, row_elems,
+                                  selfcheck_dec_mid[(size_t) c.layer], (size_t) selfcheck_dec_row);
+                }
+            } else if (c.kernel == qwen4exp_layers::kind::ple) {
+                read_cmm_rows(layered_dec_rt.res[v.res_out], 0, 1, row_elems,
+                              selfcheck_dec_ple, (size_t) selfcheck_dec_row);
+            }
+        }
     }
+}
+
+void qwen4exp::run_selfcheck_page(int64_t page_c0, int src_row, const int32_t * positions,
+                                  const int32_t * pos4, bool mrope, int rows,
+                                  const std::vector<std::vector<float>> & pre_out,
+                                  const std::vector<std::vector<float>> & pre_mid,
+                                  const std::vector<float> & pre_ple, const std::string & dir,
+                                  int page_index, int token_cap) {
+    const int n = token_cap > 0 ? std::min(rows, token_cap) : rows;
+    const size_t row_elems = (size_t) branches * hidden;
+    const size_t elems = (size_t) n * row_elems;
+    selfcheck_dec_out.assign((size_t) n_layers, std::vector<float>(elems, 0.0f));
+    selfcheck_dec_mid.assign((size_t) n_layers, std::vector<float>(elems, 0.0f));
+    selfcheck_dec_ple.assign(elems, 0.0f);
+
+    GGML_LOG_INFO("axera qwen4exp: selfcheck page %02d rows %d/%d starts at cell %lld\n",
+                  page_index, n, rows, (long long) page_c0);
+    std::vector<int32_t> one_pos(1);
+    selfcheck_dec_active = true;
+    for (int r = 0; r < n; ++r) {
+        const int64_t cc = page_c0 + r;
+        one_pos[0] = positions ? positions[r] : (int32_t) cc;
+        const int32_t * rp4 = pos4 ? pos4 + (size_t) r * 4 : nullptr;
+        fill_dynamic(false, cc, 1, one_pos.data(), rp4, mrope, false, src_row + r);
+        selfcheck_dec_row = r;
+        run_layered_decode(cc, src_row + r);
+    }
+    selfcheck_dec_active = false;
+
+    char path[1024];
+    for (int layer = 0; layer < n_layers; ++layer) {
+        const char * kind = layer_qsa[(size_t) layer] ? "QSA" : "GDN";
+        const selfcheck_cmp mid = compare_float_rows(pre_mid[(size_t) layer],
+                                                     selfcheck_dec_mid[(size_t) layer], elems);
+        const selfcheck_cmp out = compare_float_rows(pre_out[(size_t) layer],
+                                                     selfcheck_dec_out[(size_t) layer], elems);
+        std::fprintf(stderr,
+                     "qwen4exp selfcheck page=%02d layer=%02d kind=%s rows=%d "
+                     "res_mid pre_nf=%zu dec_nf=%zu cos=%.9f maxabs=%.6g pre_absmax=%.6g dec_absmax=%.6g "
+                     "res_out pre_nf=%zu dec_nf=%zu cos=%.9f maxabs=%.6g pre_absmax=%.6g dec_absmax=%.6g\n",
+                     page_index, layer, kind, n,
+                     mid.pre_nf, mid.dec_nf, mid.cos, mid.max_abs, mid.pre_absmax, mid.dec_absmax,
+                     out.pre_nf, out.dec_nf, out.cos, out.max_abs, out.pre_absmax, out.dec_absmax);
+
+        std::snprintf(path, sizeof(path), "%s/pre_res_mid_layer%02d_page%02d.bin", dir.c_str(),
+                      layer, page_index);
+        write_float_rows(pre_mid[(size_t) layer], (size_t) n, row_elems, path);
+        std::snprintf(path, sizeof(path), "%s/dec_res_mid_layer%02d_page%02d.bin", dir.c_str(),
+                      layer, page_index);
+        write_float_rows(selfcheck_dec_mid[(size_t) layer], (size_t) n, row_elems, path);
+        std::snprintf(path, sizeof(path), "%s/pre_res_out_layer%02d_page%02d.bin", dir.c_str(),
+                      layer, page_index);
+        write_float_rows(pre_out[(size_t) layer], (size_t) n, row_elems, path);
+        std::snprintf(path, sizeof(path), "%s/dec_res_out_layer%02d_page%02d.bin", dir.c_str(),
+                      layer, page_index);
+        write_float_rows(selfcheck_dec_out[(size_t) layer], (size_t) n, row_elems, path);
+    }
+    const selfcheck_cmp ple = compare_float_rows(pre_ple, selfcheck_dec_ple, elems);
+    std::fprintf(stderr,
+                 "qwen4exp selfcheck page=%02d layer=PLE kind=PLE rows=%d "
+                 "res_out pre_nf=%zu dec_nf=%zu cos=%.9f maxabs=%.6g pre_absmax=%.6g dec_absmax=%.6g\n",
+                 page_index, n, ple.pre_nf, ple.dec_nf, ple.cos, ple.max_abs,
+                 ple.pre_absmax, ple.dec_absmax);
+    std::snprintf(path, sizeof(path), "%s/pre_res_out_ple_page%02d.bin", dir.c_str(), page_index);
+    write_float_rows(pre_ple, (size_t) n, row_elems, path);
+    std::snprintf(path, sizeof(path), "%s/dec_res_out_ple_page%02d.bin", dir.c_str(), page_index);
+    write_float_rows(selfcheck_dec_ple, (size_t) n, row_elems, path);
+    std::fflush(stderr);
+
+    // The replay consumed the page-start snapshot in the decode state.  Put
+    // the page-end state produced by prefill back so the rest of the batch is
+    // byte-for-byte independent of whether selfcheck ran.
+    copy_prefill_to_decode(true);
+    selfcheck_dec_out.clear();
+    selfcheck_dec_mid.clear();
+    selfcheck_dec_ple.clear();
 }
 
 void qwen4exp::run_dec_head_full(int64_t c0) {
