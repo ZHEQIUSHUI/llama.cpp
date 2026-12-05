@@ -78,6 +78,12 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // Remove a range from the attention and indexer caches, leaving the recurrent cache alone.
+    // graph_prebuild_decode snapshots and restores the recurrent metadata itself; the indexer
+    // must be rolled back with the attention cache or its stale cell at the dummy position makes
+    // the following apply_ubatch purge the whole sequence.
+    bool seq_rm_attn_idx(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 

@@ -11,6 +11,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1883,12 +1884,19 @@ bool llama_context::graph_prebuild_decode(const llama_memory_context_i * mctx, u
         }
     }
 
-    // remove the dummy KV cell and put the recurrent allocator metadata back. The next real token continues this
+    // remove the dummy KV cells and put the recurrent allocator metadata back. The next real token continues this
     // sequence at the same position, so its apply() reproduces the placement the graph was built with.
     // The recurrent rollback can reject a partial range, which would also stop the hybrid wrapper from clearing the
-    // KV cell. The recurrent metadata is restored wholesale below, so only the attention cache needs the removal.
+    // KV cells. The recurrent metadata is restored wholesale below, so the attention and indexer caches need the
+    // removal (a sparse-attention model places the dummy token in both).
     if (mem_hybrid) {
-        mem_hybrid->get_mem_attn()->seq_rm(0, pos, pos + n_tokens);
+        // a sparse-attention model also placed the dummy token in its indexer cache
+        auto * mem_hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem_hybrid);
+        if (mem_hybrid_idx) {
+            mem_hybrid_idx->seq_rm_attn_idx(0, pos, pos + n_tokens);
+        } else {
+            mem_hybrid->get_mem_attn()->seq_rm(0, pos, pos + n_tokens);
+        }
     } else {
         memory->seq_rm(0, pos, pos + n_tokens);
     }

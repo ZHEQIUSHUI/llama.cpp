@@ -316,6 +316,19 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
+bool llama_memory_hybrid_idx::seq_rm_attn_idx(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    const bool res = get_mem_attn()->seq_rm(seq_id, p0, p1);
+
+    if (mem_idx) {
+        // the pools regroup from the edited position, exactly like a whole-sequence seq_rm
+        const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
+        mem_idx->seq_rm(seq_id, p0, p1);
+        mem_idx_stale_set(seq_id, stale);
+    }
+
+    return res;
+}
+
 //
 // llama_memory_hybrid_idx_context
 //

@@ -5195,6 +5195,20 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    // On the Axera NPU a checkpoint forces a prompt batch to end at the last user message (and at the
+                    // near-end offsets), which leaves the tail unaligned. qwen4exp can only prefill a whole 256-token
+                    // page, so plan_batch() decodes that unaligned tail one token at a time: a <256 token prompt then
+                    // costs 27 ms/token instead of one page, and every longer prompt pays a fixed ~7 s for its last
+                    // ~256 tokens. A pure append still reuses the live state at the prompt tip; a rewritten prefix
+                    // replays the prompt in one batch. LLAMA_SERVER_CKPT_AXERA=1 restores checkpoints for debugging.
+                    static const bool ckpt_axera = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
+                        return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") != nullptr;
+                    }();
+                    if (ckpt_axera) {
+                        do_checkpoint = false;
+                    }
+
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
                         if (!add_prompt_mixed(slot)) {
