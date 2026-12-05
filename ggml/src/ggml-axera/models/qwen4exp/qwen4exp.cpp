@@ -1227,6 +1227,34 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
     }
     bind_timer.stop();
 
+    // P2: pre_moe_256 was finite on a fresh (c0==0) call but produced NaNs on
+    // a later single-page call, while the 1024-row tier stayed finite.  The
+    // shared MoE staging buffers outlive the call, and the kernel's staging
+    // path can read a lane before fully replacing it.  Start every MoE launch
+    // from finite zeroes; `GGML_AXERA_Q4E_MOE_FRESH=0` restores the old
+    // in-place residue for A/B.
+    const bool moe_fresh = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_MOE_FRESH");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (v.moe && moe_fresh) {
+        for (const io_desc & d : k.desc->in) {
+            if (d.name != "moe_out" && d.name != "moe_scratch") {
+                continue;
+            }
+            const auto it = rt.scratch.find(d.name);
+            if (it == rt.scratch.end()) {
+                continue;
+            }
+            if (d.bytes > it->second->size) {
+                GGML_ABORT("axera qwen4exp: MoE fresh %s is %zu bytes, buffer %zu\n",
+                           d.name.c_str(), d.bytes, it->second->size);
+            }
+            std::memset(it->second->vir, 0, d.bytes);
+            flush_range(it->second, it->second->vir, d.bytes);
+        }
+    }
+
     const bool zero_aux = [] {
         const char * e = std::getenv("GGML_AXERA_Q4E_ZERO_AUX");
         return e && std::atoi(e) != 0;
