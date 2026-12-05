@@ -67,9 +67,13 @@ struct batch_part {
 // Split one host batch into page-aligned prefill stretches and the decode rows
 // needed to reach the first page boundary.  With ``tail_prefill`` the last
 // short page also stays on the prefill path; without it the old schedule sends
-// that tail through T=1 decode.  The result is fully determined by its inputs;
-// it is independent of runtime state.
-std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill = false);
+// that tail through T=1 decode.  ``leading_partial_prefill`` additionally keeps
+// the first short page of a mid-page batch on the prefill path: the recurrent
+// state and the KV cache already sit at ``c0``, so the kernels can consume the
+// remainder of that page directly.  The result is fully determined by its
+// inputs; it is independent of runtime state.
+std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill = false,
+                                  bool leading_partial_prefill = false);
 
 struct decode_scalars {
     int32_t prefix         = 0;

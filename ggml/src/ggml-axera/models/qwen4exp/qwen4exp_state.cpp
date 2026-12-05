@@ -72,7 +72,8 @@ void copy_decode_to_prefill(const extent & e, void * dec, void * pre, bool inval
     copy_layers(e, dec, pre, e.dec_bytes, e.pre_bytes, invalidate_decode, ops);
 }
 
-std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill) {
+std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill,
+                                   bool leading_partial_prefill) {
     constexpr int page_rows = 256;
     constexpr int alignment = 256;
     static_assert(page_rows % alignment == 0, "prefill pages must be page aligned");
@@ -97,7 +98,12 @@ std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill) {
 
     if (pos % alignment != 0) {
         const int64_t next = pos + (alignment - pos % alignment);
-        push(batch_part_kind::decode, pos, std::min(end, next) - pos);
+        const int64_t count = std::min(end, next) - pos;
+        // A single-token batch is cheaper through decode; a real append can
+        // finish the current page in prefill form because the live state is
+        // already at ``pos`` and cache_location carries the row offset.
+        const bool partial = leading_partial_prefill && count > 1;
+        push(partial ? batch_part_kind::prefill : batch_part_kind::decode, pos, count);
         pos = std::min(end, next);
     }
     if (tail_prefill) {

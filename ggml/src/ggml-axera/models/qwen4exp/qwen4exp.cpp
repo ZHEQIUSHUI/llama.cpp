@@ -1727,8 +1727,9 @@ void qwen4exp::run_layered_call(const qwen4exp_layers::plan & p, layered_runtime
 void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int32_t * positions,
                                    const int32_t * pos4, bool mrope, const int32_t * out_rows,
                                    ggml_tensor * logits) {
-    if (c0 % PAGE != 0) {
-        GGML_ABORT("axera qwen4exp: layered prefill starts at cell %lld, not a page boundary\n", (long long) c0);
+    if (c0 % PAGE != 0 && T > PAGE - c0 % PAGE) {
+        GGML_ABORT("axera qwen4exp: unaligned layered prefill at cell %lld spans %d rows past its page\n",
+                   (long long) c0, T);
     }
     const char * prefill_prof_env = std::getenv("GGML_AXERA_Q4E_PROF_CALL");
     const bool prof_call = prefill_prof_env && *prefill_prof_env && std::atoi(prefill_prof_env) != 0;
@@ -3582,9 +3583,25 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                            "manifest may set tail_prefill=true.\n");
             }
         }
+        // The live recurrent state and KV rows already sit at c0, so an append
+        // that starts mid-page can finish that page through prefill instead of
+        // decoding up to 255 single rows.  cache_location carries c0 % PAGE as
+        // the row offset; the kernels already support a short, zero-padded
+        // page through valid_tokens.  Keep this off for M-RoPE/image batches in
+        // the first release and let GGML_AXERA_Q4E_PARTIAL_PAGE_PREFILL=0 force
+        // the old decode-to-boundary schedule.
+        const char * partial_env = std::getenv("GGML_AXERA_Q4E_PARTIAL_PAGE_PREFILL");
+        const bool partial_prefill = tail_prefill && layered_plan.layer_first && !mrope &&
+            (partial_env ? std::atoi(partial_env) != 0 : true);
+        if (prof_call && c0 % PAGE != 0) {
+            std::fprintf(stderr, "qwen4exp leading partial: c0=%lld T=%d prefill=%d env=%s\n",
+                         (long long) c0, T, (int) partial_prefill,
+                         partial_env && *partial_env ? partial_env : "default");
+        }
         std::vector<qwen4exp_state::batch_part> parts;
         try {
-            parts = qwen4exp_state::plan_batch(c0, T, tail_prefill && layered_plan.layer_first);
+            parts = qwen4exp_state::plan_batch(c0, T, tail_prefill && layered_plan.layer_first,
+                                               partial_prefill);
         } catch (const std::invalid_argument & err) {
             GGML_ABORT("axera qwen4exp: %s\n", err.what());
         }
@@ -3595,6 +3612,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             for (const qwen4exp_state::batch_part & part : parts) {
                 if (part.kind == qwen4exp_state::batch_part_kind::prefill && !merged.empty() &&
                     merged.back().kind == qwen4exp_state::batch_part_kind::prefill &&
+                    merged.back().start % PREFILL_ROWS == 0 &&
                     merged.back().start + merged.back().rows == part.start) {
                     merged.back().rows += part.rows;
                 } else {

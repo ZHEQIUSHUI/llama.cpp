@@ -114,8 +114,8 @@ static void expect(bool ok, const char * what) {
 }
 
 static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> want,
-                        bool tail_prefill = false) {
-    const std::vector<batch_part> got = plan_batch(c0, rows, tail_prefill);
+                        bool tail_prefill = false, bool leading_partial = false) {
+    const std::vector<batch_part> got = plan_batch(c0, rows, tail_prefill, leading_partial);
     if (got.size() != want.size()) {
         throw std::runtime_error("batch split length is wrong for " + std::to_string(c0) + "+" + std::to_string(rows));
     }
@@ -130,7 +130,11 @@ static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> 
         if (part.kind == batch_part_kind::prefill && !tail_prefill) {
             expect(part.rows == 256 && part.start % 256 == 0, "prefill part is not one aligned page");
         } else if (part.kind == batch_part_kind::prefill) {
-            expect(part.start % 256 == 0, "tail-prefill part does not start on a page boundary");
+            const int64_t offset = part.start % 256;
+            if (offset != 0) {
+                expect(leading_partial && part.start == c0 && part.rows <= 256 - offset,
+                       "leading partial prefill is not confined to the first page");
+            }
         }
         sum += part.rows;
         at  += part.rows;
@@ -265,8 +269,22 @@ int main() {
         { batch_part_kind::decode, 257, 255 },
         { batch_part_kind::prefill, 512, 345 },
     }, true);
+    check_parts(100, 700, {
+        { batch_part_kind::prefill, 100, 156 },
+        { batch_part_kind::prefill, 256, 544 },
+    }, true, true);
+    check_parts(257, 600, {
+        { batch_part_kind::prefill, 257, 255 },
+        { batch_part_kind::prefill, 512, 345 },
+    }, true, true);
+    check_parts(300, 300, {
+        { batch_part_kind::prefill, 300, 212 },
+        { batch_part_kind::prefill, 512, 88 },
+    }, true, true);
+    check_parts(300, 200, { { batch_part_kind::prefill, 300, 200 } }, true, true);
+    check_parts(300, 1, { { batch_part_kind::decode, 300, 1 } }, true, true);
 
-    std::printf("ok: two sequences, %zu states, both copy directions, page-aligned and tail-prefill splits\n",
+    std::printf("ok: two sequences, %zu states, both copy directions, page-aligned, tail-prefill and leading-partial splits\n",
                 states.size());
     return 0;
 }
