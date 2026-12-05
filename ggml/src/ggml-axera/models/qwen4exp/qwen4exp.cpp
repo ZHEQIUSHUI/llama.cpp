@@ -1239,7 +1239,7 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
     }();
     if (v.moe && moe_fresh && role == "pre_moe_256") {
         for (const io_desc & d : k.desc->in) {
-            if (d.name != "moe_out" && d.name != "moe_scratch") {
+            if (d.name != "moe_out") {
                 continue;
             }
             const auto it = rt.scratch.find(d.name);
