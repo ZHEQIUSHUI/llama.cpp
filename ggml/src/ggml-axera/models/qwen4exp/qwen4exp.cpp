@@ -1237,7 +1237,7 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
         const char * e = std::getenv("GGML_AXERA_Q4E_MOE_FRESH");
         return !e || std::atoi(e) != 0;
     }();
-    if (v.moe && moe_fresh) {
+    if (v.moe && moe_fresh && role == "pre_moe_256") {
         for (const io_desc & d : k.desc->in) {
             if (d.name != "moe_out" && d.name != "moe_scratch") {
                 continue;
