@@ -1251,9 +1251,18 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
         const char * e = std::getenv("GGML_AXERA_Q4E_MOE_FRESH");
         return !e || std::atoi(e) != 0;
     }();
-    if (v.moe && moe_fresh && role == "pre_moe_256") {
+    // `GGML_AXERA_Q4E_MOE_FRESH_ALL=1` extends the fresh-zero hypothesis to every
+    // MoE tier and both DDR staging buffers.  The d25 A/B showed the same mixer
+    // inputs producing different `res_out` already at layer 0, which then grows
+    // ~100x by layer 39; the likely seed is uninitialised moe_scratch/moe_out
+    // residue that only the 256 tier currently clears.
+    const bool moe_fresh_all = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_MOE_FRESH_ALL");
+        return e && std::atoi(e) != 0;
+    }();
+    if (v.moe && (moe_fresh_all || (moe_fresh && role == "pre_moe_256"))) {
         for (const io_desc & d : k.desc->in) {
-            if (d.name != "moe_out") {
+            if (d.name != "moe_out" && !(moe_fresh_all && d.name == "moe_scratch")) {
                 continue;
             }
             const auto it = rt.scratch.find(d.name);
@@ -1265,8 +1274,14 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
                            d.name.c_str(), d.bytes, it->second->size);
             }
             // A per-page probe binds moe_out at the page slice; zero the same
-            // slice rather than the base of the shared buffer.
-            uint8_t * dst = (uint8_t *) it->second->vir + (v.page >= 0 ? page_off : 0);
+            // slice rather than the base of the shared buffer.  moe_scratch is
+            // a shared per-call scratch and is always zeroed from its base.
+            const size_t fresh_off = (d.name == "moe_out" && v.page >= 0) ? page_off : 0;
+            if (fresh_off > it->second->size || d.bytes > it->second->size - fresh_off) {
+                GGML_ABORT("axera qwen4exp: MoE fresh %s slice [%zu,%zu) exceeds %zu\n",
+                           d.name.c_str(), fresh_off, fresh_off + d.bytes, it->second->size);
+            }
+            uint8_t * dst = (uint8_t *) it->second->vir + fresh_off;
             std::memset(dst, 0, d.bytes);
             flush_range(it->second, dst, d.bytes);
         }
