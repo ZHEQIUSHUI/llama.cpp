@@ -367,7 +367,8 @@ class qwen4exp final : public model {
     void init_layered_group(const qwen4exp_layers::plan & p, layered_runtime & rt);
     double run_layered_group_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
                                   const qwen4exp_layers::group_visit & v, int pages,
-                                  int valid_rows = -1, int moe_tier = -1);
+                                  int valid_rows = -1, int moe_tier = -1,
+                                  const char * role_override = nullptr);
     void load_weights();
     void reset_state();
     void copy_prefill_to_decode(bool invalidate_prefill);
@@ -1123,9 +1124,11 @@ static bool dump_layer_selected(int layer) {
 
 double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
                                         const qwen4exp_layers::group_visit & v, int pages,
-                                        int valid_rows, int moe_tier) {
+                                        int valid_rows, int moe_tier, const char * role_override) {
     std::string role;
-    if (v.moe) {
+    if (role_override) {
+        role = role_override;
+    } else if (v.moe) {
         if (moe_tier >= 0) {
             if ((size_t) moe_tier >= p.moe_tiers.size()) {
                 GGML_ABORT("axera qwen4exp: MoE tier %d is outside the manifest\n", moe_tier);
@@ -1154,7 +1157,8 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
         }
     }
     const kernel & k = man.get(role);
-    const std::string prof = "qwen4exp " + role + (v.moe ? " g" : " p") + std::to_string(v.moe ? pages : v.page);
+    const std::string prof = "qwen4exp " + role + (v.moe ? " g" : " p") +
+        std::to_string(v.moe ? pages : v.page) + (v.moe && v.page >= 0 ? "pg" + std::to_string(v.page) : "");
     const std::string bind_what = prof + " host_bind";
     axera_timer bind_timer(bind_what.c_str());
     auto & states = state_pre;
@@ -1163,7 +1167,11 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
     const size_t page_res = (size_t) p.page_rows * branches * hidden * sizeof(float);
     const size_t page_ffn = (size_t) p.page_rows * hidden * sizeof(ggml_bf16_t);
     const size_t page_inj = (size_t) p.page_rows * branches * sizeof(ggml_bf16_t);
-    const size_t poff = v.moe ? 0 : (size_t) v.page * page_res;
+    // A per-page MoE probe uses v.page >= 0 to bind this page's residual /
+    // mixed_ffn slices, exactly like a mixer call.  A normal group MoE keeps
+    // v.page == -1 and binds the whole group at offset 0.
+    const size_t page_off = v.page >= 0 ? (size_t) v.page * page_res : 0;
+    const size_t poff = v.moe ? page_off : (size_t) v.page * page_res;
 
     auto at = [](const axera_cmm & c, size_t off, size_t bytes) {
         return axera_io(c.get(), (uint8_t *) c->vir + off, bytes);
@@ -1184,17 +1192,23 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
             in.push_back(checked(rt.res[v.res_in], "residual", p.residual_bytes, poff, d.bytes,
                                  role.c_str(), d.name.c_str()));
         } else if (d.name == "res_mid" && v.moe) {
-            in.push_back(checked(rt.scratch.at("res_mid"), "res_mid", rt.scratch_b.at("res_mid"), 0,
+            in.push_back(checked(rt.scratch.at("res_mid"), "res_mid", rt.scratch_b.at("res_mid"), page_off,
                                  d.bytes, role.c_str(), d.name.c_str()));
         } else if (d.name == "mixed_ffn") {
-            const size_t off = v.moe ? 0 : (size_t) v.page * page_ffn;
+            const size_t off = v.page >= 0 ? (size_t) v.page * page_ffn : 0;
             in.push_back(checked(rt.scratch.at("mixed_ffn"), "mixed_ffn", rt.scratch_b.at("mixed_ffn"),
                                  off, d.bytes, role.c_str(), d.name.c_str()));
         } else if (d.name == "injection_ffn") {
-            const size_t off = v.moe ? 0 : (size_t) v.page * page_inj;
+            const size_t off = v.page >= 0 ? (size_t) v.page * page_inj : 0;
             in.push_back(checked(rt.scratch.at("injection_ffn"), "injection_ffn",
                                  rt.scratch_b.at("injection_ffn"), off, d.bytes,
                                  role.c_str(), d.name.c_str()));
+        } else if (d.name == "moe_out" && v.page >= 0) {
+            // moe_out is the per-page normalized-input staging for the 256-row
+            // per-page probe; a full group MoE keeps the legacy offset 0.
+            const size_t off = (size_t) v.page * page_ffn;
+            in.push_back(checked(rt.scratch.at("moe_out"), "moe_out", rt.scratch_b.at("moe_out"),
+                                 off, d.bytes, role.c_str(), d.name.c_str()));
         } else if (state_names.count(d.name)) {
             in.push_back(axera_io(states.at(d.name), d.bytes));
         } else if (dynamic_names.count(d.name)) {
@@ -1250,8 +1264,11 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
                 GGML_ABORT("axera qwen4exp: MoE fresh %s is %zu bytes, buffer %zu\n",
                            d.name.c_str(), d.bytes, it->second->size);
             }
-            std::memset(it->second->vir, 0, d.bytes);
-            flush_range(it->second, it->second->vir, d.bytes);
+            // A per-page probe binds moe_out at the page slice; zero the same
+            // slice rather than the base of the shared buffer.
+            uint8_t * dst = (uint8_t *) it->second->vir + (v.page >= 0 ? page_off : 0);
+            std::memset(dst, 0, d.bytes);
+            flush_range(it->second, dst, d.bytes);
         }
     }
 
@@ -1676,11 +1693,40 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 qwen4exp_layers::layer_first_path(layered_plan, chunk);
             const qwen4exp_layers::call * head_call = nullptr;
             int head_res_in = -1;
+            // P3 A/B probes.  Both default off so P1/P2 behaviour is unchanged.
+            // MOE_PER_PAGE runs the 256-row MoE kernel once per page (page-slice
+            // bindings) inside an otherwise layer-first group, isolating the
+            // "multi-page MoE grouping" hypothesis from the mixer ordering.
+            // MIXER_FLUSH invalidates the mixer state slices after every
+            // gdn/qsa/ple launch, emulating a host round-trip / cache sync.
+            const char * moe_pp_env = std::getenv("GGML_AXERA_Q4E_MOE_PER_PAGE");
+            const bool moe_per_page = moe_pp_env && std::atoi(moe_pp_env) != 0 &&
+                                      man.has("pre_moe_256");
+            const char * mixer_flush_env = std::getenv("GGML_AXERA_Q4E_MIXER_FLUSH");
+            const bool mixer_flush = mixer_flush_env && std::atoi(mixer_flush_env) != 0;
             for (const qwen4exp_layers::group_visit & v : path) {
                 if (v.moe) {
                     set_i32("layer_index", v.layer);
-                    const double ms = run_layered_group_step(layered_plan, layered_rt, v, chunk,
-                                                             run.rows, run.tier);
+                    double ms = 0.0;
+                    if (moe_per_page) {
+                        for (int page = 0; page < chunk; ++page) {
+                            const int valid_page = page == chunk - 1 ? run.valid_last : PREFILL_ROWS;
+                            if (valid_page < PREFILL_ROWS) {
+                                const size_t base = (size_t) page * PREFILL_ROWS;
+                                zero_rows("mixed_ffn", (size_t) hidden * sizeof(ggml_bf16_t),
+                                          (int64_t) base + valid_page, (int64_t) base + PREFILL_ROWS);
+                                zero_rows("injection_ffn", (size_t) branches * sizeof(ggml_bf16_t),
+                                          (int64_t) base + valid_page, (int64_t) base + PREFILL_ROWS);
+                            }
+                            qwen4exp_layers::group_visit pv = v;
+                            pv.page = page;
+                            ms += run_layered_group_step(layered_plan, layered_rt, pv, 1, valid_page,
+                                                         -1, "pre_moe_256");
+                        }
+                    } else {
+                        ms = run_layered_group_step(layered_plan, layered_rt, v, chunk,
+                                                    run.rows, run.tier);
+                    }
                     prof_prefill_kernel_ms += ms;
                     if (group_has_tail) {
                         prof_tail_kernel_ms += ms;
@@ -1708,6 +1754,31 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 }
                 const double ms = run_layered_group_step(layered_plan, layered_rt, v, chunk);
                 prof_prefill_kernel_ms += ms;
+                if (mixer_flush) {
+                    // Invalidate the state DDR the kernel just wrote so the next
+                    // page's launch cannot observe a stale host/CPU view.  This
+                    // is a diagnostic-only cache sync probe.
+                    const char * names[3] = {nullptr, nullptr, nullptr};
+                    if (c.kernel == qwen4exp_layers::kind::gdn) {
+                        names[0] = "gdn_state";
+                        names[1] = "gdn_conv";
+                    } else if (c.kernel == qwen4exp_layers::kind::qsa) {
+                        names[0] = "qsa_cache";
+                        names[1] = "qsa_raw";
+                        names[2] = "qsa_pooled";
+                    } else if (c.kernel == qwen4exp_layers::kind::ple) {
+                        names[0] = "ple_state";
+                    }
+                    for (const char * nm : names) {
+                        if (!nm) {
+                            continue;
+                        }
+                        const auto it = state_pre.find(nm);
+                        if (it != state_pre.end()) {
+                            invalidate_range(it->second, it->second->vir, it->second->size);
+                        }
+                    }
+                }
                 const bool tail_page = v.page == chunk - 1 && group_has_tail;
                 if (tail_page) {
                     prof_tail_kernel_ms += ms;
