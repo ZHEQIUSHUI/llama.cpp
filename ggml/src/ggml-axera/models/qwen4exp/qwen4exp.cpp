@@ -369,6 +369,37 @@ static void q8_row(const uint8_t * src, int64_t n, ggml_bf16_t * dst) {
     }
 }
 
+// The published fp8 GGUF stores these tables as ggml Q8_0, which the host
+// gathers a row at a time.  The community BF16 GGUF keeps token_embd BF16,
+// so quantize it once with the same ggml_quantize_chunk() the converter used.
+// The output is byte-identical to the fp8 GGUF's Q8_0 tensor (checked on x86
+// by ggml/src/ggml-axera/models/qwen4exp/tests/test-bf16-q8.cpp).
+static void bf16_table_to_q8(const ggml_tensor * t, std::vector<uint8_t> & dst, int64_t dst_row_bytes) {
+    const int64_t K = t->ne[0];
+    const int64_t N = ggml_nrows(t);
+    GGML_ASSERT(t->type == GGML_TYPE_BF16 && ggml_n_dims(t) == 2);
+    GGML_ASSERT(K > 0 && K % 32 == 0 && N > 0);
+    GGML_ASSERT(ggml_is_contiguous(t));
+    GGML_ASSERT(t->nb[1] == (size_t) K * sizeof(ggml_bf16_t));
+    GGML_ASSERT(dst_row_bytes == (int64_t) ggml_row_size(GGML_TYPE_Q8_0, K));
+
+    const int64_t src_row_bytes = (int64_t) t->nb[1];
+    dst.resize((size_t) N * (size_t) dst_row_bytes);
+    // Quantize a few rows per host-pool item; Q8_0 is row-local, so the
+    // chunk size does not change the bytes.
+    constexpr int64_t CHUNK_ROWS = 256;
+    const int64_t chunks = (N + CHUNK_ROWS - 1) / CHUNK_ROWS;
+    axera_host_pool().run(chunks, [&](int64_t ci) {
+        const int64_t r0 = ci * CHUNK_ROWS;
+        const int64_t nr = std::min(CHUNK_ROWS, N - r0);
+        std::vector<float> f((size_t) nr * (size_t) K);
+        const uint8_t * src = (const uint8_t *) t->data + (size_t) r0 * (size_t) src_row_bytes;
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, f.data(), nr * K);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), dst.data() + (size_t) r0 * (size_t) dst_row_bytes,
+                            0, nr, K, nullptr);
+    });
+}
+
 class qwen4exp final : public model {
     enum class state_side {
         none,
@@ -462,6 +493,11 @@ class qwen4exp final : public model {
     ngram_cfg      ngram;
     const ggml_tensor * tok_table = nullptr;
     const ggml_tensor * ple_table = nullptr;
+    // Q8_0 row views of the two GGUF tables.  The fp8 GGUF points these at its
+    // file mapping; the BF16 GGUF's token_embd is converted once into tok_q8.
+    std::vector<uint8_t> tok_q8, ple_q8;
+    const uint8_t * tok_data = nullptr;
+    const uint8_t * ple_data = nullptr;
     int64_t        tok_row_bytes = 0, ple_row_bytes = 0;
 
     std::vector<int32_t> tok_hist;
@@ -883,16 +919,34 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     rope_cos = (const float *) rope_map.p;
     rope_sin = rope_cos + (size_t) context * rotary;
 
-    if (tok_table->type != GGML_TYPE_Q8_0 || tok_table->ne[0] != hidden) {
-        GGML_ABORT("axera qwen4exp: token_embd is %s [%lld], expected Q8_0 [%d]\n", ggml_type_name(tok_table->type),
-                   (long long) tok_table->ne[0], hidden);
-    }
-    if (ple_table->type != GGML_TYPE_Q8_0 || ple_table->ne[0] != index_row) {
-        GGML_ABORT("axera qwen4exp: per_layer_token_embd is %s [%lld], expected Q8_0 [%d]\n",
-                   ggml_type_name(ple_table->type), (long long) ple_table->ne[0], index_row);
-    }
-    tok_row_bytes = (int64_t) ggml_row_size(tok_table->type, hidden);
-    ple_row_bytes = (int64_t) ggml_row_size(ple_table->type, index_row);
+    auto prepare_q8_table = [&](const ggml_tensor * tbl, const char * what,
+                                std::vector<uint8_t> & hold, const uint8_t *& rows, int64_t & row_bytes) {
+        const int64_t width = tbl->ne[0];
+        row_bytes = (int64_t) ggml_row_size(GGML_TYPE_Q8_0, width);
+        if (tbl->type == GGML_TYPE_Q8_0) {
+            rows = (const uint8_t *) tbl->data;
+            return;
+        }
+        if (tbl->type != GGML_TYPE_BF16) {
+            GGML_ABORT("axera qwen4exp: %s is %s [%lld], expected Q8_0 or BF16\n",
+                       what, ggml_type_name(tbl->type), (long long) width);
+        }
+        axera_timer timer("qwen4exp host_convert_gguf_q8");
+        const int64_t t0 = ggml_time_us();
+        bf16_table_to_q8(tbl, hold, row_bytes);
+        rows = hold.data();
+        const double sec = (ggml_time_us() - t0) / 1e6;
+        GGML_LOG_INFO("axera qwen4exp: %s BF16 [%lld,%lld] -> Q8_0 %.1f -> %.1f MiB in %.2f s "
+                      "(%zu chunks on the host pool)\n",
+                      what, (long long) width, (long long) ggml_nrows(tbl),
+                      (double) ggml_nbytes(tbl) / 1048576.0, (double) hold.size() / 1048576.0, sec,
+                      (size_t) ((ggml_nrows(tbl) + 255) / 256));
+        // The source mapping is no longer read; its pages can go back to the
+        // page cache while the Q8_0 copy stays in host memory.
+        axera_drop_mapped(tbl, true);
+    };
+    prepare_q8_table(tok_table, "token_embd", tok_q8, tok_data, tok_row_bytes);
+    prepare_q8_table(ple_table, "per_layer_token_embd", ple_q8, ple_data, ple_row_bytes);
 
     load_weights();
     for (const auto & [n, bytes] : state_pre_b) state_pre[n] = axera_cmm_alloc(bytes);
@@ -1706,14 +1760,13 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             GGML_ABORT("axera qwen4exp: %s\n", err.what());
         }
 
-        // P1: when one llama ubatch contains several 256-row pages, the
-        // board-validated `-ub 256` schedule runs every layer of page p before
-        // touching page p+1.  Keep layer-first as the default only if the
-        // caller explicitly opts out.  Splitting here reuses the same kernel
-        // sequence per page and lets the per-page MoE tier (and its
-        // allowed_rows contract) match the one-page invocation exactly.
+        // P1: when one llama ubatch contains several 256-row pages, a serial
+        // schedule runs every layer of page p before touching page p+1.  The
+        // board's final release A/B showed no precision gain and roughly 2x
+        // the time, so layer-first is the default; =1 keeps the serial mode
+        // for diagnosis.
         const char * serial_env = std::getenv("GGML_AXERA_Q4E_PAGE_SERIAL");
-        const bool page_serial = !serial_env || std::atoi(serial_env) != 0;
+        const bool page_serial = serial_env && *serial_env && std::atoi(serial_env) != 0;
         if (page_serial) {
             std::vector<qwen4exp_layers::prefill_run> per_page;
             per_page.reserve((size_t) T / PREFILL_ROWS + 1);
@@ -2695,7 +2748,7 @@ void qwen4exp::gather_token_rows(const int32_t * tokens, int T) {
             GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id,
                        (long long) tok_table->ne[1]);
         }
-        q8_row((const uint8_t *) tok_table->data + (size_t) id * tok_row_bytes, hidden, row.data());
+        q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, row.data());
         for (int b = 0; b < branches; ++b) {
             memcpy(xb.data() + ((size_t) r * branches + b) * hidden, row.data(), hidden * sizeof(ggml_bf16_t));
         }
@@ -2762,7 +2815,7 @@ void qwen4exp::gather_mixed_rows(const ggml_tensor * embd, const ggml_tensor * s
             if (id >= tok_table->ne[1]) {
                 GGML_ABORT("axera qwen4exp: token id %d outside [0, %lld)\n", id, (long long) tok_table->ne[1]);
             }
-            q8_row((const uint8_t *) tok_table->data + (size_t) id * tok_row_bytes, hidden, row.data());
+            q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, row.data());
             real_tokens[(size_t) r] = id;
         } else {
             ggml_fp32_to_bf16_row(src + r * hidden, row.data(), hidden);
@@ -2832,12 +2885,12 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
                 GGML_ABORT("axera qwen4exp: n-gram row %lld outside [0, %lld)\n", (long long) row,
                            (long long) ple_table->ne[1]);
             }
-            q8_row((const uint8_t *) ple_table->data + (size_t) row * ple_row_bytes, index_row,
+            q8_row(ple_data + (size_t) row * ple_row_bytes, index_row,
                    dst + (size_t) h * index_row);
         }
     }
-    // The 50.7 GiB table stays a file mapping and is read row by row; ask for
-    // its pages to be dropped once, after the first gather, not on every token.
+    // A Q8_0 table stays a file mapping and is read row by row; ask for its
+    // pages to be dropped once, after the first gather, not on every token.
     if (!ple_pages_queued) {
         axera_drop_file_pages(ple_table);
         ple_pages_queued = true;
@@ -3465,8 +3518,13 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         const int64_t aligned_start = c0 % PAGE == 0 ? c0 : c0 + (PAGE - c0 % PAGE);
         const int64_t after_prefix = c0 + T - aligned_start;
         const bool has_short_tail = after_prefix > 0 && after_prefix % PAGE != 0;
+        // GGML_AXERA_Q4E_PREFILL_LAYERS is an old pre-r15 name with no reader;
+        // leaving it unset is the board-validated one-layer-per-call schedule.
+        // Tail prefill is opt-in for release runs: the board-validated path
+        // sends the short tail through decode.  The manifest's tail_prefill
+        // still has to be true before =1 is accepted below.
         const char * tail_env = std::getenv("GGML_AXERA_Q4E_TAIL_PREFILL");
-        const bool tail_prefill = tail_env ? std::atoi(tail_env) != 0 : layered_plan.tail_prefill;
+        const bool tail_prefill = tail_env && *tail_env && std::atoi(tail_env) != 0;
         if (has_short_tail && tail_prefill) {
             if (!layered_plan.layer_first) {
                 GGML_ABORT("axera qwen4exp: GGML_AXERA_Q4E_TAIL_PREFILL requires layer-first prefill; "
