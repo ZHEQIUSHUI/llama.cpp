@@ -185,10 +185,10 @@ static void write_float_rows(const std::vector<float> & src, size_t rows, size_t
 }
 
 static size_t read_cmm_bf16_rows(const axera_cmm & c, size_t off, size_t rows, size_t row_elems,
-                                 std::vector<float> & dst) {
+                                 std::vector<float> & dst, size_t dst_off = 0) {
     const size_t n = rows * row_elems;
     const size_t bytes = n * sizeof(ggml_bf16_t);
-    if (off > c->size || bytes > c->size - off || n > dst.size()) {
+    if (off > c->size || bytes > c->size - off || n + dst_off > dst.size()) {
         GGML_ABORT("axera qwen4exp: selfcheck bf16 read [%zu,%zu) from %zu bytes\n", off,
                    off + bytes, c->size);
     }
@@ -198,7 +198,7 @@ static size_t read_cmm_bf16_rows(const axera_cmm & c, size_t off, size_t rows, s
     size_t nf = 0;
     for (size_t i = 0; i < n; ++i) {
         const float v = ggml_bf16_to_fp32(src[i]);
-        dst[i] = v;
+        dst[dst_off + i] = v;
         if (!std::isfinite(v)) {
             ++nf;
         }
@@ -253,10 +253,27 @@ struct selfcheck_page_data {
     std::vector<std::vector<float>> injection_attn;
     std::vector<std::vector<float>> mixed_ffn;
     std::vector<std::vector<float>> injection_ffn;
+    std::vector<std::vector<float>> moe_out;
     std::vector<float> ple;
     // Four non-finite counts per layer, in the order above.
     std::vector<size_t> aux_nf;
 };
+
+static void bytes_to_float_row(const uint8_t * p, size_t bytes, bool bf16,
+                               std::vector<float> & out) {
+    out.resize(bf16 ? bytes / 2 : bytes / 4);
+    if (bf16) {
+        const uint16_t * q = (const uint16_t *) p;
+        for (size_t i = 0; i < out.size(); ++i) {
+            const uint32_t bits = (uint32_t) q[i] << 16;
+            float v;
+            std::memcpy(&v, &bits, sizeof(v));
+            out[i] = v;
+        }
+    } else {
+        std::memcpy(out.data(), p, bytes);
+    }
+}
 
 static std::string asset_path(const manifest & m, const char * name) {
     const std::string a = m.dir + "/" + name;
@@ -411,6 +428,12 @@ class qwen4exp final : public model {
     std::map<std::string, axera_cmm>    weights;
     std::map<std::string, size_t>       state_pre_b, state_dec_b;
     std::map<std::string, axera_cmm>    state_pre, state_dec;
+    // Diagnostic decode selfcheck (GGML_AXERA_Q4E_DEC_SELFCHECK=1): the
+    // exact per-layer dec_* chain and dec_loop40 run from the same snapshot.
+    bool                                dec_selfcheck = false;
+    int                                 dec_selfcheck_tokens = 4;
+    std::map<std::string, axera_cmm>    state_sc;
+    std::map<std::string, std::vector<uint8_t>> sc_state_loop;
     std::map<std::string, size_t>       dyn_pre_b, dyn_dec_b;
     std::map<std::string, axera_cmm>    dyn_pre, dyn_dec;
     std::map<std::string, size_t>       dyn_ver_b;
@@ -472,6 +495,9 @@ class qwen4exp final : public model {
     int                  selfcheck_dec_row = 0;
     std::vector<std::vector<float>> selfcheck_dec_out;
     std::vector<std::vector<float>> selfcheck_dec_mid;
+    std::vector<std::vector<float>> selfcheck_dec_mixed_ffn;
+    std::vector<std::vector<float>> selfcheck_dec_injection_ffn;
+    std::vector<std::vector<float>> selfcheck_dec_moe_out;
     std::vector<float>   selfcheck_dec_ple;
 
     void init(const std::map<std::string, ggml_tensor *> & t);
@@ -513,6 +539,9 @@ class qwen4exp final : public model {
                             const selfcheck_page_data & pre, const std::string & dir,
                             int page_index, int token_cap);
     void run_layered_loop40(int64_t c0);
+    void run_layered_loop40_kernel(int64_t c0);
+    void run_layered_decode_steps(int64_t c0);
+    void run_layered_decode_selfcheck(int64_t c0);
     void run_dec_head_full(int64_t c0);
     bool run_dec_head_topk();
     void run_layered_verify(int64_t c0, int src_row);
@@ -868,6 +897,23 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     load_weights();
     for (const auto & [n, bytes] : state_pre_b) state_pre[n] = axera_cmm_alloc(bytes);
     for (const auto & [n, bytes] : state_dec_b) state_dec[n] = axera_cmm_alloc(bytes);
+    {
+        const char * sc = std::getenv("GGML_AXERA_Q4E_DEC_SELFCHECK");
+        dec_selfcheck = sc && *sc && std::atoi(sc) != 0 && man.has("dec_loop40");
+        const char * sct = std::getenv("GGML_AXERA_Q4E_DEC_SELFCHECK_TOKENS");
+        if (sct && *sct) {
+            dec_selfcheck_tokens = std::max(0, std::atoi(sct));
+        }
+        if (dec_selfcheck) {
+            size_t sn = 0;
+            for (const auto & [n, bytes] : state_dec_b) {
+                state_sc[n] = axera_cmm_alloc(bytes);
+                sn += bytes;
+            }
+            GGML_LOG_INFO("axera qwen4exp: decode selfcheck shadow state %.3f MiB, per-layer report for the first %d tokens\n",
+                          sn / 1048576.0, dec_selfcheck_tokens);
+        }
+    }
     for (const auto & [n, bytes] : dyn_pre_b) dyn_pre[n] = axera_cmm_alloc_raw(bytes);
     for (const auto & [n, bytes] : dyn_dec_b) dyn_dec[n] = axera_cmm_alloc_raw(bytes);
     for (const auto & [n, bytes] : dyn_ver_b) dyn_ver[n] = axera_cmm_alloc_raw(bytes);
@@ -1781,6 +1827,8 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                                                std::vector<float>(ffn_elems, 0.0f));
                 selfcheck_pre.injection_ffn.assign((size_t) n_layers,
                                                    std::vector<float>(inj_elems, 0.0f));
+                selfcheck_pre.moe_out.assign((size_t) n_layers,
+                                             std::vector<float>(page_elems, 0.0f));
                 selfcheck_pre.ple.assign(page_elems, 0.0f);
                 selfcheck_pre.aux_nf.assign((size_t) n_layers * 4, 0);
                 // state_pre still holds the state at the start of this page.
@@ -1962,6 +2010,9 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                         selfcheck_pre.aux_nf[layer * 4 + 3] = read_cmm_bf16_rows(
                             layered_rt.scratch.at("injection_ffn"), 0, rows, (size_t) branches,
                             selfcheck_pre.injection_ffn[layer]);
+                        read_cmm_bf16_rows(
+                            layered_rt.scratch.at("moe_out"), 0, rows, (size_t) hidden,
+                            selfcheck_pre.moe_out[layer]);
                     } else if (c.kernel == qwen4exp_layers::kind::ple) {
                         read_cmm_rows(layered_rt.res[v.res_out], 0, (size_t) run.valid_last,
                                       (size_t) branches * hidden, selfcheck_pre.ple);
@@ -2122,7 +2173,11 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
     seed_timer.stop();
 
     if (man.has("dec_loop40")) {
-        run_layered_loop40(c0);
+        if (dec_selfcheck) {
+            run_layered_decode_selfcheck(c0);
+        } else {
+            run_layered_loop40(c0);
+        }
         return;
     }
 
@@ -2153,6 +2208,16 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
                     read_cmm_rows(mid->second, 0, 1, row_elems,
                                   selfcheck_dec_mid[(size_t) c.layer], (size_t) selfcheck_dec_row);
                 }
+                const size_t off = (size_t) selfcheck_dec_row;
+                read_cmm_bf16_rows(layered_dec_rt.scratch.at("mixed_ffn"), 0, 1,
+                                   (size_t) hidden,
+                                   selfcheck_dec_mixed_ffn[(size_t) c.layer], off);
+                read_cmm_bf16_rows(layered_dec_rt.scratch.at("injection_ffn"), 0, 1,
+                                   (size_t) branches,
+                                   selfcheck_dec_injection_ffn[(size_t) c.layer], off);
+                read_cmm_bf16_rows(layered_dec_rt.scratch.at("moe_out"), 0, 1,
+                                   (size_t) hidden,
+                                   selfcheck_dec_moe_out[(size_t) c.layer], off);
             } else if (c.kernel == qwen4exp_layers::kind::ple) {
                 read_cmm_rows(layered_dec_rt.res[v.res_out], 0, 1, row_elems,
                               selfcheck_dec_ple, (size_t) selfcheck_dec_row);
@@ -2170,6 +2235,12 @@ void qwen4exp::run_selfcheck_page(int64_t page_c0, int src_row, const int32_t * 
     const size_t elems = (size_t) n * row_elems;
     selfcheck_dec_out.assign((size_t) n_layers, std::vector<float>(elems, 0.0f));
     selfcheck_dec_mid.assign((size_t) n_layers, std::vector<float>(elems, 0.0f));
+    selfcheck_dec_mixed_ffn.assign((size_t) n_layers,
+                                   std::vector<float>((size_t) n * hidden, 0.0f));
+    selfcheck_dec_injection_ffn.assign((size_t) n_layers,
+                                       std::vector<float>((size_t) n * branches, 0.0f));
+    selfcheck_dec_moe_out.assign((size_t) n_layers,
+                                 std::vector<float>((size_t) n * hidden, 0.0f));
     selfcheck_dec_ple.assign(elems, 0.0f);
 
     GGML_LOG_INFO("axera qwen4exp: selfcheck page %02d rows %d/%d starts at cell %lld\n",
@@ -2202,6 +2273,30 @@ void qwen4exp::run_selfcheck_page(int64_t page_c0, int src_row, const int32_t * 
                      page_index, layer, kind, n, nf[0], nf[1], nf[2], nf[3],
                      mid.pre_nf, mid.dec_nf, mid.cos, mid.max_abs, mid.pre_absmax, mid.dec_absmax,
                      out.pre_nf, out.dec_nf, out.cos, out.max_abs, out.pre_absmax, out.dec_absmax);
+        const selfcheck_cmp mf = compare_float_rows(
+            pre.mixed_ffn[(size_t) layer], selfcheck_dec_mixed_ffn[(size_t) layer],
+            (size_t) n * hidden);
+        const selfcheck_cmp inj = compare_float_rows(
+            pre.injection_ffn[(size_t) layer], selfcheck_dec_injection_ffn[(size_t) layer],
+            (size_t) n * branches);
+        const selfcheck_cmp mo = compare_float_rows(
+            pre.moe_out[(size_t) layer], selfcheck_dec_moe_out[(size_t) layer],
+            (size_t) n * hidden);
+        std::vector<float> pre_inc(elems), dec_inc(elems);
+        for (size_t i = 0; i < elems; ++i) {
+            pre_inc[i] = pre.out[(size_t) layer][i] - pre.mid[(size_t) layer][i];
+            dec_inc[i] = selfcheck_dec_out[(size_t) layer][i] - selfcheck_dec_mid[(size_t) layer][i];
+        }
+        const selfcheck_cmp inc = compare_float_rows(pre_inc, dec_inc, elems);
+        std::fprintf(stderr,
+                     "qwen4exp selfcheck_aux page=%02d layer=%02d kind=%s "
+                     "mixed_ffn cos=%.9f maxabs=%.6g "
+                     "injection_ffn cos=%.9f maxabs=%.6g "
+                     "moe_out cos=%.9f maxabs=%.6g "
+                     "moe_inc cos=%.9f maxabs=%.6g\n",
+                     page_index, layer, kind,
+                     mf.cos, mf.max_abs, inj.cos, inj.max_abs,
+                     mo.cos, mo.max_abs, inc.cos, inc.max_abs);
 
         std::snprintf(path, sizeof(path), "%s/pre_res_mid_layer%02d_page%02d.bin", dir.c_str(),
                       layer, page_index);
@@ -2246,6 +2341,9 @@ void qwen4exp::run_selfcheck_page(int64_t page_c0, int src_row, const int32_t * 
     copy_prefill_to_decode(true);
     selfcheck_dec_out.clear();
     selfcheck_dec_mid.clear();
+    selfcheck_dec_mixed_ffn.clear();
+    selfcheck_dec_injection_ffn.clear();
+    selfcheck_dec_moe_out.clear();
     selfcheck_dec_ple.clear();
 }
 
@@ -2343,7 +2441,7 @@ bool qwen4exp::run_dec_head_topk() {
     return true;
 }
 
-void qwen4exp::run_layered_loop40(int64_t c0) {
+void qwen4exp::run_layered_loop40_kernel(int64_t c0) {
     const kernel & loop = man.get("dec_loop40");
     auto & rt = layered_dec_rt;
     std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
@@ -2370,12 +2468,129 @@ void qwen4exp::run_layered_loop40(int64_t c0) {
     axera_timer timer("qwen4exp dec_loop40");
     loop.run(in, out, "qwen4exp dec_loop40");
     timer.stop();
+}
 
+void qwen4exp::run_layered_loop40(int64_t c0) {
+    run_layered_loop40_kernel(c0);
     const char * topk = std::getenv("GGML_AXERA_Q4E_HEAD_TOPK");
     if (topk && std::atoi(topk) != 0 && man.has("dec_head_topk") && run_dec_head_topk()) {
         return;
     }
     run_dec_head_full(c0);
+}
+
+void qwen4exp::run_layered_decode_steps(int64_t c0) {
+    auto set_i32 = [&](const char * name, int32_t v) {
+        auto it = dyn_dec.find(name);
+        if (it != dyn_dec.end()) {
+            memcpy(it->second->vir, &v, sizeof(v));
+            flush_range(it->second, it->second->vir, sizeof(v));
+        }
+    };
+    const std::vector<qwen4exp_layers::visit> path = qwen4exp_layers::execution_path(layered_dec_plan);
+    for (const qwen4exp_layers::visit & v : path) {
+        const qwen4exp_layers::call & c = *v.step;
+        if (c.layer >= 0) {
+            set_i32("layer_index", c.layer);
+        }
+        if (c.kernel == qwen4exp_layers::kind::gdn) {
+            set_i32("gdn_index", c.index);
+        } else if (c.kernel == qwen4exp_layers::kind::qsa) {
+            set_i32("qsa_index", c.index);
+        }
+        run_layered_call(layered_dec_plan, layered_dec_rt, true, c, v.res_in, v.res_out,
+                         "p" + std::to_string(c0 / PAGE));
+    }
+}
+
+void qwen4exp::run_layered_decode_selfcheck(int64_t c0) {
+    const size_t row_elems = (size_t) branches * hidden;
+    auto copy_state = [&](std::map<std::string, axera_cmm> & src,
+                          std::map<std::string, axera_cmm> & dst) {
+        for (auto & [n, c] : src) {
+            const size_t bytes = state_dec_b.at(n);
+            invalidate_range(c, c->vir, bytes);
+            memcpy(dst.at(n)->vir, c->vir, bytes);
+            flush_range(dst.at(n), dst.at(n)->vir, bytes);
+        }
+    };
+    auto restore_state = [&](std::map<std::string, std::vector<uint8_t>> & src) {
+        for (auto & [n, c] : state_dec) {
+            const size_t bytes = state_dec_b.at(n);
+            memcpy(c->vir, src.at(n).data(), bytes);
+            flush_range(c, c->vir, bytes);
+        }
+    };
+
+    copy_state(state_dec, state_sc);
+
+    run_layered_loop40_kernel(c0);
+    std::vector<float> loop_res(row_elems), loop_logits((size_t) vocab);
+    read_cmm_rows(layered_dec_rt.res[1], 0, 1, row_elems, loop_res);
+    run_dec_head_full(c0);
+    read_cmm_rows(layered_dec_rt.logits, 0, 1, (size_t) vocab, loop_logits);
+    for (auto & [n, c] : state_dec) {
+        const size_t bytes = state_dec_b.at(n);
+        auto & dst = sc_state_loop[n];
+        dst.resize(bytes);
+        invalidate_range(c, c->vir, bytes);
+        memcpy(dst.data(), c->vir, bytes);
+    }
+
+    copy_state(state_sc, state_dec);
+    run_layered_decode_steps(c0);
+    std::vector<float> old_res(row_elems), old_logits((size_t) vocab);
+    read_cmm_rows(layered_dec_rt.res[1], 0, 1, row_elems, old_res);
+    run_dec_head_full(c0);
+    read_cmm_rows(layered_dec_rt.logits, 0, 1, (size_t) vocab, old_logits);
+
+    const selfcheck_cmp ro = compare_float_rows(loop_res, old_res, row_elems);
+    const selfcheck_cmp lg = compare_float_rows(loop_logits, old_logits, (size_t) vocab);
+    int arg_loop = 0, arg_old = 0;
+    for (int i = 1; i < vocab; ++i) {
+        if (loop_logits[(size_t) i] > loop_logits[(size_t) arg_loop]) arg_loop = i;
+        if (old_logits[(size_t) i] > old_logits[(size_t) arg_old]) arg_old = i;
+    }
+    std::fprintf(stderr,
+                 "qwen4exp selfcheck dec token=%lld res_out loop_nf=%zu old_nf=%zu "
+                 "cos=%.9f maxabs=%.6g loop_absmax=%.6g old_absmax=%.6g "
+                 "logits cos=%.9f maxabs=%.6g argmax loop=%d old=%d\n",
+                 (long long) c0, ro.pre_nf, ro.dec_nf, ro.cos, ro.max_abs,
+                 ro.pre_absmax, ro.dec_absmax, lg.cos, lg.max_abs, arg_loop, arg_old);
+
+    if (c0 < dec_selfcheck_tokens) {
+        auto cmp_state = [&](const char * name, int layers, size_t per_row, bool bf16) {
+            auto it = state_dec.find(name);
+            if (it == state_dec.end()) {
+                return;
+            }
+            const auto & loop = sc_state_loop.at(name);
+            std::vector<uint8_t> row(per_row);
+            std::vector<float> a, b;
+            for (int l = 0; l < layers; ++l) {
+                uint8_t * p = (uint8_t *) it->second->vir + (size_t) l * per_row;
+                invalidate_range(it->second, p, per_row);
+                memcpy(row.data(), p, per_row);
+                bytes_to_float_row(row.data(), per_row, bf16, a);
+                bytes_to_float_row(loop.data() + (size_t) l * per_row, per_row, bf16, b);
+                const selfcheck_cmp cc = compare_float_rows(a, b, a.size());
+                std::fprintf(stderr,
+                             "qwen4exp selfcheck dec token=%lld %s[%02d] loop_nf=%zu old_nf=%zu "
+                             "cos=%.9f maxabs=%.6g loop_absmax=%.6g old_absmax=%.6g\n",
+                             (long long) c0, name, l, cc.pre_nf, cc.dec_nf, cc.cos,
+                             cc.max_abs, cc.pre_absmax, cc.dec_absmax);
+            }
+        };
+        cmp_state("gdn_state", n_gdn, state_dec_b.at("gdn_state") / (size_t) n_gdn, false);
+        cmp_state("gdn_conv", n_gdn, state_dec_b.at("gdn_conv") / (size_t) n_gdn, true);
+        cmp_state("qsa_cache", n_qsa, state_dec_b.at("qsa_cache") / (size_t) n_qsa, true);
+        cmp_state("qsa_raw", n_qsa, state_dec_b.at("qsa_raw") / (size_t) n_qsa, true);
+        cmp_state("qsa_pooled", n_qsa, state_dec_b.at("qsa_pooled") / (size_t) n_qsa, true);
+        cmp_state("ple_state", 1, state_dec_b.at("ple_state"), true);
+    }
+
+    // Leave the live state holding the production loop40 result.
+    restore_state(sc_state_loop);
 }
 
 void qwen4exp::run_layered_verify(int64_t c0, int src_row) {
