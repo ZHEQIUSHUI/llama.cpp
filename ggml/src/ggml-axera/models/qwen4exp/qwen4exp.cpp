@@ -1066,6 +1066,7 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
 }
 
 void qwen4exp::reset_state() {
+    axera_timer reset_timer("qwen4exp host_reset_state");
     auto reset_one = [](const axera_cmm & c, size_t bytes) {
         const qwen4exp_state::range_ops ops = {
             [&c](void * p, size_t n) { invalidate_range(c, p, n); },
@@ -1729,6 +1730,9 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
     if (c0 % PAGE != 0) {
         GGML_ABORT("axera qwen4exp: layered prefill starts at cell %lld, not a page boundary\n", (long long) c0);
     }
+    const char * prefill_prof_env = std::getenv("GGML_AXERA_Q4E_PROF_CALL");
+    const bool prof_call = prefill_prof_env && *prefill_prof_env && std::atoi(prefill_prof_env) != 0;
+    const auto prefill_t0 = std::chrono::steady_clock::now();
     auto set_i32 = [&](const char * name, int32_t v) {
         auto it = dyn_pre.find(name);
         if (it != dyn_pre.end()) {
@@ -1828,6 +1832,7 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
 
         for (const qwen4exp_layers::prefill_run & run : runs) {
             const auto group_t0 = std::chrono::steady_clock::now();
+            const double group_kernel_t0 = prof_prefill_kernel_ms;
             const qwen4exp_layers::moe_tier & tier = layered_plan.moe_tiers.at((size_t) run.tier);
             const int chunk = run.pages;
             const bool group_has_tail = run.valid_last < PREFILL_ROWS;
@@ -1895,9 +1900,12 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             GGML_ASSERT((size_t) chunk_src * branches * hidden + n <= xb.size());
             const ggml_bf16_t * src = xb.data() + (size_t) chunk_src * branches * hidden;
             axera_timer seed_timer("qwen4exp host_seed_residual");
-            for (size_t i = 0; i < n; ++i) {
-                seed[i] = ggml_bf16_to_fp32(src[i]);
-            }
+            const size_t seed_row = (size_t) branches * hidden;
+            axera_host_pool().run((int64_t) (n / seed_row), [&](int64_t r) {
+                const ggml_bf16_t * s = src + (size_t) r * seed_row;
+                float * d = seed + (size_t) r * seed_row;
+                for (size_t j = 0; j < seed_row; ++j) d[j] = ggml_bf16_to_fp32(s[j]);
+            });
             flush_range(layered_rt.res[0], seed, n * sizeof(float));
             if (tier.rows > run.rows) {
                 const size_t row_bytes = (size_t) branches * hidden * sizeof(float);
@@ -2143,9 +2151,12 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                                 graph_rows.push_back(chunk_out[row]);
                             }
                         }
-                        publish_many(layered_rt.logits, src_rows.data(), graph_rows.data(),
-                                     (int) src_rows.size(), logits,
-                                     chunk_c0 + (int64_t) page * PREFILL_ROWS);
+                        {
+                            axera_timer pub_timer("qwen4exp host_publish_logits");
+                            publish_many(layered_rt.logits, src_rows.data(), graph_rows.data(),
+                                         (int) src_rows.size(), logits,
+                                         chunk_c0 + (int64_t) page * PREFILL_ROWS);
+                        }
                     }
                 }
             }
@@ -2161,8 +2172,23 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 dump_group = false;
                 dump_first_group = false;
             }
-            prof_prefill_wall_ms += std::chrono::duration<double, std::milli>(
+            const double group_wall_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - group_t0).count();
+            if (prof_call) {
+                std::fprintf(stderr,
+                             "qwen4exp group: first_page=%d pages=%d rows=%d valid_last=%d tier=%s "
+                             "group_wall_ms=%.1f kernel_ms=%.1f kernel_out_ms=%.1f\n",
+                             run.first_page, run.pages, run.rows, run.valid_last, tier.role.c_str(),
+                             group_wall_ms, prof_prefill_kernel_ms - group_kernel_t0,
+                             std::max(0.0, group_wall_ms - (prof_prefill_kernel_ms - group_kernel_t0)));
+            }
+            prof_prefill_wall_ms += group_wall_ms;
+        }
+        if (prof_call) {
+            std::fprintf(stderr, "qwen4exp call done: c0=%lld T=%d wall_ms=%.1f prefill_kernel_ms=%.1f kernel_out_ms=%.1f\n",
+                         (long long) c0, T,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefill_t0).count(),
+                         prof_prefill_kernel_ms, std::max(0.0, prof_prefill_wall_ms - prof_prefill_kernel_ms));
         }
         return;
     }
@@ -2177,9 +2203,12 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
     GGML_ASSERT((size_t) src_row * branches * hidden + n <= xb.size());
     const ggml_bf16_t * src = xb.data() + (size_t) src_row * branches * hidden;
     axera_timer seed_timer("qwen4exp host_seed_residual");
-    for (size_t i = 0; i < n; ++i) {
-        seed[i] = ggml_bf16_to_fp32(src[i]);
-    }
+    const size_t seed_row = (size_t) branches * hidden;
+    axera_host_pool().run((int64_t) (n / seed_row), [&](int64_t r) {
+        const ggml_bf16_t * s = src + (size_t) r * seed_row;
+        float * d = seed + (size_t) r * seed_row;
+        for (size_t j = 0; j < seed_row; ++j) d[j] = ggml_bf16_to_fp32(s[j]);
+    });
     flush_range(layered_rt.res[0], seed, n * sizeof(float));
     seed_timer.stop();
 
@@ -2219,9 +2248,12 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
     GGML_ASSERT((size_t) src_row * branches * hidden + n <= xb.size());
     const ggml_bf16_t * src = xb.data() + (size_t) src_row * branches * hidden;
     axera_timer seed_timer("qwen4exp host_seed_residual");
-    for (size_t i = 0; i < n; ++i) {
-        seed[i] = ggml_bf16_to_fp32(src[i]);
-    }
+    const size_t seed_row = (size_t) branches * hidden;
+    axera_host_pool().run((int64_t) (n / seed_row), [&](int64_t r) {
+        const ggml_bf16_t * s = src + (size_t) r * seed_row;
+        float * d = seed + (size_t) r * seed_row;
+        for (size_t j = 0; j < seed_row; ++j) d[j] = ggml_bf16_to_fp32(s[j]);
+    });
     flush_range(layered_dec_rt.res[0], seed, n * sizeof(float));
     seed_timer.stop();
 
@@ -2668,9 +2700,12 @@ void qwen4exp::run_layered_verify(int64_t c0, int src_row) {
     GGML_ASSERT((size_t) src_row * branches * hidden + n <= xb.size());
     const ggml_bf16_t * src = xb.data() + (size_t) src_row * branches * hidden;
     axera_timer seed_timer("qwen4exp host_seed_residual");
-    for (size_t i = 0; i < n; ++i) {
-        seed[i] = ggml_bf16_to_fp32(src[i]);
-    }
+    const size_t seed_row = (size_t) branches * hidden;
+    axera_host_pool().run((int64_t) (n / seed_row), [&](int64_t r) {
+        const ggml_bf16_t * s = src + (size_t) r * seed_row;
+        float * d = seed + (size_t) r * seed_row;
+        for (size_t j = 0; j < seed_row; ++j) d[j] = ggml_bf16_to_fp32(s[j]);
+    });
     flush_range(layered_ver_rt.res[0], seed, n * sizeof(float));
     seed_timer.stop();
 
@@ -2741,18 +2776,18 @@ void qwen4exp::verify_rewind(int64_t c0) {
 void qwen4exp::gather_token_rows(const int32_t * tokens, int T) {
     axera_timer timer("qwen4exp host_gather_token_rows");
     xb.resize((size_t) T * branches * hidden);
-    std::vector<ggml_bf16_t> row(hidden);
-    for (int r = 0; r < T; ++r) {
+    axera_host_pool().run(T, [&](int64_t r) {
         const int64_t id = tokens[r];
         if (id < 0 || id >= tok_table->ne[1]) {
             GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id,
                        (long long) tok_table->ne[1]);
         }
-        q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, row.data());
-        for (int b = 0; b < branches; ++b) {
-            memcpy(xb.data() + ((size_t) r * branches + b) * hidden, row.data(), hidden * sizeof(ggml_bf16_t));
+        ggml_bf16_t * dst = xb.data() + (size_t) r * branches * hidden;
+        q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, dst);
+        for (int b = 1; b < branches; ++b) {
+            memcpy(dst + (size_t) b * hidden, dst, (size_t) hidden * sizeof(ggml_bf16_t));
         }
-    }
+    });
 }
 
 void qwen4exp::gather_embd_rows(const ggml_tensor * embd, int T) {
@@ -2855,10 +2890,12 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         GGML_ABORT("axera qwen4exp: token history %zu, batch starts at %lld + %d\n", all.size(), (long long) c0, T);
     }
     const uint64_t MASK = ~0ull;
-    std::vector<int64_t> rows(heads);
-    for (int i = 0; i < T; ++i) {
+    axera_host_pool().run(T, [&](int64_t i) {
+        thread_local std::vector<int64_t> ctx;
+        thread_local std::vector<int64_t> rows;
+        ctx.resize((size_t) ngram.ngram_size);
+        rows.resize((size_t) heads);
         const int64_t p = c0 + i;
-        std::vector<int64_t> ctx(ngram.ngram_size);
         ctx[0] = all[p];
         bool cut = false;
         for (int s = 1; s < ngram.ngram_size; ++s) {
@@ -2888,7 +2925,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
             q8_row(ple_data + (size_t) row * ple_row_bytes, index_row,
                    dst + (size_t) h * index_row);
         }
-    }
+    });
     // A Q8_0 table stays a file mapping and is read row by row; ask for its
     // pages to be dropped once, after the first gather, not on every token.
     if (!ple_pages_queued) {
@@ -3340,6 +3377,9 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     if (T <= 0) {
         GGML_ABORT("axera qwen4exp: empty token batch\n");
     }
+    const char * prof_call_env = std::getenv("GGML_AXERA_Q4E_PROF_CALL");
+    const bool prof_call = prof_call_env && *prof_call_env && std::atoi(prof_call_env) != 0;
+    const auto prof_call_t0 = std::chrono::steady_clock::now();
     const int32_t * text_tokens = (const int32_t *) inp_tokens->data;
     std::vector<int32_t> p4((size_t) T * 4), pos(T), lin(T);
     const int32_t * gp = (const int32_t *) inp_pos->data;
@@ -3562,6 +3602,15 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 }
             }
             parts = std::move(merged);
+        }
+        if (prof_call) {
+            std::fprintf(stderr, "qwen4exp call: c0=%lld T=%d layer_first=%d tail_prefill=%d parts=%zu\n",
+                         (long long) c0, T, (int) layered_plan.layer_first, (int) tail_prefill, parts.size());
+            for (const qwen4exp_state::batch_part & part : parts) {
+                std::fprintf(stderr, "qwen4exp part: %s start=%lld rows=%d\n",
+                             part.kind == qwen4exp_state::batch_part_kind::prefill ? "prefill" : "decode",
+                             (long long) part.start, part.rows);
+            }
         }
         for (const qwen4exp_state::batch_part & part : parts) {
             const int64_t off = part.start - c0;
