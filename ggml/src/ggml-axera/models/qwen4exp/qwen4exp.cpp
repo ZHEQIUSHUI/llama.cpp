@@ -71,6 +71,7 @@ const std::set<std::string> dynamic_names = {
 // Layered kernels receive these activations as IO slots rather than banks.
 const std::set<std::string> layered_io_names = {
     "res_in", "res_mid", "mixed_attn", "injection_attn", "mixed_ffn", "injection_ffn", "moe_out", "moe_scratch", "mixed",
+    "ple_tmp", "gdn_state_sel", "gdn_conv_sel", "cand_ids", "cand_logits", "partial_scores",
 };
 
 struct ngram_cfg {
@@ -391,6 +392,9 @@ class qwen4exp final : public model {
                              const int32_t * pos4, bool mrope, const int32_t * out_rows,
                              ggml_tensor * logits);
     void run_layered_decode(int64_t c0, int src_row);
+    void run_layered_loop40(int64_t c0);
+    void run_dec_head_full(int64_t c0);
+    bool run_dec_head_topk();
     void run_layered_verify(int64_t c0, int src_row);
     void verify_rewind(int64_t c0);
     void dump_sequence_decode_state(int64_t c0);
@@ -690,6 +694,17 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         bind_assets(man.get("dec_qsa"), false, seen);
         bind_assets(man.get("dec_ple"), false, seen);
         bind_assets(man.get("dec_head"), false, seen);
+    }
+    // R16 single-launch decode.  These roles are optional: a manifest without
+    // them keeps the legacy per-layer decode path unchanged.
+    if (man.has("dec_loop40")) {
+        bind_assets(man.get("dec_loop40"), false, seen);
+    }
+    if (man.has("dec_head_topk")) {
+        bind_assets(man.get("dec_head_topk"), false, seen);
+    }
+    if (man.has("dec_head_select")) {
+        bind_assets(man.get("dec_head_select"), false, seen);
     }
     if (layered_ver) {
         bind_assets(man.get("ver_gdn"), false, seen, true);
@@ -1736,6 +1751,11 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
     flush_range(layered_dec_rt.res[0], seed, n * sizeof(float));
     seed_timer.stop();
 
+    if (man.has("dec_loop40")) {
+        run_layered_loop40(c0);
+        return;
+    }
+
     const std::vector<qwen4exp_layers::visit> path = qwen4exp_layers::execution_path(layered_dec_plan);
     for (const qwen4exp_layers::visit & v : path) {
         const qwen4exp_layers::call & c = *v.step;
@@ -1750,6 +1770,135 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
         run_layered_call(layered_dec_plan, layered_dec_rt, true, c, v.res_in, v.res_out,
                          "p" + std::to_string(c0 / PAGE));
     }
+}
+
+void qwen4exp::run_dec_head_full(int64_t c0) {
+    qwen4exp_layers::call head_call;
+    head_call.kernel = qwen4exp_layers::kind::head;
+    run_layered_call(layered_dec_plan, layered_dec_rt, true, head_call, 1, 0,
+                     "p" + std::to_string(c0 / PAGE));
+}
+
+bool qwen4exp::run_dec_head_topk() {
+    auto & rt = layered_dec_rt;
+    if (!rt.scratch.count("partial_scores") || !rt.scratch.count("cand_ids") ||
+        !rt.scratch.count("cand_logits") || !rt.scratch.count("head_mixed")) {
+        return false;
+    }
+    auto bind_inputs = [&](const kernel & k, std::vector<AX_ENGINE_IO_BUFFER_T> & in) {
+        in.reserve(k.desc->in.size());
+        for (const io_desc & d : k.desc->in) {
+            if (d.name == "res_in") {
+                in.push_back(axera_io(rt.res[1], d.bytes));
+            } else if (d.name == "mixed") {
+                in.push_back(axera_io(rt.scratch.at("head_mixed"), d.bytes));
+            } else if (state_names.count(d.name)) {
+                in.push_back(axera_io(state_dec.at(d.name), d.bytes));
+            } else if (dynamic_names.count(d.name)) {
+                in.push_back(axera_io(dyn_dec.at(d.name), d.bytes));
+            } else if (rt.scratch.count(d.name)) {
+                in.push_back(axera_io(rt.scratch.at(d.name), d.bytes));
+            } else {
+                in.push_back(axera_io(weights.at(d.name), d.bytes));
+            }
+        }
+    };
+
+    if (!man.has("dec_head_select")) {
+        return false;
+    }
+    const kernel & sel = man.get("dec_head_select");
+    {
+        std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+        bind_inputs(sel, in);
+        for (const io_desc & d : sel.desc->out) {
+            out.push_back(axera_io(rt.scratch.at(d.name), d.bytes));
+        }
+        axera_timer timer("qwen4exp dec_head_select");
+        sel.run(in, out, "qwen4exp dec_head_select");
+        timer.stop();
+        auto it = rt.scratch.find("partial_scores");
+        if (it != rt.scratch.end()) {
+            invalidate_range(it->second, it->second->vir, rt.scratch_b.at("partial_scores"));
+        }
+    }
+
+    const size_t vocab = rt.scratch_b.at("partial_scores") / sizeof(float);
+    const int    k = (int) (rt.scratch_b.at("cand_ids") / sizeof(int32_t));
+    const float * scores = (const float *) rt.scratch.at("partial_scores")->vir;
+    std::vector<std::pair<float, int32_t>> best(vocab);
+    for (size_t i = 0; i < vocab; ++i) {
+        best[i] = { scores[i], (int32_t) i };
+    }
+    std::nth_element(best.begin(), best.begin() + k, best.end(),
+                     [](const auto & a, const auto & b) { return a.first > b.first; });
+    best.resize((size_t) k);
+    std::sort(best.begin(), best.end(),
+              [](const auto & a, const auto & b) { return a.first > b.first; });
+    int32_t * ids = (int32_t *) rt.scratch.at("cand_ids")->vir;
+    for (int i = 0; i < k; ++i) {
+        ids[i] = best[(size_t) i].second;
+    }
+    flush_range(rt.scratch.at("cand_ids"), ids, (size_t) k * sizeof(int32_t));
+
+    const kernel & head = man.get("dec_head_topk");
+    {
+        std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+        bind_inputs(head, in);
+        for (const io_desc & d : head.desc->out) {
+            out.push_back(axera_io(rt.scratch.at(d.name), d.bytes));
+        }
+        axera_timer timer("qwen4exp dec_head_topk");
+        head.run(in, out, "qwen4exp dec_head_topk");
+        timer.stop();
+    }
+
+    auto cl_it = rt.scratch.find("cand_logits");
+    invalidate_range(cl_it->second, cl_it->second->vir, rt.scratch_b.at("cand_logits"));
+    const float * cand = (const float *) cl_it->second->vir;
+    float * logits = (float *) rt.logits->vir;
+    const size_t total = rt.logits_b / sizeof(float);
+    std::fill(logits, logits + total, -INFINITY);
+    for (int i = 0; i < k; ++i) {
+        logits[ids[i]] = cand[i];
+    }
+    flush_range(rt.logits, logits, rt.logits_b);
+    return true;
+}
+
+void qwen4exp::run_layered_loop40(int64_t c0) {
+    const kernel & loop = man.get("dec_loop40");
+    auto & rt = layered_dec_rt;
+    std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+    in.reserve(loop.desc->in.size());
+    for (const io_desc & d : loop.desc->in) {
+        if (d.name == "res_in") {
+            in.push_back(axera_io(rt.res[0], d.bytes));
+        } else if (state_names.count(d.name)) {
+            in.push_back(axera_io(state_dec.at(d.name), d.bytes));
+        } else if (dynamic_names.count(d.name)) {
+            in.push_back(axera_io(dyn_dec.at(d.name), d.bytes));
+        } else if (rt.scratch.count(d.name)) {
+            in.push_back(axera_io(rt.scratch.at(d.name), d.bytes));
+        } else {
+            in.push_back(axera_io(weights.at(d.name), d.bytes));
+        }
+    }
+    for (const io_desc & d : loop.desc->out) {
+        if (d.name != "res_out") {
+            GGML_ABORT("axera qwen4exp: dec_loop40 unexpected output %s\n", d.name.c_str());
+        }
+        out.push_back(axera_io(rt.res[1], d.bytes));
+    }
+    axera_timer timer("qwen4exp dec_loop40");
+    loop.run(in, out, "qwen4exp dec_loop40");
+    timer.stop();
+
+    const char * topk = std::getenv("GGML_AXERA_Q4E_HEAD_TOPK");
+    if (topk && std::atoi(topk) != 0 && man.has("dec_head_topk") && run_dec_head_topk()) {
+        return;
+    }
+    run_dec_head_full(c0);
 }
 
 void qwen4exp::run_layered_verify(int64_t c0, int src_row) {

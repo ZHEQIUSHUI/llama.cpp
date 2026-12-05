@@ -2002,6 +2002,8 @@ int llama_perplexity(int argc, char ** argv) {
     // Perplexity reads the full logits rows. The fused lm_head.topk head is meant for a sampler chain and only
     // publishes its candidates, so keep the backend on the full-row head even though common_init creates a sampler.
     params.sampling.npu_sampling = false;
+    // The Qwen4-Exp adapter has its own top-8k head switch; perplexity needs the full distribution.
+    setenv("GGML_AXERA_Q4E_HEAD_TOPK", "0", 1);
 
     const int32_t n_ctx = params.n_ctx;
     if (n_ctx <= 0) {
