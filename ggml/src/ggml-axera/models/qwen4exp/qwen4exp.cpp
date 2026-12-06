@@ -3048,11 +3048,17 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_PREFETCH");
         return !e || !*e || std::atoi(e) != 0;
     }();
+    const bool willneed = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_WILLNEED");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
     // The 24 row addresses are effectively random in the 21.8 GB PLE table.
     // Start the next few rows while q8_row() converts the current one; this is
     // only a cache hint, so the selected rows and every output byte are
     // unchanged.  An index row is 136 bytes for the released model.
     constexpr int PREFETCH_ROWS = 4;
+    std::vector<int64_t> rows_all((size_t) T * heads);
+    static const long pg = sysconf(_SC_PAGESIZE);
     const uint64_t MASK = ~0ull;
     axera_host_pool().run(T, [&](int64_t i) {
         thread_local std::vector<int64_t> ctx;
@@ -3079,21 +3085,39 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
                 rows[hi] = ngram.offsets[hi] + (int64_t) (mixed % (uint64_t) ngram.sizes[hi]);
             }
         }
-        ggml_bf16_t * dst = pleb.data() + (size_t) i * heads * index_row;
         for (int h = 0; h < heads; ++h) {
-            if (prefetch && h + PREFETCH_ROWS < heads) {
-                const int64_t next = rows[(size_t) (h + PREFETCH_ROWS)];
-                const uint8_t * src = ple_data + (size_t) next * ple_row_bytes;
-                __builtin_prefetch(src, 0, 1);
-                __builtin_prefetch(src + 64, 0, 1);
-                __builtin_prefetch(src + 128, 0, 1);
-            }
             const int64_t row = rows[h];
             if (row < 0 || row >= ple_table->ne[1]) {
                 GGML_ABORT("axera qwen4exp: n-gram row %lld outside [0, %lld)\n", (long long) row,
                            (long long) ple_table->ne[1]);
             }
-            q8_row(ple_data + (size_t) row * ple_row_bytes, index_row,
+            rows_all[(size_t) i * heads + h] = row;
+        }
+        // The table is a 21.8 GB file mapping.  Demand-faulting 93k random
+        // rows at valid=3908 costs hundreds of ms.  Tell the kernel about all
+        // pages before the conversion pass so the random reads start in
+        // parallel instead of one fault per q8_row().
+        if (willneed) {
+            for (int h = 0; h < heads; ++h) {
+                const uintptr_t a = (uintptr_t) (ple_data + (size_t) rows[(size_t) h] * ple_row_bytes);
+                const uintptr_t b = a + (uintptr_t) ple_row_bytes;
+                const uintptr_t pa = a & ~(uintptr_t) (pg - 1);
+                const uintptr_t pb = (b + (uintptr_t) pg - 1) & ~(uintptr_t) (pg - 1);
+                (void) madvise((void *) pa, (size_t) (pb - pa), MADV_WILLNEED);
+            }
+        }
+    });
+    axera_host_pool().run(T, [&](int64_t i) {
+        ggml_bf16_t * dst = pleb.data() + (size_t) i * heads * index_row;
+        const int64_t * rows = rows_all.data() + (size_t) i * heads;
+        for (int h = 0; h < heads; ++h) {
+            if (prefetch && h + PREFETCH_ROWS < heads) {
+                const uint8_t * src = ple_data + (size_t) rows[h + PREFETCH_ROWS] * ple_row_bytes;
+                __builtin_prefetch(src, 0, 1);
+                __builtin_prefetch(src + 64, 0, 1);
+                __builtin_prefetch(src + 128, 0, 1);
+            }
+            q8_row(ple_data + (size_t) rows[h] * ple_row_bytes, index_row,
                    dst + (size_t) h * index_row);
         }
     });
