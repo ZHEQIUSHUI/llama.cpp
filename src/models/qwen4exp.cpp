@@ -2,9 +2,12 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "ggml-axera.h"
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
+#include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1269,6 +1272,22 @@ public:
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
 
+    // The AXERA qwen4exp adapter does not execute this graph's get_rows node:
+    // qwen4exp::gather_ngram builds the same n-gram rows from the converted
+    // Q8_0 table and feeds ple_embd to the kernels directly.  Computing and
+    // prefetching the dead graph input costs hundreds of milliseconds on a
+    // long prompt, so skip it when the graph tensor lives on AXERA.  A CPU
+    // backend still takes the original path.  GGML_AXERA_Q4E_PLE_INPUT=1 is
+    // an A/B escape hatch that forces the old staging for profiling.
+    const char * force_env = std::getenv("GGML_AXERA_Q4E_PLE_INPUT");
+    const bool   force     = force_env && *force_env && std::atoi(force_env) != 0;
+    if (!force && rows->buffer &&
+        std::strcmp(ggml_backend_buffer_name(rows->buffer), GGML_AXERA_NAME) == 0) {
+        return;
+    }
+    const bool    prof = std::getenv("LLAMA_GRAPH_PROF") != nullptr;
+    const int64_t t0   = prof ? ggml_time_us() : 0;
+
     // an image arrives as an embd batch, so ubatch->token is null, but every position still needs a row for ggml_get_rows
     // stand in the image token id that the reference hashes, or EOS if the file has no such key
     // gemma3n and gemma4 do the same with a hardcoded row 0 of per_layer_token_embd.
@@ -1298,6 +1317,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
     mctx->get_prev_tokens(*ubatch, n_prev, prev);
+    const int64_t t1 = prof ? ggml_time_us() : 0;
 
     for (int64_t i = 0; i < n_tokens; ++i) {
         // an EOS in the window resets everything at or before it
@@ -1326,17 +1346,27 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             }
         }
     }
+    const int64_t t2 = prof ? ggml_time_us() : 0;
 
+    bool prefetch = false;
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
-        const bool prefetch = model.can_prefetch.count(ple);
+        prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
     }
+    const int64_t t3 = prof ? ggml_time_us() : 0;
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+    const int64_t t4 = prof ? ggml_time_us() : 0;
+    if (prof && n_tokens > 1) {
+        fprintf(stderr,
+                "PLE input: prev %.3f, hash %.3f, prefetch %.3f (%s), set %.3f, total %.3f ms\n",
+                (t1 - t0) / 1e3, (t2 - t1) / 1e3, (t3 - t2) / 1e3, prefetch ? "yes" : "no",
+                (t4 - t3) / 1e3, (t4 - t0) / 1e3);
+    }
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.

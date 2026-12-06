@@ -21,6 +21,14 @@ void copy_layers(const extent & e, void * src, void * dst, size_t src_bytes, siz
         ops.invalidate(src, src_bytes);
     }
 
+    if (src_bytes == dst_bytes) {
+        std::memcpy(dst, src, src_bytes);
+        if (ops.flush) {
+            ops.flush(dst, dst_bytes);
+        }
+        return;
+    }
+
     const size_t sb = src_bytes / n_layers;
     const size_t db = dst_bytes / n_layers;
     const size_t copied = std::min(sb, db);

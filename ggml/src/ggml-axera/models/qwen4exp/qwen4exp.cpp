@@ -865,6 +865,9 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         if (layered_plan.layer_first) {
             bind_assets(man.get("pre_gdn"), true, seen);
             bind_assets(man.get("pre_qsa"), true, seen);
+            if (man.has("pre_qsa_causal")) {
+                bind_assets(man.get("pre_qsa_causal"), true, seen);
+            }
             for (const qwen4exp_layers::moe_tier & t : layered_plan.moe_tiers) {
                 bind_assets(man.get(t.role), true, seen);
             }
@@ -1074,8 +1077,18 @@ void qwen4exp::reset_state() {
         };
         qwen4exp_state::reset(c->vir, bytes, ops);
     };
-    for (auto & [n, c] : state_dec) reset_one(c, state_dec_b[n]);
-    for (auto & [n, c] : state_pre) reset_one(c, state_pre_b[n]);
+    for (auto & [n, c] : state_dec) {
+        char what[128];
+        std::snprintf(what, sizeof(what), "qwen4exp host_reset_dec %s", n.c_str());
+        axera_timer t(what);
+        reset_one(c, state_dec_b[n]);
+    }
+    for (auto & [n, c] : state_pre) {
+        char what[128];
+        std::snprintf(what, sizeof(what), "qwen4exp host_reset_pre %s", n.c_str());
+        axera_timer t(what);
+        reset_one(c, state_pre_b[n]);
+    }
     tok_hist.clear();
     pos_hist.clear();
     cell = 0;
@@ -1090,6 +1103,9 @@ void qwen4exp::reset_state() {
 void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
     axera_timer timer("qwen4exp host_state_pre_to_dec");
     for (const auto & [n, c] : state_pre) {
+        char what[128];
+        std::snprintf(what, sizeof(what), "qwen4exp host_state_pre_to_dec %s", n.c_str());
+        axera_timer state_timer(what);
         auto it = state_dec.find(n);
         if (it == state_dec.end()) {
             GGML_ABORT("axera qwen4exp: decode state has no %s\n", n.c_str());
@@ -1112,6 +1128,9 @@ void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
 void qwen4exp::copy_decode_to_prefill(bool invalidate_decode) {
     axera_timer timer("qwen4exp host_state_dec_to_pre");
     for (const auto & [n, c] : state_dec) {
+        char what[128];
+        std::snprintf(what, sizeof(what), "qwen4exp host_state_dec_to_pre %s", n.c_str());
+        axera_timer state_timer(what);
         auto it = state_pre.find(n);
         if (it == state_pre.end()) {
             GGML_ABORT("axera qwen4exp: prefill state has no %s\n", n.c_str());
@@ -1278,6 +1297,18 @@ void qwen4exp::init_layered_group(const qwen4exp_layers::plan & p, layered_runti
     check_in(gdn, "state_active", sizeof(float));
     check_in(qsa, "layer_index", sizeof(int32_t));
     check_in(qsa, "qsa_index", sizeof(int32_t));
+    if (man.has("pre_qsa_causal")) {
+        const kernel & qsa_causal = man.get("pre_qsa_causal");
+        check_in(qsa_causal, "res_in", page_res);
+        check_in(qsa_causal, "mixed_attn", page_ffn);
+        check_in(qsa_causal, "injection_attn", page_inj);
+        check_in(qsa_causal, "mixed_ffn", page_ffn);
+        check_in(qsa_causal, "injection_ffn", page_inj);
+        check_in(qsa_causal, "valid_tokens", sizeof(int32_t));
+        check_in(qsa_causal, "layer_index", sizeof(int32_t));
+        check_in(qsa_causal, "qsa_index", sizeof(int32_t));
+        check_out(qsa_causal, "res_mid", page_res);
+    }
 
     for (const qwen4exp_layers::moe_tier & t : p.moe_tiers) {
         const kernel & moe = man.get(t.role);
@@ -1344,6 +1375,9 @@ static bool dump_layer_selected(int layer) {
 double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
                                         const qwen4exp_layers::group_visit & v, int pages,
                                         int valid_rows, int moe_tier, const char * role_override) {
+    auto & states = state_pre;
+    auto & dyn = (!v.moe && v.page >= 0 && (size_t) v.page < dyn_pre_pages.size())
+        ? dyn_pre_pages[(size_t) v.page] : dyn_pre;
     std::string role;
     if (role_override) {
         role = role_override;
@@ -1370,7 +1404,18 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
     } else {
         switch (v.step->kernel) {
             case qwen4exp_layers::kind::gdn: role = "pre_gdn"; break;
-            case qwen4exp_layers::kind::qsa: role = "pre_qsa"; break;
+            case qwen4exp_layers::kind::qsa: {
+                role = "pre_qsa";
+                auto it = dyn.find("kv_length");
+                if (man.has("pre_qsa_causal") && it != dyn.end() && it->second->size >= sizeof(int32_t)) {
+                    int32_t kv_length = 0;
+                    memcpy(&kv_length, it->second->vir, sizeof(kv_length));
+                    if (kv_length <= 2048) {
+                        role = "pre_qsa_causal";
+                    }
+                }
+                break;
+            }
             case qwen4exp_layers::kind::ple: role = "ple"; break;
             case qwen4exp_layers::kind::head: role = "head"; break;
         }
@@ -1380,9 +1425,6 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
         std::to_string(v.moe ? pages : v.page) + (v.moe && v.page >= 0 ? "pg" + std::to_string(v.page) : "");
     const std::string bind_what = prof + " host_bind";
     axera_timer bind_timer(bind_what.c_str());
-    auto & states = state_pre;
-    auto & dyn = (!v.moe && v.page >= 0 && (size_t) v.page < dyn_pre_pages.size())
-        ? dyn_pre_pages[(size_t) v.page] : dyn_pre;
     const size_t page_res = (size_t) p.page_rows * branches * hidden * sizeof(float);
     const size_t page_ffn = (size_t) p.page_rows * hidden * sizeof(ggml_bf16_t);
     const size_t page_inj = (size_t) p.page_rows * branches * sizeof(ggml_bf16_t);
@@ -3587,15 +3629,29 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         // that starts mid-page can finish that page through prefill instead of
         // decoding up to 255 single rows.  cache_location carries c0 % PAGE as
         // the row offset; the kernels already support a short, zero-padded
-        // page through valid_tokens.  Keep this off for M-RoPE/image batches in
-        // the first release and let GGML_AXERA_Q4E_PARTIAL_PAGE_PREFILL=0 force
-        // the old decode-to-boundary schedule.
+        // page through valid_tokens.  Keep this off by default: the board
+        // found that short appends corrupt multi-turn state.  Set
+        // GGML_AXERA_Q4E_PARTIAL_PAGE_PREFILL=1 only for debugging.
+        const int64_t aligned_end = c0 % PAGE == 0 ? c0 : c0 + (PAGE - c0 % PAGE);
+        // Rows of the leading partial page that this batch actually fills.
+        const int64_t lead_rows = std::min<int64_t>(aligned_end, c0 + T) - c0;
+        // pre_qsa processes a page as two 128-row chunks.  If the leading
+        // partial page has <=128 valid rows, the second chunk has
+        // valid_tokens=0 and store_paged_kv's ``min(row, count-1)`` clamps
+        // every lane to -1, scattering padding into a live cache row (seen
+        // as a corrupt first appended row and, when the page is filled
+        // exactly, as a corrupt whole block).  Only route the partial page
+        // through the short-page prefill path when both chunks have real
+        // rows; otherwise plan_batch decodes to the page boundary as the
+        // published baseline does.
+        const bool partial_safe = man.has("pre_qsa_causal") && aligned_end <= 2048 &&
+            lead_rows > PAGE / 2;
         const char * partial_env = std::getenv("GGML_AXERA_Q4E_PARTIAL_PAGE_PREFILL");
         const bool partial_prefill = tail_prefill && layered_plan.layer_first && !mrope &&
-            (partial_env ? std::atoi(partial_env) != 0 : true);
+            partial_safe && partial_env && *partial_env && std::atoi(partial_env) != 0;
         if (prof_call && c0 % PAGE != 0) {
-            std::fprintf(stderr, "qwen4exp leading partial: c0=%lld T=%d prefill=%d env=%s\n",
-                         (long long) c0, T, (int) partial_prefill,
+            std::fprintf(stderr, "qwen4exp leading partial: c0=%lld T=%d lead_rows=%lld prefill=%d env=%s\n",
+                         (long long) c0, T, (long long) lead_rows, (int) partial_prefill,
                          partial_env && *partial_env ? partial_env : "default");
         }
         std::vector<qwen4exp_state::batch_part> parts;
