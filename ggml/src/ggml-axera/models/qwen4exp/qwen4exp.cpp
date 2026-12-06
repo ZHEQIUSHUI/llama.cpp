@@ -555,12 +555,21 @@ class qwen4exp final : public model {
     int64_t        tok_row_bytes = 0, ple_row_bytes = 0;
     bool           ple_keep_pages = true;
     bool           ple_cache_enabled = true;
-    bool           ple_cache_populate = true;
+    // The default is demand faulting: the file pages read by the convert pass
+    // stay in the kernel page cache, and the next process reuses them without
+    // a per-page syscall.  POPULATE/WILLNEED are opt-in prefetch experiments.
+    bool           ple_cache_populate = false;
+    bool           ple_cache_willneed = false;
+    bool           ple_cache_evict_fadvise = false;
     size_t         ple_cache_cap_bytes = 0;
     size_t         ple_page_size = 0;
     const uint8_t * ple_cache_base = nullptr;
     size_t         ple_cache_bytes = 0;
     qwen4exp_ple_pages::cache ple_cache;
+    // mincore() snapshot of the PLE mapping, taken once per process the first
+    // time a prefetch mode needs it.  Empty when the probe failed.
+    std::vector<uint8_t> ple_resident;
+    bool                 ple_resident_probed = false;
 
     std::vector<int32_t> tok_hist;
     // The [T, H, W, Z] positions of every processed cell, four int32 per
@@ -624,6 +633,7 @@ class qwen4exp final : public model {
     void copy_prefill_to_decode(bool invalidate_prefill);
     void copy_decode_to_prefill(bool invalidate_decode);
     void init_ple_cache();
+    void probe_ple_residency();
     void track_ple_pages(const std::vector<int64_t> & rows, int T, int heads,
                          std::vector<uint32_t> & cold);
     void gather_ngram(const int32_t * tokens, int T, int64_t c0);
@@ -1332,16 +1342,24 @@ void qwen4exp::init_ple_cache() {
         const char * e = std::getenv("GGML_AXERA_Q4E_PLE_CACHE");
         return std::string(e && *e ? e : "sparse");
     }();
+    // Read the prefetch switches even in ``off`` mode so the A/B logs explain
+    // what the path did, but only the sparse cache consumes them.
+    ple_cache_willneed = env_int("GGML_AXERA_Q4E_NGRAM_WILLNEED", 0) != 0;
+    ple_cache_evict_fadvise = env_int("GGML_AXERA_Q4E_PLE_EVICT_FADVISE", 0) != 0;
     ple_cache_enabled = ple_keep_pages && mode != "off" &&
         ple_data == (const uint8_t *) ple_table->data;
     if (!ple_cache_enabled) {
         ple_cache_populate = false;
-        GGML_LOG_INFO("axera qwen4exp: PLE page cache off\n");
+        GGML_LOG_INFO("axera qwen4exp: PLE page cache off willneed=%d\n",
+                      (int) ple_cache_willneed);
         return;
     }
     const int cap_mib = std::max(0, env_int("GGML_AXERA_Q4E_PLE_CACHE_MIB", 2048));
     ple_cache_cap_bytes = (size_t) cap_mib << 20;
-    ple_cache_populate = env_int("GGML_AXERA_Q4E_NGRAM_POPULATE", 1) != 0;
+    // Default 0: demand fault in the convert pass.  The pages still enter the
+    // kernel page cache and the next process reuses them, but we do not pay a
+    // synchronous MADV_POPULATE_READ per random 4 KiB page on a hot cache.
+    ple_cache_populate = env_int("GGML_AXERA_Q4E_NGRAM_POPULATE", 0) != 0;
     ple_page_size = pg;
     ple_cache_base = ple_data;
     ple_cache_bytes = ggml_nbytes(ple_table);
@@ -1371,9 +1389,27 @@ void qwen4exp::init_ple_cache() {
             }
         }).detach();
     }
-    GGML_LOG_INFO("axera qwen4exp: PLE page cache mode=%s cap=%s populate=%d prefetch=%d MiB\n",
+    GGML_LOG_INFO("axera qwen4exp: PLE page cache mode=%s cap=%s populate=%d willneed=%d "
+                  "evict_fadvise=%d prefetch=%d MiB\n",
                   mode.c_str(), cap_mib > 0 ? (std::to_string(cap_mib) + " MiB").c_str() : "unlimited",
-                  (int) ple_cache_populate, prefetch_mib);
+                  (int) ple_cache_populate, (int) ple_cache_willneed,
+                  (int) ple_cache_evict_fadvise, prefetch_mib);
+}
+
+void qwen4exp::probe_ple_residency() {
+    if (ple_resident_probed || !ple_cache_enabled || ple_cache_bytes == 0) {
+        return;
+    }
+    ple_resident_probed = true;
+    const size_t np = (ple_cache_bytes + ple_page_size - 1) / ple_page_size;
+    ple_resident.assign(np, 0);
+    // One mincore() for the whole PLE mapping is much cheaper than one per
+    // row.  A failure (or an unsupported VMA) leaves the snapshot empty and
+    // the caller falls back to the old unconditional prefetch.
+    if (mincore((void *) ple_cache_base, ple_cache_bytes, ple_resident.data()) != 0) {
+        GGML_LOG_INFO("axera qwen4exp: PLE mincore probe failed: %s\n", strerror(errno));
+        ple_resident.clear();
+    }
 }
 
 void qwen4exp::track_ple_pages(const std::vector<int64_t> & rows, int T, int heads,
@@ -1381,17 +1417,16 @@ void qwen4exp::track_ple_pages(const std::vector<int64_t> & rows, int T, int hea
     if (!ple_cache_enabled) {
         return;
     }
-    std::vector<qwen4exp_ple_pages::range> evicted;
+    // Mark only.  The cap is enforced by the caller after the convert pass:
+    // evicting here would drop a page that this request has not read yet, and
+    // the old fadvise() would also throw it out of the next process's page
+    // cache (that is the cap256 regression).
     for (int i = 0; i < T; ++i) {
         for (int h = 0; h < heads; ++h) {
             const int64_t row = rows[(size_t) i * heads + h];
             const size_t off = (size_t) row * (size_t) ple_row_bytes;
-            ple_cache.touch(off, (size_t) ple_row_bytes, cold, evicted);
+            ple_cache.touch(off, (size_t) ple_row_bytes, cold);
         }
-    }
-    for (const qwen4exp_ple_pages::range & r : evicted) {
-        (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_DONTNEED);
-        axera_drop_file_range(ple_table, r.off, r.bytes);
     }
 }
 
@@ -3409,17 +3444,12 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_PREFETCH");
         return !e || !*e || std::atoi(e) != 0;
     }();
-    const bool willneed = [] {
-        const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_WILLNEED");
-        return !e || !*e || std::atoi(e) != 0;
-    }();
     // The 24 row addresses are effectively random in the 21.8 GB PLE table.
     // Start the next few rows while q8_row() converts the current one; this is
     // only a cache hint, so the selected rows and every output byte are
     // unchanged.  An index row is 136 bytes for the released model.
     constexpr int PREFETCH_ROWS = 4;
     std::vector<int64_t> rows_all((size_t) T * heads);
-    static const long pg = sysconf(_SC_PAGESIZE);
     const uint64_t MASK = ~0ull;
     axera_timer hash_timer("qwen4exp host_ngram_hash");
     axera_host_pool().run(T, [&](int64_t i) {
@@ -3455,47 +3485,54 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
             }
             rows_all[(size_t) i * heads + h] = row;
         }
-        // The table is a 21.8 GB file mapping.  Demand-faulting 93k random
-        // rows at valid=3908 costs hundreds of ms.  Tell the kernel about all
-        // pages before the conversion pass so the random reads start in
-        // parallel instead of one fault per q8_row().
-        if (willneed && !ple_cache_populate && ple_data == (const uint8_t *) ple_table->data) {
-            for (int h = 0; h < heads; ++h) {
-                const uintptr_t a = (uintptr_t) (ple_data + (size_t) rows[(size_t) h] * ple_row_bytes);
-                const uintptr_t b = a + (uintptr_t) ple_row_bytes;
-                const uintptr_t pa = a & ~(uintptr_t) (pg - 1);
-                const uintptr_t pb = (b + (uintptr_t) pg - 1) & ~(uintptr_t) (pg - 1);
-                (void) madvise((void *) pa, (size_t) (pb - pa), MADV_WILLNEED);
-            }
-        }
     });
     hash_timer.stop();
     axera_timer page_timer("qwen4exp host_ngram_pages");
     std::vector<uint32_t> cold_pages;
     track_ple_pages(rows_all, T, heads, cold_pages);
-    if (ple_cache_populate && !cold_pages.empty()) {
-        // The row pages arrive in random order.  Sort and coalesce them so one
-        // madvise covers a whole run instead of one syscall per 4 KiB page.
-        std::sort(cold_pages.begin(), cold_pages.end());
-        std::vector<qwen4exp_ple_pages::range> runs;
-        for (size_t i = 0; i < cold_pages.size();) {
-            const size_t first = cold_pages[i];
-            size_t last = first;
-            while (++i < cold_pages.size() && cold_pages[i] == last + 1) {
-                ++last;
-            }
-            const size_t off = first * ple_page_size;
-            runs.push_back({ off, std::min((last - first + 1) * ple_page_size, ple_cache_bytes - off) });
+    if (ple_cache_enabled && (ple_cache_populate || ple_cache_willneed) && !cold_pages.empty()) {
+        // A hot page cache is the common second-request case: the tracker is
+        // per process, so it calls every page "new".  mincore() tells us which
+        // ones the kernel already has, and those need no syscall at all.
+        probe_ple_residency();
+        const std::vector<uint32_t> io_pages =
+            qwen4exp_ple_pages::filter_absent(cold_pages, ple_resident);
+        const std::vector<qwen4exp_ple_pages::range> runs =
+            qwen4exp_ple_pages::coalesce_pages(io_pages, ple_page_size, ple_cache_bytes);
+        if (ple_cache_populate) {
+            axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
+                const qwen4exp_ple_pages::range & r = runs[(size_t) i];
+                uint8_t * p = (uint8_t *) ple_cache_base + r.off;
+                if (madvise(p, r.bytes, MADV_POPULATE_READ) != 0) {
+                    volatile uint8_t sink = p[0];
+                    (void) sink;
+                }
+            });
+        } else {
+            axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
+                const qwen4exp_ple_pages::range & r = runs[(size_t) i];
+                (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_WILLNEED);
+            });
         }
+    } else if (!ple_cache_enabled && ple_cache_willneed) {
+        // PLE_CACHE=off still has the old async read-ahead path for A/B.  It
+        // lives in the page phase, never in the hash phase.
+        std::vector<uint32_t> pages;
+        pages.reserve((size_t) T * heads * 2);
+        for (size_t k = 0; k < rows_all.size(); ++k) {
+            const size_t off = (size_t) rows_all[k] * ple_row_bytes;
+            const size_t last = (off + ple_row_bytes - 1) / ple_page_size;
+            for (size_t page = off / ple_page_size; page <= last; ++page) {
+                pages.push_back((uint32_t) page);
+            }
+        }
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        const std::vector<qwen4exp_ple_pages::range> runs =
+            qwen4exp_ple_pages::coalesce_pages(pages, ple_page_size, ple_cache_bytes);
         axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
             const qwen4exp_ple_pages::range & r = runs[(size_t) i];
-            const size_t off = r.off;
-            const size_t len = r.bytes;
-            uint8_t * p = (uint8_t *) ple_cache_base + off;
-            if (madvise(p, len, MADV_POPULATE_READ) != 0) {
-                volatile uint8_t sink = p[0];
-                (void) sink;
-            }
+            (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_WILLNEED);
         });
     }
     page_timer.stop();
@@ -3515,6 +3552,44 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         }
     });
     convert_timer.stop();
+    // The conversion has read every row of this request, so a small cap can
+    // evict now without stealing a page the request still needs.  By default
+    // we only drop the process's PTEs (MADV_DONTNEED); the kernel page cache
+    // is left alone so the next process can reuse it.  PLE_EVICT_FADVISE=1
+    // restores the old aggressive file-range trim.
+    if (ple_cache_enabled) {
+        axera_timer evict_timer("qwen4exp host_ngram_evict");
+        std::vector<qwen4exp_ple_pages::range> evicted;
+        ple_cache.evict_to_cap(evicted);
+        for (const qwen4exp_ple_pages::range & r : evicted) {
+            (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_DONTNEED);
+            if (ple_cache_evict_fadvise) {
+                axera_drop_file_range(ple_table, r.off, r.bytes);
+            }
+        }
+        if (!ple_resident.empty()) {
+            for (const qwen4exp_ple_pages::range & r : evicted) {
+                const size_t first = r.off / ple_page_size;
+                const size_t last = (r.off + r.bytes - 1) / ple_page_size;
+                for (size_t page = first; page <= last && page < ple_resident.size(); ++page) {
+                    ple_resident[page] = 0;
+                }
+            }
+        }
+    }
+    if (ple_cache_enabled && !ple_resident.empty()) {
+        // These rows were just read through the mapping; remember that for
+        // any later gather in the same process so it does not probe or
+        // prefault them again.  A reclaim before then only turns the skip into
+        // a demand fault, never a wrong value.
+        for (size_t k = 0; k < rows_all.size(); ++k) {
+            const size_t off = (size_t) rows_all[k] * ple_row_bytes;
+            const size_t last = (off + ple_row_bytes - 1) / ple_page_size;
+            for (size_t page = off / ple_page_size; page <= last && page < ple_resident.size(); ++page) {
+                ple_resident[page] = 1;
+            }
+        }
+    }
     // A Q8_0 table stays a file mapping and is read row by row.  Keeping the
     // pages that the first gather touched avoids re-faulting the same random
     // rows on the next request; the resident set is only the sparse set of
