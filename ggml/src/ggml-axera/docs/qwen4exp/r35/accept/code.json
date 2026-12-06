@@ -1,0 +1,66 @@
+{
+ "scenario": "code",
+ "wall_s": 363.4562704563141,
+ "n_predict": 512,
+ "tokens_predicted": 512,
+ "tokens_evaluated": 102,
+ "timings": {
+  "cache_n": 0,
+  "prompt_n": 102,
+  "prompt_ms": 198654.826,
+  "prompt_per_token_ms": 1947.5963333333334,
+  "prompt_per_second": 0.5134534209604352,
+  "predicted_n": 512,
+  "predicted_ms": 164770.863,
+  "predicted_per_token_ms": 322.44787279843445,
+  "predicted_per_second": 3.1012764677939444,
+  "draft_n": 582,
+  "draft_n_accepted": 316
+ },
+ "metrics_delta": {
+  "per_pos": {
+   "0": 179,
+   "1": 105,
+   "2": 32
+  },
+  "draft": 582,
+  "accepted": 316,
+  "steps": 194
+ },
+ "prompt_chars": 442,
+ "content_chars": 1907,
+ "content_head": "\nfrom collections import OrderedDict\nfrom dataclasses import dataclass, field\nfrom typing import Any, Generic, Hashable, Optional, TypeVar\n\nK = TypeVar(\"K\", bound=Hashable)\nV = TypeVar(\"V\")\n\n\n@dataclass\nclass CacheStats:\n    hits: int = 0\n    misses: int = 0\n    evictions: int = 0\n    expirations: i",
+ "content_tail": "  with self._lock:\n            entry = self._data.get(key)\n            if entry is None:\n                return False\n            if self._is_expired(entry):\n                self._remove_entry(key, expired=True)\n                return False\n            return True\n\n    def get(self, key: K, default:",
+ "mean_accepted_drafts": 1.6288659793814433,
+ "accept_per_pos": {
+  "0": 0.9226804123711341,
+  "1": 0.5412371134020618,
+  "2": 0.16494845360824742
+ },
+ "cmd": [
+  "/data/junda/work/qsmall/q4a35/llama_mtp/build-cpu/bin/llama-server",
+  "-m",
+  "/data2/qsmall/q4a35/hf_stage/Qwen4-35B-A3B-NVFP4.gguf",
+  "-c",
+  "1024",
+  "-b",
+  "256",
+  "-ub",
+  "256",
+  "-t",
+  "24",
+  "-np",
+  "1",
+  "--metrics",
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "18102",
+  "--spec-type",
+  "draft-mtp",
+  "--spec-draft-n-max",
+  "3",
+  "--no-warmup",
+  "--no-webui"
+ ]
+}

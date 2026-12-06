@@ -1,0 +1,10 @@
+{
+ "wall_s": 229.3,
+ "cycles": 2759900,
+ "peak_rss_kib": 28306904,
+ "blocks": 1,
+ "rows": 2,
+ "rss_limit_gib": 0.0,
+ "out": "build/r35/work/v2_run2/res_out.bin",
+ "axmodel": null
+}

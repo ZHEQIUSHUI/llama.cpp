@@ -1,0 +1,12 @@
+{
+ "wall_s": 437.4,
+ "cycles": 1172272,
+ "peak_rss_kib": 30623668,
+ "state_mode": "scratch",
+ "blocks": 1,
+ "template_layers": false,
+ "probe_moe": false,
+ "template_runtime_index": false,
+ "out": "build/r35/work/base1/res_out.bin",
+ "axmodel": null
+}

@@ -1,0 +1,66 @@
+{
+ "scenario": "en",
+ "wall_s": 372.5392916202545,
+ "n_predict": 512,
+ "tokens_predicted": 512,
+ "tokens_evaluated": 63,
+ "timings": {
+  "cache_n": 0,
+  "prompt_n": 63,
+  "prompt_ms": 197640.293,
+  "prompt_per_token_ms": 3137.147507936508,
+  "prompt_per_second": 0.3187609117741998,
+  "predicted_n": 512,
+  "predicted_ms": 174864.946,
+  "predicted_per_token_ms": 342.20145988258315,
+  "predicted_per_second": 2.922255212888694,
+  "draft_n": 818,
+  "draft_n_accepted": 238
+ },
+ "metrics_delta": {
+  "per_pos": {
+   "0": 173,
+   "1": 57,
+   "2": 8
+  },
+  "draft": 818,
+  "accepted": 238,
+  "steps": 273
+ },
+ "prompt_chars": 342,
+ "content_chars": 2774,
+ "content_head": " It is a statement about how we move through space, who we share streets with, and what kind of future we want to build. To understand where urban cycling is going, we have to look at where it has been.\n\nThe nineteenth-century bicycle emerged from a convergence of metallurgical advances and social r",
+ "content_tail": " cycling infrastructure has historically been distributed unevenly across racial and economic lines. The next decade will determine whether cycling becomes a universal right or remains a privilege for the affluent. The bicycle is no longer just a toy or a tool; it is a cornerstone of the sustainable",
+ "mean_accepted_drafts": 0.8717948717948718,
+ "accept_per_pos": {
+  "0": 0.6336996336996337,
+  "1": 0.2087912087912088,
+  "2": 0.029304029304029304
+ },
+ "cmd": [
+  "/data/junda/work/qsmall/q4a35/llama_mtp/build-cpu/bin/llama-server",
+  "-m",
+  "/data2/qsmall/q4a35/hf_stage/Qwen4-35B-A3B-NVFP4.gguf",
+  "-c",
+  "1024",
+  "-b",
+  "256",
+  "-ub",
+  "256",
+  "-t",
+  "24",
+  "-np",
+  "1",
+  "--metrics",
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "18101",
+  "--spec-type",
+  "draft-mtp",
+  "--spec-draft-n-max",
+  "3",
+  "--no-warmup",
+  "--no-webui"
+ ]
+}

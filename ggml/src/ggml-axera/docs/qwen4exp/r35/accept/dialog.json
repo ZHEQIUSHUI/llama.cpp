@@ -1,0 +1,66 @@
+{
+ "scenario": "dialog",
+ "wall_s": 299.22679257392883,
+ "n_predict": 512,
+ "tokens_predicted": 512,
+ "tokens_evaluated": 211,
+ "timings": {
+  "cache_n": 0,
+  "prompt_n": 211,
+  "prompt_ms": 197165.698,
+  "prompt_per_token_ms": 934.4345876777252,
+  "prompt_per_second": 1.070165866275583,
+  "predicted_n": 512,
+  "predicted_ms": 102023.013,
+  "predicted_per_token_ms": 199.65364579256362,
+  "predicted_per_second": 5.008673876353759,
+  "draft_n": 583,
+  "draft_n_accepted": 316
+ },
+ "metrics_delta": {
+  "per_pos": {
+   "0": 168,
+   "1": 101,
+   "2": 47
+  },
+  "draft": 583,
+  "accepted": 316,
+  "steps": 195
+ },
+ "prompt_chars": 917,
+ "content_chars": 2215,
+ "content_head": " Quietly update your materials, talk to people in adjacent teams, and ask for informational interviews. You are gathering data, not making a declaration.\nAlice: And if the market stays weak for another year?\nBob: Then you build optionality. You can improve your skills internally, negotiate a role ch",
+ "content_tail": "Then you build optionality. You can improve your skills internally, negotiate a role change, or wait for a better opening. The goal is to avoid being trapped by fear.\nAlice: I like that framing. I will start with one informational interview this week.\nBob: Good. Small steps reduce risk. And remember",
+ "mean_accepted_drafts": 1.6205128205128205,
+ "accept_per_pos": {
+  "0": 0.8615384615384616,
+  "1": 0.517948717948718,
+  "2": 0.24102564102564103
+ },
+ "cmd": [
+  "/data/junda/work/qsmall/q4a35/llama_mtp/build-cpu/bin/llama-server",
+  "-m",
+  "/data2/qsmall/q4a35/hf_stage/Qwen4-35B-A3B-NVFP4.gguf",
+  "-c",
+  "1024",
+  "-b",
+  "256",
+  "-ub",
+  "256",
+  "-t",
+  "24",
+  "-np",
+  "1",
+  "--metrics",
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "18103",
+  "--spec-type",
+  "draft-mtp",
+  "--spec-draft-n-max",
+  "3",
+  "--no-warmup",
+  "--no-webui"
+ ]
+}

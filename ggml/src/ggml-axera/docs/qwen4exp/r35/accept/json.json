@@ -1,0 +1,66 @@
+{
+ "scenario": "json",
+ "wall_s": 329.0676233768463,
+ "n_predict": 512,
+ "tokens_predicted": 512,
+ "tokens_evaluated": 120,
+ "timings": {
+  "cache_n": 0,
+  "prompt_n": 120,
+  "prompt_ms": 199158.411,
+  "prompt_per_token_ms": 1659.653425,
+  "prompt_per_second": 0.6025354359751344,
+  "predicted_n": 512,
+  "predicted_ms": 129875.285,
+  "predicted_per_token_ms": 254.15907045009786,
+  "predicted_per_second": 3.934543820250327,
+  "draft_n": 612,
+  "draft_n_accepted": 306
+ },
+ "metrics_delta": {
+  "per_pos": {
+   "0": 167,
+   "1": 102,
+   "2": 37
+  },
+  "draft": 612,
+  "accepted": 306,
+  "steps": 205
+ },
+ "prompt_chars": 471,
+ "content_chars": 1594,
+ "content_head": "\n{\"id\": 2, \"title\": \"Quiet Machines\", \"author\": \"Ivo Lark\", \"year\": 2004, \"genre\": \"science fiction\", \"summary\": \"An engineer hears a factory whisper and follows it into a hidden rebellion.\"}\n{\"id\": 3, \"title\": \"The Orchard at Winter's End\", \"author\": \"Selene Brac\", \"year\": 2011, \"genre\": \"literary\"",
+ "content_tail": "bers every hand that held it.\"}\n{\"id\": 9, \"title\": \"The Cartographer's Widow\", \"author\": \"Elin Marre\", \"year\": 2001, \"genre\": \"historical\", \"summary\": \"A widow completes her husband's final map and uncovers a border that should not exist.\"}\n{\"id\": 10, \"title\": \"Signal Lost\", \"author\": \"Joon Park\", \"",
+ "mean_accepted_drafts": 1.4926829268292683,
+ "accept_per_pos": {
+  "0": 0.8146341463414634,
+  "1": 0.4975609756097561,
+  "2": 0.18048780487804877
+ },
+ "cmd": [
+  "/data/junda/work/qsmall/q4a35/llama_mtp/build-cpu/bin/llama-server",
+  "-m",
+  "/data2/qsmall/q4a35/hf_stage/Qwen4-35B-A3B-NVFP4.gguf",
+  "-c",
+  "1024",
+  "-b",
+  "256",
+  "-ub",
+  "256",
+  "-t",
+  "24",
+  "-np",
+  "1",
+  "--metrics",
+  "--host",
+  "127.0.0.1",
+  "--port",
+  "18104",
+  "--spec-type",
+  "draft-mtp",
+  "--spec-draft-n-max",
+  "3",
+  "--no-warmup",
+  "--no-webui"
+ ]
+}
