@@ -162,7 +162,8 @@ class minicpm5_moe final : public model {
     void decode_row(int64_t cell, int32_t token, ggml_tensor * logits, int graph_row);
 
     int weight_layer(const char * role, int layer) const {
-        if (strcmp(role, "pre_attn") == 0 || strcmp(role, "dec_attn") == 0) {
+        if (strcmp(role, "pre_attn") == 0 || strcmp(role, "pre_attn_nohist") == 0 ||
+            strcmp(role, "dec_attn") == 0) {
             return layer;
         }
         if (strncmp(role, "pre_moe_", 8) == 0 || strcmp(role, "dec_moe") == 0) {
@@ -600,7 +601,7 @@ void minicpm5_moe::run_role(const char * role, int layer, int res_in, size_t res
             GGML_ABORT("axera minicpm5_moe: %s valid_rows=%d exceeds tier %d\n",
                        role, valid_rows, cap);
         }
-    } else if (strcmp(role, "pre_attn") == 0) {
+    } else if (strcmp(role, "pre_attn") == 0 || strcmp(role, "pre_attn_nohist") == 0) {
         if (valid_rows < 1 || valid_rows > PAGE) {
             GGML_ABORT("axera minicpm5_moe: %s valid_rows=%d outside [1,%d]\n",
                        role, valid_rows, PAGE);
@@ -728,8 +729,13 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
         for (int p = 0; p < pages; ++p) {
             const int page_valid = std::min(PAGE, rows - p * PAGE);
             set_paging(c0 + (int64_t) p * PAGE);
-            run_role("pre_attn", layer, cur, (size_t) p * page_res_b,
-                     2, (size_t) p * page_res_b, page_valid);
+            // The released pre_attn hangs on the board when history == 0 (its
+            // dynamic history Range is zero-trip).  Use the no-Range kernel
+            // when the package provides it; keep the original for history > 0
+            // and as a fallback when the role is absent.
+            const bool nohist = cur_hist == 0 && man.has("pre_attn_nohist");
+            run_role(nohist ? "pre_attn_nohist" : "pre_attn", layer, cur,
+                     (size_t) p * page_res_b, 2, (size_t) p * page_res_b, page_valid);
             copy_kv_prefill(layer, c0 + (int64_t) p * PAGE, page_valid);
             (void) page_valid;
         }

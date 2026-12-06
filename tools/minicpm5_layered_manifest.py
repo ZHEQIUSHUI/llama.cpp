@@ -102,9 +102,12 @@ def make_manifest(g: geo.Geometry, args: argparse.Namespace, real_io: dict) -> d
     if g.n_dense != 1:
         raise SystemExit(f"MiniCPM5 M1 expects one leading dense layer, config has {g.n_dense}")
     roles = role_names(g)
+    if (args.kernels_dir / "pre_attn_nohist.axmodel").exists():
+        roles.append("pre_attn_nohist")
     kernels = {}
     for role in roles:
-        desc = g.kernel_descriptors(role)
+        desc = g.kernel_descriptors(
+            "pre_attn" if role == "pre_attn_nohist" else role)
         desc["file"] = os.path.relpath(
             args.kernels_dir / f"{role}.axmodel", args.output.parent)
         if role in real_io:
