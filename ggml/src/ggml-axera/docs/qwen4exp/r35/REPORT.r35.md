@@ -190,7 +190,9 @@ N=2 的 MoE 必须 pad 到 4 行（`verify_moe` 的 `row_count % cores == 0`）�
   `query_count=2/4` 的窗口中段，row0 的 logits 不应拿来和 token-0 的 1 行参考比。
   阶段 B 必须重新做 cos≥0.999 / 两遍逐比特的数值验收。
 - 该 probe 还没有导出“每行状态快照”（`state_rows_out`）；真实 verify 还要多写
-  N 份 GDN/conv/PLE 状态，因此 **2.61× 是真实 verify 的下界，不是上界**。
+  N 份 GDN/conv/PLE 状态。另外 probe 的 `rows>1` 走了 `Q38_FRESH_PREFILL=1`
+  快路径，GDN 根本不读 prior state；真实 verify 必须从中段 state 继续，成本更高。
+  因此 **2.61× 是真实 verify 的下界，不是上界**。
 
 ### 4.3 为什么 2.35×：r33 阶段归因
 
@@ -302,6 +304,6 @@ R4 ≤ 2.14/2.26；实测 2.61，仍然过不了。
   只能用完整 NVFP4 GGUF（target NVFP4 + MTP BF16）。这不影响结论的方向：
   接受率已经足够高，瓶颈是 verify 成本；即使接受率再高 20%，中文 K=3 也只有
   0.78× 左右。
-- N=2/N=4 probe 只做周期，不做数值验收；真实 verify 还要加上每行状态快照，
-  成本只会比 2.61× 更高。
+- N=2/N=4 probe 只做周期，不做数值验收；真实 verify 还要加上每行状态快照和
+  prior-state 读取（probe 走了 fresh-prefill 快路径），成本只会比 2.61× 更高。
 - 未上板、未 ssh、未 reboot、未做任何驱动操作；kernel 未推 origin；host 未改代码。
