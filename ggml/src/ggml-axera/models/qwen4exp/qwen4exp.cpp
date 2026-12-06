@@ -520,6 +520,7 @@ class qwen4exp final : public model {
     std::vector<uint8_t> tok_q8, ple_q8;
     const uint8_t * tok_data = nullptr;
     const uint8_t * ple_data = nullptr;
+    axera_cmm       ple_cmm;
     int64_t        tok_row_bytes = 0, ple_row_bytes = 0;
 
     std::vector<int32_t> tok_hist;
@@ -972,6 +973,24 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     };
     prepare_q8_table(tok_table, "token_embd", tok_q8, tok_data, tok_row_bytes);
     prepare_q8_table(ple_table, "per_layer_token_embd", ple_q8, ple_data, ple_row_bytes);
+    const char * ple_cmm_env = std::getenv("GGML_AXERA_Q4E_PLE_CMM");
+    if (ple_q8.empty() && ple_cmm_env && *ple_cmm_env && std::atoi(ple_cmm_env) != 0) {
+        axera_timer t("qwen4exp host_ple_table_cmm");
+        const size_t bytes = ggml_nbytes(ple_table);
+        constexpr size_t CHUNK = 64u << 20;
+        const int64_t chunks = (int64_t) ((bytes + CHUNK - 1) / CHUNK);
+        GGML_LOG_INFO("axera qwen4exp: copying %.2f GiB PLE table to CMM\n",
+                      bytes / 1073741824.0);
+        ple_cmm = axera_cmm_alloc_raw(bytes);
+        axera_host_pool().run(chunks, [&](int64_t i) {
+            const size_t off = (size_t) i * CHUNK;
+            const size_t n = std::min(CHUNK, bytes - off);
+            std::memcpy((uint8_t *) ple_cmm->vir + off, ple_data + off, n);
+        });
+        ple_data = (const uint8_t *) ple_cmm->vir;
+        ple_pages_queued = true;
+        axera_drop_file_pages(ple_table);
+    }
 
     load_weights();
     for (const auto & [n, bytes] : state_pre_b) state_pre[n] = axera_cmm_alloc(bytes);
@@ -3097,7 +3116,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         // rows at valid=3908 costs hundreds of ms.  Tell the kernel about all
         // pages before the conversion pass so the random reads start in
         // parallel instead of one fault per q8_row().
-        if (willneed) {
+        if (willneed && ple_data == (const uint8_t *) ple_table->data) {
             for (int h = 0; h < heads; ++h) {
                 const uintptr_t a = (uintptr_t) (ple_data + (size_t) rows[(size_t) h] * ple_row_bytes);
                 const uintptr_t b = a + (uintptr_t) ple_row_bytes;
