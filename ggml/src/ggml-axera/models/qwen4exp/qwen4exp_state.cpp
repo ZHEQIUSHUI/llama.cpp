@@ -65,6 +65,50 @@ bool shareable_state(const std::map<std::string, size_t> & prefill,
     return !prefill.empty() && prefill == decode;
 }
 
+size_t qsa_prefix_bytes(const std::string & name, size_t bank_bytes, int layers, int pages,
+                        int64_t cells) {
+    if (layers <= 0 || pages <= 0 || cells < 0 || bank_bytes % (size_t) layers) {
+        throw std::invalid_argument("invalid QSA extent");
+    }
+    const size_t layer_bytes = bank_bytes / (size_t) layers;
+    auto round_up = [](int64_t n, int64_t d) { return (n + d - 1) / d; };
+    if (name == "qsa_cache") {
+        if (layer_bytes % (size_t) pages) {
+            throw std::invalid_argument("qsa_cache layer is not a whole number of pages");
+        }
+        const size_t page_bytes = layer_bytes / (size_t) pages;
+        const int64_t used_pages = std::min<int64_t>(pages, round_up(cells, 256));
+        return page_bytes * (size_t) used_pages;
+    }
+    constexpr size_t row_bytes = 128 * sizeof(uint16_t);
+    if (name == "qsa_raw") {
+        if (layer_bytes % row_bytes) {
+            throw std::invalid_argument("qsa_raw layer is not a whole number of rows");
+        }
+        const int64_t rows = (int64_t) (layer_bytes / row_bytes);
+        const int64_t used_rows = std::min<int64_t>(rows, 4 * round_up(cells, 4) + 4);
+        return (size_t) used_rows * row_bytes;
+    }
+    if (name == "qsa_pooled") {
+        if (layer_bytes % row_bytes) {
+            throw std::invalid_argument("qsa_pooled layer is not a whole number of rows");
+        }
+        const int64_t rows = (int64_t) (layer_bytes / row_bytes);
+        const int64_t used_rows = std::min<int64_t>(rows, round_up(cells, 4));
+        return (size_t) used_rows * row_bytes;
+    }
+    throw std::invalid_argument("not a QSA state bank: " + name);
+}
+
+size_t qsa_reset_bytes(const std::string & name, size_t bank_bytes, int layers, int pages,
+                       int64_t cells) {
+    const size_t used = qsa_prefix_bytes(name, bank_bytes, layers, pages, cells);
+    if (name != "qsa_pooled") {
+        return used;
+    }
+    return bank_bytes / (size_t) layers;
+}
+
 void reset(void * p, size_t bytes, const range_ops & ops, bool invalidate) {
     if (invalidate && ops.invalidate) {
         ops.invalidate(p, bytes);

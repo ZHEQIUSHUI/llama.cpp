@@ -152,6 +152,36 @@ static void check_shared_state() {
     expect(shareable_state(six, six), "identical state maps are not shareable");
     expect(!shareable_state(six, {}), "an empty decode map was shareable");
 
+    const size_t cache = (size_t) 10 * 32 * 2 * 256 * 2 * 256 * 2;
+    const size_t raw = (size_t) 10 * 8196 * 128 * 2;
+    const size_t pooled = (size_t) 10 * 2048 * 128 * 2;
+    expect(qsa_prefix_bytes("qsa_cache", cache, 10, 32, 0) == 0,
+           "empty cache prefix is nonzero");
+    expect(qsa_prefix_bytes("qsa_cache", cache, 10, 32, 1) == cache / 10 / 32,
+           "one-cell cache prefix is not one page per layer");
+    expect(qsa_prefix_bytes("qsa_cache", cache, 10, 32, 8192) == cache / 10,
+           "full cache prefix is not a whole layer");
+    expect(qsa_prefix_bytes("qsa_raw", raw, 10, 32, 0) == 4 * 128 * 2,
+           "empty raw prefix is not four look-ahead rows");
+    expect(qsa_prefix_bytes("qsa_raw", raw, 10, 32, 5000) == 5004 * 128 * 2,
+           "raw prefix for 5000 cells is wrong");
+    expect(qsa_prefix_bytes("qsa_raw", raw, 10, 32, 8192) == raw / 10,
+           "full raw prefix is not a whole layer");
+    expect(qsa_prefix_bytes("qsa_pooled", pooled, 10, 32, 0) == 0,
+           "empty pooled prefix is nonzero");
+    expect(qsa_prefix_bytes("qsa_pooled", pooled, 10, 32, 5001) == 1251 * 128 * 2,
+           "pooled prefix for 5001 cells is wrong");
+    expect(qsa_prefix_bytes("qsa_pooled", pooled, 10, 32, 8192) == pooled / 10,
+           "full pooled prefix is not a whole layer");
+    expect(qsa_reset_bytes("qsa_cache", cache, 10, 32, 5000) ==
+               qsa_prefix_bytes("qsa_cache", cache, 10, 32, 5000),
+           "cache reset clears more than its prefix");
+    expect(qsa_reset_bytes("qsa_raw", raw, 10, 32, 5000) ==
+               qsa_prefix_bytes("qsa_raw", raw, 10, 32, 5000),
+           "raw reset clears more than its prefix");
+    expect(qsa_reset_bytes("qsa_pooled", pooled, 10, 32, 5000) == pooled / 10,
+           "pooled reset does not clear the whole compiled table");
+
     auto wrong = six;
     wrong["gdn_state"] += 1;
     expect(!shareable_state(six, wrong), "different state bytes were shareable");
