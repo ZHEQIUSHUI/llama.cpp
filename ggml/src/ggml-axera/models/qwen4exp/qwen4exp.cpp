@@ -1099,13 +1099,67 @@ void qwen4exp::reset_state() {
         };
         qwen4exp_state::reset(c->vir, bytes, ops);
     };
-    for (auto & [n, c] : state_dec) {
-        char what[128];
-        std::snprintf(what, sizeof(what), "qwen4exp host_reset_dec %s", n.c_str());
-        axera_timer t(what);
-        reset_one(c, state_dec_b[n]);
+    auto flag = [](const char * name, bool def) {
+        const char * e = std::getenv(name);
+        return !e || !*e ? def : std::atoi(e) != 0;
+    };
+    // A layer-first group always starts with a prefill part, and
+    // copy_prefill_to_decode() (or the shared-state view) replaces every decode
+    // buffer before the first decode launch.  With the manifest tail_prefill
+    // contract a T=1 batch is the only decode-only start, and it cannot be
+    // c0==0 of a new sequence.  Keep the old dec reset for v1/no-tail packages.
+    const char * tail_env = std::getenv("GGML_AXERA_Q4E_TAIL_PREFILL");
+    const bool tail_prefill_state = layered_plan.layer_first &&
+        (tail_env && *tail_env ? std::atoi(tail_env) != 0 : layered_plan.tail_prefill);
+    // The tail-prefill contract's published GDN kernel has
+    // where(state_active, state, 0), so a fresh page replaces the old recurrent
+    // state before reading it.  QSA's K/V and raw-key caches are also written
+    // by the current page before attention/pooling can read those rows.  The
+    // dirty-state test starts the shipped axmodels from random/inf/nan state
+    // and compares valid outputs and live state byte-for-byte.
+    //
+    // qsa_pooled is different: the indexer's top-k scans padded/idle blocks and
+    // masks their scores to -1e30.  A NaN in a stale block survives that add,
+    // so the pooled cache must still start finite.  It is only 5 MiB per bank,
+    // while qsa_cache is 160 MiB, so keep the small clear and skip the large
+    // caches.  Keep the old full reset for v1/other manifests and expose one
+    // switch per bank group; RESET_QSA=1 restores the complete QSA clear.
+    const bool fresh_page_overwrites = layered_plan.layer_first && tail_prefill_state;
+    const bool reset_dec = !state_shared && flag("GGML_AXERA_Q4E_RESET_DEC", !fresh_page_overwrites);
+    const bool reset_qsa_full = flag("GGML_AXERA_Q4E_RESET_QSA", !fresh_page_overwrites);
+    const bool reset_qsa_pooled = flag("GGML_AXERA_Q4E_RESET_QSA_POOLED", true);
+    const bool reset_gdn = flag("GGML_AXERA_Q4E_RESET_GDN", !fresh_page_overwrites);
+    const bool reset_ple = flag("GGML_AXERA_Q4E_RESET_PLE", true);
+    auto want = [&](const std::string & n) {
+        if (n == "qsa_cache" || n == "qsa_raw") {
+            return reset_qsa_full;
+        }
+        if (n == "qsa_pooled") {
+            return reset_qsa_full || reset_qsa_pooled;
+        }
+        if (n == "gdn_state" || n == "gdn_conv") {
+            return reset_gdn;
+        }
+        if (n == "ple_state") {
+            return reset_ple;
+        }
+        return true;
+    };
+    if (reset_dec) {
+        for (auto & [n, c] : state_dec) {
+            if (!want(n)) {
+                continue;
+            }
+            char what[128];
+            std::snprintf(what, sizeof(what), "qwen4exp host_reset_dec %s", n.c_str());
+            axera_timer t(what);
+            reset_one(c, state_dec_b[n]);
+        }
     }
     for (auto & [n, c] : state_pre) {
+        if (!want(n)) {
+            continue;
+        }
         char what[128];
         std::snprintf(what, sizeof(what), "qwen4exp host_reset_pre %s", n.c_str());
         axera_timer t(what);
