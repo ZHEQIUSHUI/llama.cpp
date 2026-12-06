@@ -480,6 +480,22 @@ class qwen4exp final : public model {
     int            pages_dec = 0;
     int64_t        context = 0;
 
+    // Context-tiered QSA kernels.  Each tier is a separate compiled image so
+    // the paged cache/raw/pooled shapes are exact; the host selects the
+    // smallest tier that covers the call's kv_length.  Empty vectors keep the
+    // released two-role behaviour.
+    struct qsa_tier {
+        std::string role;
+        int32_t     max_kv = 0;
+        int32_t     pages  = 0;
+    };
+    std::vector<qsa_tier> pre_qsa_tiers;
+    std::vector<qsa_tier> dec_qsa_tiers;
+    std::vector<qsa_tier> dec_loop_tiers;
+    // Per-role mutable-state sizes, used to cap allocation at the -c tier
+    // instead of the package maximum.
+    std::map<std::string, std::map<std::string, size_t>> role_state_b;
+
     // Model dimensions.  init() takes these from the manifest's model_config
     // and qwen4exp.json, or infers them from the kernel/state descriptors of
     // older manifests, before allocating any NPU memory.
@@ -633,6 +649,8 @@ class qwen4exp final : public model {
 
     void init(const std::map<std::string, ggml_tensor *> & t);
     void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen, bool verify = false);
+    const qsa_tier * pick_tier(const std::vector<qsa_tier> & tiers, int32_t kv) const;
+    int32_t qsa_pages_for_context() const;
     void init_layered(const qwen4exp_layers::plan & p, layered_runtime & rt, const kernel & gdn, const kernel & qsa,
                       const kernel & ple, const kernel & head);
     void init_layered_group(const qwen4exp_layers::plan & p, layered_runtime & rt);
@@ -699,12 +717,58 @@ class qwen4exp final : public model {
                       ggml_tensor * logits, int64_t cell_base);
 };
 
+const qwen4exp::qsa_tier * qwen4exp::pick_tier(const std::vector<qsa_tier> & tiers, int32_t kv) const {
+    const qsa_tier * best = nullptr;
+    for (const qsa_tier & t : tiers) {
+        if (kv <= t.max_kv && (!best || t.max_kv < best->max_kv)) {
+            best = &t;
+        }
+    }
+    if (!best && !tiers.empty()) {
+        best = &tiers.back();
+    }
+    return best;
+}
+
+int32_t qwen4exp::qsa_pages_for_context() const {
+    // A request at the -c limit may reach kv_length == context, and the runtime
+    // selects the smallest tier whose capacity covers that length.  The state
+    // bank must therefore be the smallest tier that still covers -c, not the
+    // largest tier whose capacity is below -c.
+    auto covering_pages = [&](const std::vector<qsa_tier> & tiers) -> int32_t {
+        int32_t pages = 0;
+        for (const qsa_tier & t : tiers) {
+            if (t.max_kv >= context && (pages == 0 || t.pages < pages)) {
+                pages = t.pages;
+            }
+        }
+        return pages;
+    };
+    int32_t pages = 0;
+    pages = std::max(pages, covering_pages(pre_qsa_tiers));
+    pages = std::max(pages, covering_pages(dec_qsa_tiers));
+    pages = std::max(pages, covering_pages(dec_loop_tiers));
+    if (pages == 0) {
+        pages = context / PAGE;
+    }
+    return pages;
+}
+
 void qwen4exp::bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen, bool verify) {
+    // A state bank is one physical buffer bound by prefix: each tier image
+    // declares the part it uses.  Keep the maximum here and let the kernel's
+    // own io_desc bytes select its prefix in axera_io(state, d.bytes).
     auto bind_size = [&](std::map<std::string, size_t> & sizes, const io_desc & d) {
         auto [it, inserted] = sizes.emplace(d.name, d.bytes);
-        if (!inserted && it->second != d.bytes) {
-            GGML_ABORT("axera qwen4exp: %s is %zu bytes in kernel %s, already %zu bytes\n",
-                       d.name.c_str(), d.bytes, k.desc->role.c_str(), it->second);
+        if (!inserted && d.bytes > it->second) {
+            it->second = d.bytes;
+        }
+        if (is_pre || !verify) {
+            auto & per_role = role_state_b[k.desc->role];
+            auto [ri, rinserted] = per_role.emplace(d.name, d.bytes);
+            if (!rinserted && d.bytes > ri->second) {
+                ri->second = d.bytes;
+            }
         }
     };
     for (const io_desc & d : k.desc->in) {
@@ -874,11 +938,52 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         GGML_ABORT("axera qwen4exp: manifest %s has neither a fused prefill kernel nor prefill_layers\n",
                    man.dir.c_str());
     }
-    context = man.context;
+    const int64_t package_context = man.context;
+    context = package_context;
+    const uint32_t requested_ctx = axera_n_ctx();
+    if (requested_ctx > 0) {
+        // The package is the upper bound.  A smaller -c must not allocate the
+        // maximum bank; a larger -c is clamped and reported.
+        const int64_t req = (int64_t) requested_ctx;
+        if (req > package_context) {
+            GGML_LOG_WARN("axera qwen4exp: -c %lld exceeds package context %lld; clamping\n",
+                          (long long) req, (long long) package_context);
+        }
+        context = std::min<int64_t>(req, package_context);
+    }
     if (context <= 0 || context % PAGE) {
         GGML_ABORT("axera qwen4exp: context %lld is not a multiple of %d\n", (long long) context, PAGE);
     }
     pages_dec = (int) (context / PAGE);
+
+    auto parse_tiers = [&](const char * key, std::vector<qsa_tier> & out) {
+        const auto it = manifest_json.find(key);
+        if (it == manifest_json.end()) {
+            return;
+        }
+        if (!it->is_array()) {
+            GGML_ABORT("axera qwen4exp: %s must be an array\n", key);
+        }
+        for (const auto & e : *it) {
+            qsa_tier t;
+            t.role   = e.at("role").get<std::string>();
+            t.max_kv = e.at("max_kv").get<int32_t>();
+            t.pages  = e.at("pages").get<int32_t>();
+            if (t.role.empty() || t.max_kv <= 0 || t.pages <= 0 ||
+                t.max_kv > t.pages * PAGE || t.pages > package_context / PAGE) {
+                GGML_ABORT("axera qwen4exp: invalid %s entry %s\n", key, t.role.c_str());
+            }
+            out.push_back(std::move(t));
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const qsa_tier & a, const qsa_tier & b) { return a.max_kv < b.max_kv; });
+    };
+    parse_tiers("qsa_tiers", pre_qsa_tiers);
+    parse_tiers("dec_qsa_tiers", dec_qsa_tiers);
+    parse_tiers("dec_loop_tiers", dec_loop_tiers);
+    if (!pre_qsa_tiers.empty() && pre_qsa_tiers.front().max_kv < (int32_t) PAGE) {
+        GGML_ABORT("axera qwen4exp: qsa_tiers must start at <= one page\n");
+    }
 
     const std::string cfg_path = asset_path(man, "qwen4exp.json");
     std::ifstream fc(cfg_path);
@@ -1008,6 +1113,16 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         bind_assets(man.get("ver_head"), false, seen, true);
     }
 
+    for (const qsa_tier & t : pre_qsa_tiers) {
+        bind_assets(man.get(t.role), true, seen);
+    }
+    for (const qsa_tier & t : dec_qsa_tiers) {
+        bind_assets(man.get(t.role), false, seen);
+    }
+    for (const qsa_tier & t : dec_loop_tiers) {
+        bind_assets(man.get(t.role), false, seen);
+    }
+
     ngram.ngram_size      = cj.at("ngram_size").get<int>();
     ngram.heads_per_ngram = cj.at("heads_per_ngram").get<int>();
     ngram.eos             = cj.at("eos_token_id").get<int32_t>();
@@ -1082,6 +1197,70 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     init_ple_cache();
 
     load_weights();
+    if (!pre_qsa_tiers.empty() || !dec_qsa_tiers.empty()) {
+        const int32_t active_pages = qsa_pages_for_context();
+        auto active_role = [&](const std::vector<qsa_tier> & tiers) -> const qsa_tier * {
+            const qsa_tier * best = nullptr;
+            for (const qsa_tier & t : tiers) {
+                if (t.pages < active_pages) continue;
+                if (!best || t.pages < best->pages ||
+                    (t.pages == best->pages && t.max_kv < best->max_kv)) {
+                    best = &t;
+                }
+            }
+            if (!best && !tiers.empty()) best = &tiers.back();
+            return best;
+        };
+        auto cap_map = [&](std::map<std::string, size_t> & sizes,
+                           const std::vector<qsa_tier> & tiers) {
+            const qsa_tier * r = active_role(tiers);
+            if (!r) return;
+            const auto & per_role = role_state_b[r->role];
+            for (const char * n : { "qsa_cache", "qsa_raw", "qsa_pooled" }) {
+                auto it = per_role.find(n);
+                if (it != per_role.end() && sizes.count(n)) {
+                    sizes[n] = it->second;
+                }
+            }
+        };
+        cap_map(state_pre_b, pre_qsa_tiers);
+        cap_map(state_dec_b, dec_qsa_tiers);
+        if (!dec_loop_tiers.empty()) {
+            // The loop kernel is the production decode path; size its state
+            // from the same active tier as the per-layer decode kernels.
+            const qsa_tier * r = active_role(dec_loop_tiers);
+            if (r) {
+                const auto & per_role = role_state_b[r->role];
+                for (const char * n : { "qsa_cache", "qsa_raw", "qsa_pooled" }) {
+                    auto it = per_role.find(n);
+                    if (it != per_role.end() && state_dec_b.count(n)) {
+                        state_dec_b[n] = std::max(state_dec_b[n], it->second);
+                    }
+                }
+            }
+        }
+        GGML_LOG_INFO("axera qwen4exp: -c %lld selects QSA tier with %d pages\n",
+                      (long long) context, active_pages);
+        auto check_fit = [&](const std::vector<qsa_tier> & tiers,
+                             const std::map<std::string, size_t> & sizes) {
+            for (const qsa_tier & t : tiers) {
+                if (t.max_kv > context) continue;
+                const kernel & k = man.get(t.role);
+                for (const io_desc & d : k.desc->in) {
+                    if (!state_names.count(d.name)) continue;
+                    auto it = sizes.find(d.name);
+                    if (it == sizes.end() || d.bytes > it->second) {
+                        GGML_ABORT("axera qwen4exp: tier %s needs %zu bytes of %s, -c %lld allocates %zu\n",
+                                   t.role.c_str(), d.bytes, d.name.c_str(), (long long) context,
+                                   it == sizes.end() ? (size_t) 0 : it->second);
+                    }
+                }
+            }
+        };
+        check_fit(pre_qsa_tiers, state_pre_b);
+        check_fit(dec_qsa_tiers, state_dec_b);
+        check_fit(dec_loop_tiers, state_dec_b);
+    }
     for (const auto & [n, bytes] : state_pre_b) state_pre[n] = axera_cmm_alloc(bytes);
     const bool share_state_env = [] {
         const char * e = std::getenv("GGML_AXERA_Q4E_SHARED_STATE");
@@ -1955,12 +2134,22 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
         switch (v.step->kernel) {
             case qwen4exp_layers::kind::gdn: role = "pre_gdn"; break;
             case qwen4exp_layers::kind::qsa: {
-                role = "pre_qsa";
+                int32_t kv_length = 0;
                 auto it = dyn.find("kv_length");
-                if (man.has("pre_qsa_causal") && it != dyn.end() && it->second->size >= sizeof(int32_t)) {
-                    int32_t kv_length = 0;
-                    memcpy(&kv_length, it->second->vir, sizeof(kv_length));
-                    if (kv_length <= 2048) {
+                if (it == dyn.end() || it->second->size < sizeof(int32_t)) {
+                    GGML_ABORT("axera qwen4exp: QSA prefill call has no kv_length\n");
+                }
+                memcpy(&kv_length, it->second->vir, sizeof(kv_length));
+                if (kv_length <= 0 || (int64_t) kv_length > context) {
+                    GGML_ABORT("axera qwen4exp: QSA prefill kv_length %d outside -c %lld\n",
+                               kv_length, (long long) context);
+                }
+                const qsa_tier * tier = pick_tier(pre_qsa_tiers, kv_length);
+                if (tier) {
+                    role = tier->role;
+                } else {
+                    role = "pre_qsa";
+                    if (man.has("pre_qsa_causal") && kv_length <= 2048) {
                         role = "pre_qsa_causal";
                     }
                 }
@@ -2223,6 +2412,19 @@ void qwen4exp::run_layered_call(const qwen4exp_layers::plan & p, layered_runtime
             break;
         case qwen4exp_layers::kind::qsa:
             role = p.verify ? "ver_qsa" : (decode ? "dec_qsa" : "layer_qsa");
+            if (decode && !p.verify && !dec_qsa_tiers.empty()) {
+                int32_t kv_length = 0;
+                auto it = dyn_dec.find("kv_length");
+                if (it != dyn_dec.end() && it->second->size >= sizeof(int32_t)) {
+                    memcpy(&kv_length, it->second->vir, sizeof(kv_length));
+                }
+                if (kv_length > 0) {
+                    const qsa_tier * tier = pick_tier(dec_qsa_tiers, kv_length);
+                    if (tier) {
+                        role = tier->role.c_str();
+                    }
+                }
+            }
             break;
         case qwen4exp_layers::kind::ple:
             role = p.verify ? "ver_ple" : (decode ? "dec_ple" : "ple");
@@ -3124,7 +3326,18 @@ bool qwen4exp::run_dec_head_topk() {
 }
 
 void qwen4exp::run_layered_loop40_kernel(int64_t c0) {
-    const kernel & loop = man.get("dec_loop40");
+    if (c0 < 0 || c0 >= context) {
+        GGML_ABORT("axera qwen4exp: decode cell %lld outside -c %lld\n",
+                   (long long) c0, (long long) context);
+    }
+    const kernel * loop_ptr = &man.get("dec_loop40");
+    if (!dec_loop_tiers.empty()) {
+        const qsa_tier * tier = pick_tier(dec_loop_tiers, (int32_t) (c0 + 1));
+        if (tier) {
+            loop_ptr = &man.get(tier->role);
+        }
+    }
+    const kernel & loop = *loop_ptr;
     auto & rt = layered_dec_rt;
     std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
     in.reserve(loop.desc->in.size());
@@ -3822,6 +4035,25 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
     const int32_t cbb    = (!is_pre && (layered_dec || layered_ver))
         ? std::max<int32_t>(scalars.cos_block_base - 1, 0) : scalars.cos_block_base;
     const int32_t valid_tokens = (int32_t) n_valid;
+    if (prefix < 0 || kvlen <= prefix || (int64_t) kvlen > context ||
+        prefix + valid_tokens != kvlen) {
+        GGML_ABORT("axera qwen4exp: dynamic prefix/kv %d/%d valid %d outside -c %lld\n",
+                   prefix, kvlen, valid_tokens, (long long) context);
+    }
+    if (scalars.cache_location[0] < 0 || scalars.cache_location[0] >= pages_dec ||
+        scalars.cache_location[1] < 0 ||
+        scalars.cache_location[1] + valid_tokens > PAGE) {
+        GGML_ABORT("axera qwen4exp: cache location %d/%d + %d outside %d pages\n",
+                   scalars.cache_location[0], scalars.cache_location[1], valid_tokens, pages_dec);
+    }
+    if (positions) {
+        for (int r = 0; r < n_valid; ++r) {
+            if (positions[r] < 0 || positions[r] >= context) {
+                GGML_ABORT("axera qwen4exp: position[%d]=%d outside -c %lld\n",
+                           r, positions[r], (long long) context);
+            }
+        }
+    }
     if (used("positions")) {
         require("positions", (size_t) T * sizeof(int32_t));
     }

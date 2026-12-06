@@ -433,6 +433,19 @@ uint32_t axera_n_seq_max() {
     return g_axera_n_seq_max.load();
 }
 
+// llama.cpp tells the backend each context's n_ctx once it has been padded to
+// the page size.  This adapter owns one KV sequence and one recurrent-state
+// bank, so the latest value is the one it must size for.
+static std::atomic<uint32_t> g_axera_n_ctx{ 0 };
+
+static void ggml_backend_axera_set_n_ctx(uint32_t n) {
+    g_axera_n_ctx.store(n);
+}
+
+uint32_t axera_n_ctx() {
+    return g_axera_n_ctx.load();
+}
+
 static int npu_configure_c(int enabled, int32_t top_k, float top_p, float min_p, float temp_sumexp, float temp_minp,
                            int32_t penalty_last_n, float repeat, float freq, float present) {
     return axera::npu_configure(enabled != 0, top_k, top_p, min_p, temp_sumexp, temp_minp,
@@ -606,6 +619,12 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_get_n_seq_max_limit") == 0) {
         return (void *) ggml_backend_axera_get_n_seq_max_limit;
+    }
+    if (strcmp(name, "ggml_backend_set_n_ctx") == 0) {
+        return (void *) ggml_backend_axera_set_n_ctx;
+    }
+    if (strcmp(name, "ggml_backend_get_n_ctx") == 0) {
+        return (void *) axera_n_ctx;
     }
     if (strcmp(name, "ggml_backend_axera_argmax") == 0) {
         return (void *) &g_axera_argmax;

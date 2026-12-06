@@ -441,6 +441,14 @@ llama_context::llama_context(
             fn(cparams.n_seq_max);
         }
 
+        // The Qwen4 adapter sizes its paged QSA state from this value.  Pass
+        // the per-sequence padded context so a -c below the package maximum
+        // does not allocate the maximum-sized bank.
+        auto * nctx_fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_ctx");
+        if (nctx_fn) {
+            nctx_fn(cparams.n_ctx_seq);
+        }
+
         auto * limit_fn = (uint32_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_n_seq_max_limit");
         if (limit_fn) {
             n_seq_max_limit = std::min(n_seq_max_limit, limit_fn());
