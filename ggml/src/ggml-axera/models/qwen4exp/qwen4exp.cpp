@@ -24,6 +24,7 @@
 #include "../../core/runtime.h"
 #include "../../ops/llm.h"
 #include "../../ops/ops.h"
+#include "q8_row_neon.h"
 #include "qwen4exp_layers.h"
 #include "qwen4exp_state.h"
 
@@ -358,6 +359,22 @@ static void config_from_json(qwen4exp_layers::model_config & m, const nlohmann::
 
 static void q8_row(const uint8_t * src, int64_t n, ggml_bf16_t * dst) {
     GGML_ASSERT(n % 32 == 0);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static const bool simd = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_SIMD");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    if (simd) {
+        for (int64_t b = 0; b < n / 32; ++b, src += 34) {
+            uint16_t h;
+            memcpy(&h, src, sizeof(h));
+            q8_row_neon_32((const int8_t *) (src + 2),
+                           ggml_fp16_to_fp32((ggml_fp16_t) h),
+                           (uint16_t *) (void *) (dst + b * 32));
+        }
+        return;
+    }
+#endif
     for (int64_t b = 0; b < n / 32; ++b, src += 34) {
         uint16_t h;
         memcpy(&h, src, sizeof(h));
