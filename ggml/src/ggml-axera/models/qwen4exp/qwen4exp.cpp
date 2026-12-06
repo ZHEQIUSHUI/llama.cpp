@@ -26,6 +26,7 @@
 #include "../../ops/ops.h"
 #include "q8_row_neon.h"
 #include "qwen4exp_layers.h"
+#include "qwen4exp_nondet.h"
 #include "qwen4exp_ple_pages.h"
 #include "qwen4exp_state.h"
 
@@ -264,6 +265,30 @@ struct selfcheck_page_data {
     std::vector<float> ple;
     // Four non-finite counts per layer, in the order above.
     std::vector<size_t> aux_nf;
+};
+
+struct nondet_record {
+    int                layer = -1;
+    int                page = -1;
+    std::string        role;
+    size_t             row_elems = 1;
+    std::vector<float> values;
+};
+
+struct nondet_state_record {
+    std::string         role;
+    int                 layers = 1;
+    size_t              row_elems = 1;
+    bool                bf16 = false;
+    std::vector<uint8_t> data;
+};
+
+struct nondet_point {
+    int                  layer = -1;
+    int                  page = -1;
+    size_t               capture_index = 0;
+    std::string          role;
+    qwen4exp_nondet::result stat;
 };
 
 static void bytes_to_float_row(const uint8_t * p, size_t bytes, bool bf16,
@@ -573,6 +598,18 @@ class qwen4exp final : public model {
     std::vector<std::vector<float>> selfcheck_dec_moe_out;
     std::vector<float>   selfcheck_dec_ple;
 
+    bool                    nondet_capture = false;
+    bool                    nondet_replaying = false;
+    int                     nondet_runs = 1;
+    int                     nondet_token_cap = 8;
+    int                     nondet_group_pages = 0;
+    int                     nondet_group_valid_last = 0;
+    std::vector<nondet_record> nondet_current;
+    std::vector<nondet_record> nondet_baseline;
+    std::vector<nondet_state_record> nondet_state_baseline;
+    bool                    nondet_have_first = false;
+    nondet_point            nondet_first;
+
     void init(const std::map<std::string, ggml_tensor *> & t);
     void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen, bool verify = false);
     void init_layered(const qwen4exp_layers::plan & p, layered_runtime & rt, const kernel & gdn, const kernel & qsa,
@@ -622,6 +659,10 @@ class qwen4exp final : public model {
     bool run_dec_head_topk();
     void run_layered_verify(int64_t c0, int src_row);
     void verify_rewind(int64_t c0);
+    void nondet_capture_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
+                             const qwen4exp_layers::group_visit & v, int pages, int valid_rows);
+    void nondet_save_state();
+    bool nondet_compare_run(int run);
     void dump_sequence_decode_state(int64_t c0);
     void publish(const axera_cmm & out, int out_row, ggml_tensor * logits, int graph_row, int64_t cell);
     // Publish a page of requested logits rows.  The source rows are page-relative
@@ -1354,6 +1395,174 @@ void qwen4exp::track_ple_pages(const std::vector<int64_t> & rows, int T, int hea
     }
 }
 
+void qwen4exp::nondet_capture_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
+                                   const qwen4exp_layers::group_visit & v, int pages, int valid_rows) {
+    if (!nondet_capture) {
+        return;
+    }
+    const size_t page_res = (size_t) p.page_rows * branches * hidden * sizeof(float);
+    const size_t page_ffn = (size_t) p.page_rows * hidden * sizeof(ggml_bf16_t);
+    const size_t page_inj = (size_t) p.page_rows * branches * sizeof(ggml_bf16_t);
+    const size_t cap = (size_t) std::max(1, nondet_token_cap);
+    auto keep_rows = [&](int rows) { return (size_t) std::max(0, std::min((int) cap, rows)); };
+    auto push_f32 = [&](const char * role, const axera_cmm & c, size_t off, size_t rows,
+                        size_t row_elems) {
+        if (rows == 0) {
+            return;
+        }
+        nondet_record r;
+        r.layer = v.layer;
+        r.page = v.page;
+        r.role = role;
+        r.row_elems = row_elems;
+        r.values.resize(rows * row_elems);
+        read_cmm_rows(c, off, rows, row_elems, r.values);
+        nondet_current.push_back(std::move(r));
+    };
+    auto push_bf16 = [&](const char * role, const axera_cmm & c, size_t off, size_t rows,
+                         size_t row_elems) {
+        if (rows == 0) {
+            return;
+        }
+        nondet_record r;
+        r.layer = v.layer;
+        r.page = v.page;
+        r.role = role;
+        r.row_elems = row_elems;
+        r.values.resize(rows * row_elems);
+        (void) read_cmm_bf16_rows(c, off, rows, row_elems, r.values);
+        nondet_current.push_back(std::move(r));
+    };
+    const size_t row_elems = (size_t) branches * hidden;
+    if (v.moe) {
+        const int rows = valid_rows >= 0 ? valid_rows : pages * p.page_rows;
+        const size_t n = keep_rows(rows);
+        const size_t off = v.page >= 0 ? (size_t) v.page * page_res : 0;
+        const size_t ffn_off = v.page >= 0 ? (size_t) v.page * page_ffn : 0;
+        push_f32("res_out", rt.res[v.res_out], off, n, row_elems);
+        push_bf16("moe_out", rt.scratch.at("moe_out"), ffn_off, n, (size_t) hidden);
+    } else if (v.step->kernel == qwen4exp_layers::kind::gdn ||
+               v.step->kernel == qwen4exp_layers::kind::qsa) {
+        const int valid = v.page == nondet_group_pages - 1 ? nondet_group_valid_last : p.page_rows;
+        const size_t n = keep_rows(valid);
+        const size_t off = (size_t) v.page * page_res;
+        push_f32("res_mid", rt.scratch.at("res_mid"), off, n, row_elems);
+        push_f32("res_out", rt.res[v.res_out], off, n, row_elems);
+        push_bf16("mixed_attn", rt.scratch.at("mixed_attn"), 0, n, (size_t) hidden);
+        push_bf16("injection_attn", rt.scratch.at("injection_attn"), 0, n, (size_t) branches);
+        push_bf16("mixed_ffn", rt.scratch.at("mixed_ffn"), (size_t) v.page * page_ffn, n,
+                  (size_t) hidden);
+        push_bf16("injection_ffn", rt.scratch.at("injection_ffn"), (size_t) v.page * page_inj, n,
+                  (size_t) branches);
+    } else if (v.step->kernel == qwen4exp_layers::kind::ple) {
+        const int valid = v.page == nondet_group_pages - 1 ? nondet_group_valid_last : p.page_rows;
+        push_f32("res_out_ple", rt.res[v.res_out], (size_t) v.page * page_res, keep_rows(valid),
+                 row_elems);
+    } else if (v.step->kernel == qwen4exp_layers::kind::head) {
+        const int valid = v.page == nondet_group_pages - 1 ? nondet_group_valid_last : p.page_rows;
+        push_f32("head_logits", rt.logits, 0, keep_rows(valid), (size_t) vocab);
+    }
+}
+
+void qwen4exp::nondet_save_state() {
+    nondet_state_baseline.clear();
+    for (const auto & [name, c] : state_pre) {
+        const size_t bytes = state_pre_b.at(name);
+        nondet_state_record r;
+        r.role = name;
+        r.layers = std::max(1, qwen4exp_state::layers(name, { n_gdn, n_qsa }));
+        r.bf16 = name != "gdn_state";
+        const size_t elem = r.bf16 ? sizeof(uint16_t) : sizeof(float);
+        r.row_elems = std::max<size_t>(1, bytes / (size_t) r.layers / elem);
+        invalidate_range(c, c->vir, bytes);
+        r.data.resize(bytes);
+        std::memcpy(r.data.data(), c->vir, bytes);
+        nondet_state_baseline.push_back(std::move(r));
+    }
+}
+
+bool qwen4exp::nondet_compare_run(int run) {
+    if (nondet_current.size() != nondet_baseline.size()) {
+        std::fprintf(stderr, "qwen4exp nondet run=%d record count %zu != baseline %zu\n", run,
+                     nondet_current.size(), nondet_baseline.size());
+        return false;
+    }
+    bool found = false;
+    for (size_t i = 0; i < nondet_current.size(); ++i) {
+        const nondet_record & a = nondet_baseline[i];
+        const nondet_record & b = nondet_current[i];
+        if (a.role != b.role || a.layer != b.layer || a.page != b.page ||
+            a.row_elems != b.row_elems || a.values.size() != b.values.size()) {
+            std::fprintf(stderr, "qwen4exp nondet run=%d record %zu layout changed\n", run, i);
+            return false;
+        }
+        const qwen4exp_nondet::result d =
+            qwen4exp_nondet::compare_f32(a.values.data(), b.values.data(), a.values.size(), a.row_elems);
+        if (!d.different) {
+            continue;
+        }
+        nondet_point point;
+        point.layer = a.layer;
+        point.page = a.page;
+        point.capture_index = i;
+        point.role = a.role;
+        point.stat = d;
+        std::fprintf(stderr,
+                     "qwen4exp nondet run=%d first=%d/%s page=%d rows=%zu..%zu max_abs=%.9g cos=%.9f\n",
+                     run, point.layer, point.role.c_str(), point.page, d.first_row, d.last_row,
+                     d.max_abs, d.cos);
+        if (!nondet_have_first || point.capture_index < nondet_first.capture_index) {
+            nondet_first = point;
+            nondet_have_first = true;
+        }
+        found = true;
+        break;
+    }
+    if (!found) {
+        bool state_found = false;
+        nondet_point best;
+        size_t state_index = 0;
+        for (const nondet_state_record & a : nondet_state_baseline) {
+            const size_t capture_index = nondet_current.size() + state_index++;
+            auto it = state_pre.find(a.role);
+            if (it == state_pre.end()) {
+                continue;
+            }
+            const size_t bytes = state_pre_b.at(a.role);
+            if (bytes != a.data.size()) {
+                continue;
+            }
+            invalidate_range(it->second, it->second->vir, bytes);
+            const qwen4exp_nondet::result d = qwen4exp_nondet::compare_encoded(
+                a.data.data(), (const uint8_t *) it->second->vir, bytes, a.bf16, a.row_elems);
+            if (!d.different) {
+                continue;
+            }
+            nondet_point point;
+            point.layer = (int) std::min<size_t>(d.first_row, (size_t) a.layers - 1);
+            point.capture_index = capture_index;
+            point.role = "state/" + a.role;
+            point.stat = d;
+            if (!state_found || point.capture_index < best.capture_index) {
+                best = point;
+                state_found = true;
+            }
+        }
+        if (state_found) {
+            std::fprintf(stderr,
+                         "qwen4exp nondet run=%d first=%d/%s rows=%zu..%zu max_abs=%.9g cos=%.9f\n",
+                         run, best.layer, best.role.c_str(), best.stat.first_row,
+                         best.stat.last_row, best.stat.max_abs, best.stat.cos);
+            if (!nondet_have_first || best.capture_index < nondet_first.capture_index) {
+                nondet_first = best;
+                nondet_have_first = true;
+            }
+            found = true;
+        }
+    }
+    return found;
+}
+
 void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
     axera_timer timer("qwen4exp host_state_pre_to_dec");
     if (state_shared) {
@@ -1865,6 +2074,8 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
     // whole 242 MiB page.
     post_timer.stop();
 
+    nondet_capture_step(p, rt, v, pages, valid_rows);
+
     if (dump_group) {
         const char * dump_dir = std::getenv("GGML_AXERA_Q4E_DUMP");
         if (dump_dir) {
@@ -2139,6 +2350,8 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             const qwen4exp_layers::moe_tier & tier = layered_plan.moe_tiers.at((size_t) run.tier);
             const int chunk = run.pages;
             const bool group_has_tail = run.valid_last < PREFILL_ROWS;
+            nondet_group_pages = chunk;
+            nondet_group_valid_last = run.valid_last;
             prof_full_pages += chunk - (group_has_tail ? 1 : 0);
             if (group_has_tail) {
                 prof_tail_tokens += run.valid_last;
@@ -3809,6 +4022,25 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                        (long long) context);
         return GGML_STATUS_FAILED;
     }
+    const bool nondet_outer = !nondet_replaying && !warmup_active() && c0 == 0 &&
+        layered_plan.layer_first && [] {
+            const char * e = std::getenv("GGML_AXERA_Q4E_NONDET");
+            return e && *e && std::atoi(e) != 0;
+        }();
+    if (nondet_outer) {
+        const char * runs = std::getenv("GGML_AXERA_Q4E_NONDET_RUNS");
+        const char * toks = std::getenv("GGML_AXERA_Q4E_NONDET_TOKENS");
+        nondet_runs = runs && *runs ? std::max(2, std::atoi(runs)) : 3;
+        nondet_token_cap = toks && *toks ? std::max(1, std::atoi(toks)) : 8;
+        nondet_capture = true;
+        nondet_current.clear();
+        nondet_baseline.clear();
+        nondet_state_baseline.clear();
+        nondet_have_first = false;
+        std::fprintf(stderr,
+                     "qwen4exp nondet: replaying this c0=0 prefill %d times, %d rows per page\n",
+                     nondet_runs, nondet_token_cap);
+    }
     if (c0 == 0) {
         // A warmup ends with a full reset, and the CMM allocator starts zeroed,
         // so the next c0=0 request has no kernel-written state to clear.  Keep
@@ -4173,6 +4405,36 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         }
         std::fprintf(stderr, "qwen4exp summary: kernel-out %.1f ms\n",
                      std::max(0.0, prof_prefill_wall_ms - prof_prefill_kernel_ms));
+    }
+    if (nondet_outer) {
+        nondet_capture = false;
+        nondet_baseline = std::move(nondet_current);
+        nondet_current.clear();
+        nondet_save_state();
+        for (int run = 2; run <= nondet_runs; ++run) {
+            nondet_replaying = true;
+            nondet_capture = true;
+            nondet_current.clear();
+            const ggml_status st = compute(g);
+            nondet_capture = false;
+            nondet_replaying = false;
+            if (st != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "qwen4exp nondet run=%d failed status=%d\n", run, (int) st);
+                break;
+            }
+            if (!nondet_compare_run(run)) {
+                std::fprintf(stderr, "qwen4exp nondet run=%d identical\n", run);
+            }
+        }
+        if (nondet_have_first) {
+            std::fprintf(stderr, "NONDET first=%d/%s max_abs=%.9g cos=%.9f rows=%zu..%zu\n",
+                         nondet_first.layer, nondet_first.role.c_str(), nondet_first.stat.max_abs,
+                         nondet_first.stat.cos, nondet_first.stat.first_row,
+                         nondet_first.stat.last_row);
+        } else {
+            std::fprintf(stderr, "NONDET first=none max_abs=0 cos=1\n");
+        }
+        std::fflush(stderr);
     }
     if (warmup_active()) {
         reset_state();
