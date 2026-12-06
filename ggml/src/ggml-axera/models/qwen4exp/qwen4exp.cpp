@@ -557,6 +557,7 @@ class qwen4exp final : public model {
     // buffers over the other removes the per-prompt prefill->decode memcpy and
     // keeps the two sides from ever holding different sequences.
     bool                                state_shared = false;
+    bool                                force_long_logged = false;
     // qsa_cache/qsa_raw/qsa_pooled are [layers, ...] tensors whose per-layer
     // extent is the compiled page capacity.  A tier with a different capacity
     // therefore uses a different layer stride, even though the host binds the
@@ -840,7 +841,17 @@ void qwen4exp::qsa_state_restride(bool is_pre, const std::string & to_role) {
         const axera_cmm & c = si->second;
         uint8_t * p = (uint8_t *) c->vir;
         const size_t span = std::max(old_total, new_total);
+        const char * check_env = std::getenv("GGML_AXERA_Q4E_RESTRIDE_CHECK");
+        const bool check = !check_env || !*check_env || std::atoi(check_env) != 0;
+        const size_t check_bytes = std::min(old_layer, new_layer);
         invalidate_range(c, p, span);
+        std::vector<uint64_t> before;
+        if (check) {
+            before.resize((size_t) n_qsa);
+            for (int l = 0; l < n_qsa; ++l) {
+                before[(size_t) l] = qwen4exp_state::fnv1a(p + (size_t) l * old_layer, check_bytes);
+            }
+        }
         if (new_layer > old_layer) {
             for (int l = n_qsa - 1; l >= 0; --l) {
                 uint8_t * dst = p + (size_t) l * new_layer;
@@ -855,6 +866,23 @@ void qwen4exp::qsa_state_restride(bool is_pre, const std::string & to_role) {
             }
         }
         flush_range(c, p, span);
+        if (check) {
+            int bad = 0;
+            for (int l = 0; l < n_qsa; ++l) {
+                const uint64_t after = qwen4exp_state::fnv1a(p + (size_t) l * new_layer, check_bytes);
+                if (after != before[(size_t) l]) {
+                    ++bad;
+                    GGML_LOG_ERROR("axera qwen4exp: restride %s layer %d prefix mismatch %016llx -> %016llx\n",
+                                   name, l, (unsigned long long) before[(size_t) l],
+                                   (unsigned long long) after);
+                }
+            }
+            if (bad != 0) {
+                GGML_ABORT("axera qwen4exp: restride %s lost %d/%d layer prefixes\n", name, bad, n_qsa);
+            }
+            GGML_LOG_INFO("axera qwen4exp: restride %s check %d/%d layer prefixes OK\n",
+                          name, n_qsa, n_qsa);
+        }
         GGML_LOG_INFO("axera qwen4exp: re-strided %s layer %zu -> %zu bytes (%s -> %s)\n",
                       name, old_layer, new_layer, current.c_str(), to_role.c_str());
     }
@@ -1674,6 +1702,7 @@ void qwen4exp::reset_state() {
     state_owner = state_side::none;
     qsa_state_role_pre.clear();
     qsa_state_role_dec.clear();
+    force_long_logged = false;
     forced_pre_qsa_role.clear();
     forced_dec_qsa_role.clear();
     forced_dec_loop_role.clear();
@@ -2935,9 +2964,39 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
         forced_pre_qsa_role.clear();
         if (!pre_qsa_tiers.empty()) {
             const qsa_tier * tier_p = pick_tier(pre_qsa_tiers, (int32_t) (c0 + T));
+            // Long-context requests write the 128-page layout from the first
+            // token.  The 32-page kernels would otherwise place layer L at
+            // L*16 MiB inside a bank whose stride is L*64 MiB, and every
+            // crossing would need an in-place CPU re-pack of NPU-written DDR.
+            // Starting in the final layout removes that transition, and the
+            // sparse kernel's selection degenerates to the dense set while
+            // fewer than 2048 tokens are visible.  Set
+            // GGML_AXERA_Q4E_FORCE_LONG_QSA=0 to keep the tiered schedule.
+            const char * fl = std::getenv("GGML_AXERA_Q4E_FORCE_LONG_QSA");
+            const bool force_long = !fl || !*fl || std::atoi(fl) != 0;
+            if (force_long && qsa_pages_for_context() > 32) {
+                const qsa_tier * full = pick_tier(pre_qsa_tiers, (int32_t) context);
+                if (full && (!tier_p || full->pages > tier_p->pages)) {
+                    tier_p = full;
+                    if (!force_long_logged) {
+                        force_long_logged = true;
+                        GGML_LOG_INFO("axera qwen4exp: -c %lld keeps QSA tier %s (%d pages) from token 0\n",
+                                      (long long) context, full->role.c_str(), full->pages);
+                    }
+                }
+            }
             if (tier_p) {
                 qsa_state_restride(true, tier_p->role);
                 forced_pre_qsa_role = tier_p->role;
+                const char * trace = std::getenv("GGML_AXERA_Q4E_QSA_TRACE");
+                if (trace && *trace && std::atoi(trace) != 0) {
+                    GGML_LOG_INFO("axera qwen4exp: QSA prefill c0=%lld T=%d kv=%lld tier=%s pages=%d "
+                                  "cache_location=%lld/%lld prefix=%lld\n",
+                                  (long long) c0, T, (long long) (c0 + T),
+                                  tier_p->role.c_str(), tier_p->pages,
+                                  (long long) (c0 / PAGE), (long long) (c0 % PAGE),
+                                  (long long) c0);
+                }
             }
         }
         // Fill one dynamic slot per page before the layer loop.  The layer-first
@@ -3439,10 +3498,14 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
     forced_dec_loop_role.clear();
     {
         const int32_t kv_length = (int32_t) (c0 + 1);
+        const char * fl = std::getenv("GGML_AXERA_Q4E_FORCE_LONG_QSA");
+        const bool force_long = (!fl || !*fl || std::atoi(fl) != 0) &&
+            qsa_pages_for_context() > 32;
+        const int32_t tier_kv = force_long ? (int32_t) context : kv_length;
         const qsa_tier * tier_q = dec_qsa_tiers.empty()
-            ? nullptr : pick_tier(dec_qsa_tiers, kv_length);
+            ? nullptr : pick_tier(dec_qsa_tiers, tier_kv);
         const qsa_tier * tier_l = dec_loop_tiers.empty()
-            ? nullptr : pick_tier(dec_loop_tiers, kv_length);
+            ? nullptr : pick_tier(dec_loop_tiers, tier_kv);
         const std::string target = tier_q ? tier_q->role
             : (tier_l ? tier_l->role : std::string());
         if (!target.empty()) {
@@ -3453,6 +3516,17 @@ void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
         }
         if (tier_l) {
             forced_dec_loop_role = tier_l->role;
+        }
+        const char * trace = std::getenv("GGML_AXERA_Q4E_QSA_TRACE");
+        if (trace && *trace && std::atoi(trace) != 0) {
+            GGML_LOG_INFO("axera qwen4exp: QSA decode c0=%lld kv=%d tier=%s/%s pages=%d/%d "
+                          "cache_location=%lld/%lld prefix=%lld\n",
+                          (long long) c0, (int32_t) (c0 + 1),
+                          tier_q ? tier_q->role.c_str() : "-",
+                          tier_l ? tier_l->role.c_str() : "-",
+                          tier_q ? tier_q->pages : 0, tier_l ? tier_l->pages : 0,
+                          (long long) (c0 / PAGE), (long long) (c0 % PAGE),
+                          (long long) c0);
         }
     }
 
