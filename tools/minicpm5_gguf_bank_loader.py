@@ -86,7 +86,12 @@ def _mx_unpack(t):
 
 
 def _nv_unpack(t):
-    """GGUF NVFP4 [*, rows, K/64*36] -> bank data [*, rows, K/2], scale [*, rows, K/16]."""
+    """GGUF NVFP4 [*, rows, K/64*36] -> raw bank data [*, rows, K/2] and scales.
+
+    The data bytes keep GGUF's subgroup order: eight low-nibble values then
+    eight high-nibble values.  The MiniCPM5 host loader converts this to AX's
+    consecutive low/high-nibble order in memory without changing values.
+    """
     raw = np.asarray(t.data, dtype=np.uint8)
     rows, width = int(t.data.shape[-2]), int(t.data.shape[-1])
     nblk = width // 36

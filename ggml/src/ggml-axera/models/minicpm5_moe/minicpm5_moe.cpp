@@ -83,6 +83,34 @@ static void invalidate_range(const axera_cmm & c, void * p, size_t n) {
     }
 }
 
+// GGUF NVFP4 packs each 16-value subgroup as eight low-nibble values followed
+// by eight high-nibble values.  AX MatMul expects consecutive values in the
+// low/high nibbles of each byte.  Reorder each 8-byte group in place; this is
+// bit preserving and does not change the quantization.
+static void repack_gguf_nvfp4(uint8_t * p, size_t n) {
+    if (n % 8 != 0) {
+        GGML_ABORT("axera minicpm5_moe: NVFP4 bank bytes %zu is not a multiple of 8\n", n);
+    }
+    for (size_t i = 0; i < n; i += 8) {
+        const uint8_t b0 = p[i + 0];
+        const uint8_t b1 = p[i + 1];
+        const uint8_t b2 = p[i + 2];
+        const uint8_t b3 = p[i + 3];
+        const uint8_t b4 = p[i + 4];
+        const uint8_t b5 = p[i + 5];
+        const uint8_t b6 = p[i + 6];
+        const uint8_t b7 = p[i + 7];
+        p[i + 0] = (uint8_t) ((b0 & 0x0F) | (b1 << 4));
+        p[i + 1] = (uint8_t) ((b2 & 0x0F) | (b3 << 4));
+        p[i + 2] = (uint8_t) ((b4 & 0x0F) | (b5 << 4));
+        p[i + 3] = (uint8_t) ((b6 & 0x0F) | (b7 << 4));
+        p[i + 4] = (uint8_t) ((b0 >> 4) | (b1 & 0xF0));
+        p[i + 5] = (uint8_t) ((b2 >> 4) | (b3 & 0xF0));
+        p[i + 6] = (uint8_t) ((b4 >> 4) | (b5 & 0xF0));
+        p[i + 7] = (uint8_t) ((b6 >> 4) | (b7 & 0xF0));
+    }
+}
+
 static const io_desc * find_io(const std::vector<io_desc> & v, const std::string & name) {
     for (const io_desc & d : v) {
         if (d.name == name) {
@@ -269,6 +297,7 @@ void minicpm5_moe::load_bank_index() {
         bank_entry b;
         b.cmm = axera_cmm_alloc_raw(n);
         b.bytes = n;
+        const bool repack_nvfp4 = name == "expert_gate" || name == "expert_down";
         std::vector<char> buf(64u << 20);
         size_t p = 0;
         while (p < n) {
@@ -284,6 +313,9 @@ void minicpm5_moe::load_bank_index() {
                                (unsigned long long) (off + p + got));
                 }
                 got += (size_t) r;
+            }
+            if (repack_nvfp4) {
+                repack_gguf_nvfp4((uint8_t *) buf.data(), k);
             }
             memcpy((uint8_t *) b.cmm->vir + p, buf.data(), k);
             flush_range(b.cmm, (uint8_t *) b.cmm->vir + p, k);
@@ -768,10 +800,11 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
     }
     for (int page : head_pages) {
         run_role("pre_head", 0, cur, (size_t) page * page_res_b, -1, 0, PAGE);
-    }
-    for (const auto & [local, graph_row] : req) {
-        if (local < 0 || local >= rows) continue;
-        publish_row(local % PAGE, graph_row, logits);
+        // head_out holds one page. Publish this page before the next call overwrites it.
+        for (const auto & [local, graph_row] : req) {
+            if (local < page * PAGE || local >= (page + 1) * PAGE) continue;
+            publish_row(local % PAGE, graph_row, logits);
+        }
     }
 }
 
