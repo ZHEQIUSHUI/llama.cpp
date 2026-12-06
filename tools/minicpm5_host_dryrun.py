@@ -47,8 +47,19 @@ def dtype_name(code: int) -> str:
 def shape_bytes(code: int, shape: list[int]) -> int:
     name = dtype_name(code)
     if name == "fp4":
-        return geo.math.prod(int(v) for v in shape)
+        # Manifest expert IO uses the kernel's logical width; the bank stores
+        # two E2M1 values per byte.
+        return geo.math.prod(int(v) for v in shape) // 2
     return geo.tensor_bytes(name, shape)
+
+
+def bank_name(io_name: str) -> str:
+    """The dense kernel ABI calls its weights w_*; the bank keeps dense_*."""
+    if io_name in ("w_gate", "w_gate_scale", "w_gate_scale2",
+                   "w_up", "w_up_scale", "w_up_scale2",
+                   "w_down", "w_down_scale", "w_down_scale2"):
+        return "dense_" + io_name[2:]
+    return io_name
 
 
 def is_weight(desc: dict) -> bool:
@@ -148,7 +159,7 @@ def main() -> None:
                       f"{role}.{side}.{d['name']}", "shape/product bytes mismatch")
                 if not is_weight(d):
                     continue
-                b = idx["banks"].get(d["name"])
+                b = idx["banks"].get(bank_name(d["name"]))
                 if not ck.ok(b is not None, f"{role}.{d['name']}", "not in bank index"):
                     continue
                 bank_bytes, desc_bytes = int(b["bytes"]), int(d["bytes"])

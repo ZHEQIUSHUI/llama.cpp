@@ -91,6 +91,18 @@ static const io_desc * find_io(const std::vector<io_desc> & v, const std::string
     return nullptr;
 }
 
+static std::string bank_key(const std::string & io_name) {
+    // The compiled dense kernel calls these w_*, while the exported bank keeps
+    // the dense_* keys from the quantizer's tensor names.  The bytes and layer
+    // layout are identical; only the host-side bank lookup name differs.
+    if (io_name == "w_gate" || io_name == "w_gate_scale" || io_name == "w_gate_scale2" ||
+        io_name == "w_up" || io_name == "w_up_scale" || io_name == "w_up_scale2" ||
+        io_name == "w_down" || io_name == "w_down_scale" || io_name == "w_down_scale2") {
+        return "dense_" + io_name.substr(2);
+    }
+    return io_name;
+}
+
 static int cfg_int(const nlohmann::json & c, const char * a, const char * b, int def = 0) {
     if (c.contains(a) && c.at(a).is_number_integer()) {
         return c.at(a).get<int>();
@@ -484,19 +496,13 @@ void minicpm5_moe::bind_input(const kernel & k, int layer, const char * role,
             in.push_back(axera_io(q_dummy.get(), q_dummy->vir, d.bytes));
         } else if (n == "k_norm_w") {
             in.push_back(axera_io(k_dummy.get(), k_dummy->vir, d.bytes));
-        } else if (n == "kv_page_out") {
-            in.push_back(axera_io(kv_page.get(), kv_page->vir, d.bytes));
-        } else if (n == "k_cache_out") {
-            in.push_back(axera_io(kv_cur.get(), kv_cur->vir, d.bytes));
-        } else if (n == "v_cache_out") {
-            in.push_back(axera_io(kv_cur.get(), (uint8_t *) kv_cur->vir + d.bytes, d.bytes));
         } else if (n == "attn_cache") {
             auto s = bank_slice(n, d.bytes, layer);
             in.push_back(axera_io(s.ctx, s.p, s.n));
         } else {
             const int bank_layer = (n == "attn_norm" || n == "ffn_norm")
                                        ? layer : layer_for_weights();
-            auto s = bank_slice(n, d.bytes, bank_layer);
+            auto s = bank_slice(bank_key(n), d.bytes, bank_layer);
             in.push_back(axera_io(s.ctx, s.p, s.n));
         }
         (void) res_out;
@@ -599,6 +605,10 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
                    (long long) c0, rows);
     }
     const int pages = (rows + PAGE - 1) / PAGE;
+    if (std::getenv("GGML_AXERA_SCHED_TRACE")) {
+        fprintf(stderr, "axera minicpm5_moe: prefill c0=%lld rows=%d pages=%d\n",
+                (long long) c0, rows, pages);
+    }
     memset(res[0]->vir, 0, (size_t) pages * page_res_b);
     gather(tokens, rows, res[0], 0);
     int cur = 0;
@@ -648,6 +658,9 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
 }
 
 void minicpm5_moe::decode_row(int64_t cell, int32_t token, ggml_tensor * logits, int graph_row) {
+    if (std::getenv("GGML_AXERA_SCHED_TRACE")) {
+        fprintf(stderr, "axera minicpm5_moe: decode cell=%lld\n", (long long) cell);
+    }
     memset(res[0]->vir, 0, hidden * sizeof(ggml_bf16_t));
     gather(&token, 1, res[0], 0);
     set_paging(cell);
@@ -713,6 +726,9 @@ ggml_status minicpm5_moe::compute(ggml_cgraph * g) {
         GGML_LOG_ERROR("axera minicpm5_moe: batch %lld + %d exceeds context %d\n",
                        (long long) c0, T, context);
         return GGML_STATUS_FAILED;
+    }
+    if (std::getenv("GGML_AXERA_SCHED_TRACE")) {
+        fprintf(stderr, "axera minicpm5_moe: graph tokens=%d c0=%lld\n", T, (long long) c0);
     }
 
     const int n_out = (int) logits->ne[1];

@@ -68,10 +68,17 @@ def merge_real_io(role: str, desc: dict, real: dict) -> None:
         for rd in norm[side]:
             if rd["name"] not in old:
                 raise SystemExit(f"{role}.{side}.{rd['name']}: not in geometry ABI")
-            if old[rd["name"]]["bytes"] != rd["bytes"]:
-                raise SystemExit(
-                    f"{role}.{side}.{rd['name']}: real {rd['bytes']} bytes, "
-                    f"geometry {old[rd['name']]['bytes']}")
+            for field in ("bytes", "dtype", "shape"):
+                if old[rd["name"]][field] != rd[field]:
+                    raise SystemExit(
+                        f"{role}.{side}.{rd['name']}: real {field} {rd[field]!r}, "
+                        f"geometry {old[rd['name']][field]!r}")
+        if len(desc[side]) != len(norm[side]):
+            raise SystemExit(
+                f"{role}.{side}: geometry has {len(desc[side])} IO, axmodel has {len(norm[side])}")
+        missing = sorted(set(old) - {d["name"] for d in norm[side]})
+        if missing:
+            raise SystemExit(f"{role}.{side}: geometry-only IO {missing}")
         desc[side] = norm[side]
 
 
@@ -128,6 +135,9 @@ def make_manifest(g: geo.Geometry, args: argparse.Namespace, real_io: dict) -> d
     return {
         "format": 1,
         "model": "minicpm5_moe",
+        "context": g.context,
+        "cores": 4,
+        "params": {},
         "model_config": g.model_config(),
         "kernels": kernels,
         "prefill_layers": {

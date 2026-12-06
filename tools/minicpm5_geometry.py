@@ -227,6 +227,29 @@ class Geometry:
         dtype = {v: k for k, v in DTYPE_CODE.items()}[d["dtype"]]
         return entry(name, dtype, shape)
 
+    def _named_layer_slice(self, bank_name: str, io_name: str, layers: int) -> dict:
+        """A layer slice whose kernel ABI name differs from its bank key."""
+        d = self._layer_slice(bank_name, layers)
+        d["name"] = io_name
+        return d
+
+    def _expert_layer_slice(self, name: str, layers: int) -> dict:
+        """One expert-bank slice in the kernel's unpacked FP4x2 shape.
+
+        The bank stores two E2M1 values per byte, so its last dimension is
+        half the kernel's logical width.  The axmodel ABI reports the logical
+        shape and half-byte element size; both sides have the same nSize.
+        """
+        d = self.weights()[name]
+        if not d["shape"] or d["shape"][0] != layers:
+            raise KeyError(f"{name}: expected leading layer axis {layers}, got {d['shape']}")
+        shape = [d["shape"][1], d["shape"][2], d["shape"][3] * 2]
+        n = math.prod(shape)
+        if n % 2:
+            raise KeyError(f"{name}: logical FP4 shape {shape} is not byte aligned")
+        return {"name": name, "dtype": DTYPE_CODE["fp4"], "shape": shape,
+                "bytes": n // 2}
+
     def kernel_descriptors(self, role: str) -> dict:
         H = self.hidden
         L, M = self.n_layers, self.n_moe
@@ -234,6 +257,10 @@ class Geometry:
         W = self.weights()
 
         def mx(prefix: str, layers: int = L) -> list[dict]:
+            if prefix in ("expert_gate", "expert_down"):
+                return [self._expert_layer_slice(prefix, layers),
+                        self._layer_slice(f"{prefix}_scale", layers),
+                        self._layer_slice(f"{prefix}_scale2", layers)]
             return [self._layer_slice(prefix, layers),
                     self._layer_slice(f"{prefix}_scale", layers),
                     self._layer_slice(f"{prefix}_scale2", layers)]
@@ -257,18 +284,10 @@ class Geometry:
             ])
             outs = [entry("res_out", "bf16", [1, rows, H])]
             if role == "pre_attn":
-                ins.extend([
-                    entry("kv_write_page_offset", "i32", [1]),
-                    entry("kv_page_out", "bf16",
-                          [2, self.page_rows, self.kv_heads, self.head_dim]),
-                ])
+                ins.append(entry("kv_write_page_offset", "i32", [1]))
                 outs.append(entry("kv_page_out", "bf16",
                                   [2, self.page_rows, self.kv_heads, self.head_dim]))
             else:
-                ins.extend([
-                    entry("k_cache_out", "bf16", [1, 1, self.kv_heads, self.head_dim]),
-                    entry("v_cache_out", "bf16", [1, 1, self.kv_heads, self.head_dim]),
-                ])
                 outs.extend([
                     entry("k_cache_out", "bf16", [1, 1, self.kv_heads, self.head_dim]),
                     entry("v_cache_out", "bf16", [1, 1, self.kv_heads, self.head_dim]),
@@ -277,8 +296,14 @@ class Geometry:
         if role in ("pre_dense", "dec_dense"):
             ins = [entry("res_in", "bf16", [1, rows, H]),
                    self._layer_slice("ffn_norm", L)]
-            for p in ("dense_gate", "dense_up", "dense_down"):
-                ins.extend(mx(p, self.dense_layers))
+            for bank_name, io_name in (("dense_gate", "w_gate"),
+                                       ("dense_up", "w_up"),
+                                       ("dense_down", "w_down")):
+                ins.extend([
+                    self._named_layer_slice(bank_name, io_name, self.dense_layers),
+                    self._named_layer_slice(f"{bank_name}_scale", f"{io_name}_scale", self.dense_layers),
+                    self._named_layer_slice(f"{bank_name}_scale2", f"{io_name}_scale2", self.dense_layers),
+                ])
             return {"in": ins, "out": [entry("res_out", "bf16", [1, rows, H])]}
         if role.startswith("pre_moe_") or role == "dec_moe":
             r = int(role.rsplit("_", 1)[1]) if role.startswith("pre_moe_") else 1
