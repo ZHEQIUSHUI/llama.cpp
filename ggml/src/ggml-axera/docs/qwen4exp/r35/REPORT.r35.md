@@ -77,7 +77,10 @@ K=1 对应 N=2，K=3 对应 N=4；两者都受 4 行 MoE 约束，N=3 没有独�
 
 依据：vLLM `qwen4_exp/nvidia/mtp.py` 的 `Qwen4ExpMultiTokenPredictor`，
 以及本 fork `llama_mtp/src/models/qwen4exp.cpp:568` 的 `graph_mtp`；两者与
-GGUF `blk.40.nextn.*` 一一对应。
+GGUF `blk.40.nextn.*` 一一对应。已装 transformers 的
+`qwen4_exp/modeling_qwen4_exp.py` 把 `^mtp.*` 列为
+`_keys_to_ignore_on_load_unexpected`（1439/1704 行），标准 HF 前向**不执行 MTP**，
+所以可执行语义要以 vLLM / llama.cpp 为准。
 
 1. **输入有两路**：
    - 目标模型最后一层 **final mixer 之前的 4 路 HC 残差**（`n_embd_out = 4×2048 = 8192`）。
@@ -98,12 +101,16 @@ GGUF `blk.40.nextn.*` 一一对应。
    分片里，正好包括 `mlp.experts.gate_up_proj/down_proj`、`mlp.gate.weight` 和
    几个 HC mixer 输入矩阵。完整 GGUF `blk.40` 有全部 256 个专家，且是 BF16。
    因此本轮实测的是完整结构（也是 checkpoint index 的真实结构），不是 shared-only。
+原始 README 也写 “35B with 3B activated, plus 20B n-gram embedding and 2B MTP”
+和 “MTP: 1 layer, trained with multi-steps”；2B 与完整 256 专家 + shared lm_head
+一致（shared-only 约 0.7B），并确认了多步草稿的训练方式。
 3. **能否连续自回归草拟 2/3/4 个 token**：可以。每一步输出两个流：
    - `multi_hidden`：final mixer 之前的 4×2048，作为下一步的 hidden 输入；
    - `sample_hidden`：final mixer 之后的 2048，喂 shared lm_head 得到 argmax。
    下一步把 `multi_hidden` 和刚草拟 token 的 embedding 再喂同一个 MTP 头即可。
    `mtp_num_hidden_layers=1`，所以多步就是串行复用同一层（与
-   `llama/common/speculative.cpp` 的 `draft-mtp` 一致），没有独立的第 2/3 个训练头。
+   `llama/common/speculative.cpp` 的 `draft-mtp` 一致），没有独立的第 2/3 个训练头；
+   README 的 “trained with multi-steps” 也确认了训练时就是这种自回归链。
 4. **它自己的 attention 要 KV**：要。它是独立的一层 full-attention QSA，有自己的
    KV/indexer cache（不是共享 10 个主干 QSA 层的 cache）。草拟每步 append 一个
    position；接受判定后按接受前缀裁剪逻辑长度，被拒绝的槽位下一轮覆盖。主干
