@@ -101,9 +101,9 @@ GGUF `blk.40.nextn.*` 一一对应。已装 transformers 的
    分片里，正好包括 `mlp.experts.gate_up_proj/down_proj`、`mlp.gate.weight` 和
    几个 HC mixer 输入矩阵。完整 GGUF `blk.40` 有全部 256 个专家，且是 BF16。
    因此本轮实测的是完整结构（也是 checkpoint index 的真实结构），不是 shared-only。
-原始 README 也写 “35B with 3B activated, plus 20B n-gram embedding and 2B MTP”
+   原始 README 也写 “35B with 3B activated, plus 20B n-gram embedding and 2B MTP”
 和 “MTP: 1 layer, trained with multi-steps”；2B 与完整 256 专家 + shared lm_head
-一致（shared-only 约 0.7B），并确认了多步草稿的训练方式。
+一致（shared-only 会少掉约 0.8B 的 routed experts），并确认了多步草稿的训练方式。
 3. **能否连续自回归草拟 2/3/4 个 token**：可以。每一步输出两个流：
    - `multi_hidden`：final mixer 之前的 4×2048，作为下一步的 hidden 输入；
    - `sample_hidden`：final mixer 之后的 2048，喂 shared lm_head 得到 argmax。
@@ -114,7 +114,7 @@ GGUF `blk.40.nextn.*` 一一对应。已装 transformers 的
 4. **它自己的 attention 要 KV**：要。它是独立的一层 full-attention QSA，有自己的
    KV/indexer cache（不是共享 10 个主干 QSA 层的 cache）。草拟每步 append 一个
    position；接受判定后按接受前缀裁剪逻辑长度，被拒绝的槽位下一轮覆盖。主干
-   的 GDN/PLE/KV 则按“接受前 k 个”回退（见 §5）。
+   的 GDN/PLE/KV 则按“接受前 k 个”回退（见 §6）。
 
 ## 3. 接受率实测
 
@@ -217,8 +217,10 @@ r33 `dec_loop40` 的 CORE-0 union 占比（§2）：
 | gdn_core + oproj | 19.2 | 逐行 recurrence，2× | +19 pp |
 
 合计约 +120%，与实测 2.35× 一致。**MoE 字节只占 21%，而逐行小算子/同步占大头**；
-所以“读一次权重、多行摊薄”在 AX8860 上并没有发生。r33 的 state-scratch 移除
-能省掉约 29 pp，但即使全免，N=2 仍在 ~1.9×，不足以让通用文本过门槛。
+所以“读一次权重、多行摊薄”在 AX8860 上并没有发生。r33 的 state-scratch 移除会同时降低 N=1 和 N=2 的绝对时间；按上面的占比，
+N=2 的 copy 量也翻倍，所以 N=2/N=1 的比值反而略升到约 2.5×。它能省绝对毫秒，
+但不能把 MTP 拉过 1.25×。（占比取自 40 层 profile，4 层子图里 PLE 等阶段占比
+会略有不同，结论不受影响。）
 
 ## 5. 破平点与门槛判定
 
