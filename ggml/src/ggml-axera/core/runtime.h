@@ -215,6 +215,8 @@ class axera_pool {
         }
     }
 
+    int threads() const { return (int) workers.size(); }
+
     void run(int64_t n, const std::function<void(int64_t)> & fn) {
         if (n <= 1 || workers.empty() || in_job) {
             for (int64_t i = 0; i < n; ++i) {
@@ -290,6 +292,7 @@ class axera_pool {
 };
 
 axera_pool & axera_host_pool();
+int axera_host_pool_threads();
 
 // GGML_AXERA_BANK_SUM=1: print one checksum over these banks (in name order), to compare two builds or two thread
 // counts of a load

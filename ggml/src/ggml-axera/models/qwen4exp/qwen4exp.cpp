@@ -1137,29 +1137,20 @@ void qwen4exp::reset_state() {
         return !e || !*e ? def : std::atoi(e) != 0;
     };
     const bool reset_parallel = flag("GGML_AXERA_Q4E_RESET_PARALLEL", true);
-    auto reset_one = [&](const axera_cmm & c, size_t bytes) {
-        // qsa_cache (160 MiB) and qsa_raw (20 MiB) dominate the reset.  Their
-        // memset is bandwidth-bound, so split the store across the host pool
-        // while keeping the CMM cache maintenance on this thread: invalidate
-        // once before the workers write and flush once after they finish.
-        constexpr size_t PAR_MIN = 16u << 20;
-        constexpr size_t PAR_CHUNK = 4u << 20;
-        if (reset_parallel && bytes >= PAR_MIN) {
-            invalidate_range(c, c->vir, bytes);
-            const int64_t chunks = (int64_t) ((bytes + PAR_CHUNK - 1) / PAR_CHUNK);
-            axera_host_pool().run(chunks, [&](int64_t i) {
-                const size_t off = (size_t) i * PAR_CHUNK;
-                const size_t n = std::min(PAR_CHUNK, bytes - off);
-                std::memset((uint8_t *) c->vir + off, 0, n);
-            });
-            flush_range(c, c->vir, bytes);
-            return;
-        }
+    const bool reset_parallel_flush = flag("GGML_AXERA_Q4E_RESET_PARALLEL_FLUSH", true);
+    const bool reset_invalidate = flag("GGML_AXERA_Q4E_RESET_INVALIDATE", false);
+    struct reset_bank_ref {
+        std::string        name;
+        const axera_cmm *  c    = nullptr;
+        size_t             bytes = 0;
+    };
+    auto reset_serial = [&](const reset_bank_ref & b) {
+        const axera_cmm & c = *b.c;
         const qwen4exp_state::range_ops ops = {
             [&c](void * p, size_t n) { invalidate_range(c, p, n); },
             [&c](void * p, size_t n) { flush_range(c, p, n); },
         };
-        qwen4exp_state::reset(c->vir, bytes, ops);
+        qwen4exp_state::reset(c->vir, b.bytes, ops, reset_invalidate);
     };
     // A layer-first group always starts with a prefill part, and
     // copy_prefill_to_decode() (or the shared-state view) replaces every decode
@@ -1183,40 +1174,83 @@ void qwen4exp::reset_state() {
     const bool reset_qsa_pooled = flag("GGML_AXERA_Q4E_RESET_QSA_POOLED", true);
     const bool reset_gdn = flag("GGML_AXERA_Q4E_RESET_GDN", !fresh_page_overwrites);
     const bool reset_ple = flag("GGML_AXERA_Q4E_RESET_PLE", true);
+    std::vector<reset_bank_ref> banks;
     auto reset_bank = [&](const std::string & n, const axera_cmm & c, size_t bytes) {
         if (n == "qsa_cache" || n == "qsa_raw") {
-            if (reset_qsa) reset_one(c, bytes);
+            if (reset_qsa) banks.push_back({ n, &c, bytes });
             return;
         }
         if (n == "qsa_pooled") {
             if (reset_qsa || reset_qsa_pooled) {
-                reset_one(c, bytes);
+                banks.push_back({ n, &c, bytes });
             }
             return;
         }
         if (n == "gdn_state" || n == "gdn_conv") {
-            if (reset_gdn) reset_one(c, bytes);
+            if (reset_gdn) banks.push_back({ n, &c, bytes });
             return;
         }
         if (n == "ple_state") {
-            if (reset_ple) reset_one(c, bytes);
+            if (reset_ple) banks.push_back({ n, &c, bytes });
             return;
         }
-        reset_one(c, bytes);
+        banks.push_back({ n, &c, bytes });
     };
     if (reset_dec) {
         for (auto & [n, c] : state_dec) {
-            char what[128];
-            std::snprintf(what, sizeof(what), "qwen4exp host_reset_dec %s", n.c_str());
-            axera_timer t(what);
             reset_bank(n, c, state_dec_b[n]);
         }
     }
     for (auto & [n, c] : state_pre) {
-        char what[128];
-        std::snprintf(what, sizeof(what), "qwen4exp host_reset_pre %s", n.c_str());
-        axera_timer t(what);
         reset_bank(n, c, state_pre_b[n]);
+    }
+    if (!reset_parallel) {
+        for (const reset_bank_ref & b : banks) {
+            char what[128];
+            std::snprintf(what, sizeof(what), "qwen4exp host_reset %s", b.name.c_str());
+            axera_timer t(what);
+            reset_serial(b);
+        }
+    } else {
+        // memset and cache maintenance are both memory-bandwidth bound.  Join
+        // every state bank into one pool job so the small banks overlap the
+        // large QSA banks instead of waiting behind them, and flush each
+        // self-contained 4 MiB chunk on the worker that wrote it.
+        constexpr size_t PAR_CHUNK = 4u << 20;
+        struct reset_chunk {
+            const axera_cmm * c = nullptr;
+            size_t            off = 0;
+            size_t            bytes = 0;
+        };
+        std::vector<reset_chunk> chunks;
+        for (const reset_bank_ref & b : banks) {
+            for (size_t off = 0; off < b.bytes; off += PAR_CHUNK) {
+                chunks.push_back({ b.c, off, std::min(PAR_CHUNK, b.bytes - off) });
+            }
+        }
+        static const bool trace = std::getenv("GGML_AXERA_Q4E_RESET_TRACE") != nullptr;
+        if (trace) {
+            std::fprintf(stderr,
+                         "qwen4exp reset: banks=%zu chunks=%zu host_workers=%d parallel_flush=%d invalidate=%d\n",
+                         banks.size(), chunks.size(), axera_host_pool_threads(),
+                         (int) reset_parallel_flush, (int) reset_invalidate);
+        }
+        axera_host_pool().run((int64_t) chunks.size(), [&](int64_t i) {
+            const reset_chunk & ch = chunks[(size_t) i];
+            uint8_t * p = (uint8_t *) (*ch.c)->vir + ch.off;
+            if (reset_invalidate) {
+                invalidate_range(*ch.c, p, ch.bytes);
+            }
+            std::memset(p, 0, ch.bytes);
+            if (reset_parallel_flush) {
+                flush_range(*ch.c, p, ch.bytes);
+            }
+        });
+        if (!reset_parallel_flush) {
+            for (const reset_bank_ref & b : banks) {
+                flush_range(*b.c, (*b.c)->vir, b.bytes);
+            }
+        }
     }
     tok_hist.clear();
     pos_hist.clear();
@@ -3652,7 +3686,18 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         return GGML_STATUS_FAILED;
     }
     if (c0 == 0) {
-        reset_state();
+        // A warmup ends with a full reset, and the CMM allocator starts zeroed,
+        // so the next c0=0 request has no kernel-written state to clear.  Keep
+        // the reset for every request that actually ran (or is replaying verify
+        // state), and keep an A/B switch to force the old unconditional clear.
+        const bool skip_clean = [] {
+            const char * e = std::getenv("GGML_AXERA_Q4E_RESET_SKIP_CLEAN");
+            return !e || !*e || std::atoi(e) != 0;
+        }();
+        const bool state_dirty = state_owner != state_side::none || cell != 0 || !tok_hist.empty() || ver_pending;
+        if (!skip_clean || state_dirty) {
+            reset_state();
+        }
         ++sequence_id;
         sequence_decode_dumped = false;
     } else if (ver_pending) {

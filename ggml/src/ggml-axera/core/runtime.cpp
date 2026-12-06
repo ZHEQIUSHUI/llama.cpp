@@ -628,3 +628,7 @@ axera_pool & axera_host_pool() {
     }());
     return *pool;
 }
+
+int axera_host_pool_threads() {
+    return axera_host_pool().threads();
+}

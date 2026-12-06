@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -170,6 +171,46 @@ static void check_shared_state() {
     reset(state.data(), state.size(), no_ops);
     expect(std::all_of(state.begin(), state.end(), [](uint8_t v) { return v == 0; }),
            "shared reset did not clear the aliased state");
+
+    // A full overwrite does not need an invalidate before the memset.  The
+    // zeroed bytes must still be flushed once for the NPU.
+    int reset_invalidates = 0;
+    int reset_flushes = 0;
+    const range_ops no_invalidate_ops = {
+        [&](void *, size_t) { ++reset_invalidates; },
+        [&](void *, size_t) { ++reset_flushes; },
+    };
+    auto check_full_overwrite = [&](std::vector<uint8_t> & buf, const char * what) {
+        const int invalidates_before = reset_invalidates;
+        const int flushes_before = reset_flushes;
+        reset(buf.data(), buf.size(), no_invalidate_ops, false);
+        expect(reset_invalidates == invalidates_before, what);
+        expect(reset_flushes == flushes_before + 1, "full-overwrite reset did not flush once");
+        expect(std::all_of(buf.begin(), buf.end(), [](uint8_t v) { return v == 0; }),
+               "full-overwrite reset did not zero every byte");
+    };
+    std::vector<uint8_t> overwritten(4096, 0xa5);
+    check_full_overwrite(overwritten, "full-overwrite reset invalidated the range");
+    std::vector<uint8_t> random_bytes(4096);
+    uint32_t seed = 0x12345678u;
+    for (uint8_t & v : random_bytes) {
+        seed = seed * 1664525u + 1013904223u;
+        v = (uint8_t) (seed >> 24);
+    }
+    check_full_overwrite(random_bytes, "random-prefilled reset invalidated the range");
+    std::vector<float> specials(1024);
+    for (size_t i = 0; i < specials.size(); i += 3) {
+        specials[i] = std::numeric_limits<float>::infinity();
+        if (i + 1 < specials.size()) {
+            specials[i + 1] = std::numeric_limits<float>::quiet_NaN();
+        }
+        if (i + 2 < specials.size()) {
+            specials[i + 2] = -std::numeric_limits<float>::infinity();
+        }
+    }
+    std::vector<uint8_t> special_bytes(specials.size() * sizeof(float));
+    std::memcpy(special_bytes.data(), specials.data(), special_bytes.size());
+    check_full_overwrite(special_bytes, "inf/nan-prefilled reset invalidated the range");
     for (size_t i = 0; i < state.size(); ++i) {
         state[i] = (uint8_t) (i * 7 + 3);  // prefill writes through the view
     }

@@ -65,8 +65,8 @@ bool shareable_state(const std::map<std::string, size_t> & prefill,
     return !prefill.empty() && prefill == decode;
 }
 
-void reset(void * p, size_t bytes, const range_ops & ops) {
-    if (ops.invalidate) {
+void reset(void * p, size_t bytes, const range_ops & ops, bool invalidate) {
+    if (invalidate && ops.invalidate) {
         ops.invalidate(p, bytes);
     }
     std::memset(p, 0, bytes);

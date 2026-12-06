@@ -43,8 +43,11 @@ struct layout {
 // The number of layer rows in one state tensor; 0 for an unknown name.
 int layers(const std::string & name, const layout & model);
 
-// memset to zero followed by a cache flush.
-void reset(void * p, size_t bytes, const range_ops & ops);
+// memset to zero followed by a cache flush.  When invalidate is false, the
+// caller promises that the whole range is overwritten by the memset, so stale
+// cache lines cannot survive.  That saves the invalidate pass on a large CMM
+// memset.  The flush is still required before the NPU reads the zeroes.
+void reset(void * p, size_t bytes, const range_ops & ops, bool invalidate = true);
 
 // Copy every layer a fresh prefill page wrote into the decode state.  The copy
 // is min(prefill layer bytes, decode layer bytes); a decode layer wider than the
