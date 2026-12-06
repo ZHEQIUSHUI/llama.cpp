@@ -43,6 +43,22 @@ struct layout {
 // The number of layer rows in one state tensor; 0 for an unknown name.
 int layers(const std::string & name, const layout & model);
 
+// Bytes of one QSA layer that a sequence of ``cells`` tokens can read.  The
+// three state banks have different padding: cache pages hold 256 cells, raw
+// rows are four-cell blocks plus four look-ahead rows, and pooled rows are one
+// four-cell block each.  ``pages`` is the bank's compiled page count and
+// ``bank_bytes`` its full tensor size.  The result is at most one layer's
+// bytes and is meant to be applied at every layer's stride.
+size_t qsa_prefix_bytes(const std::string & name, size_t bank_bytes, int layers, int pages,
+                        int64_t cells);
+
+// Bytes of one QSA layer that reset must clear before a new sequence.  The
+// indexer scores the entire compiled pooled table and masks invisible blocks
+// afterwards, so a non-finite stale pooled block can still leak into softmax.
+// Cache and raw only need the written prefix.
+size_t qsa_reset_bytes(const std::string & name, size_t bank_bytes, int layers, int pages,
+                       int64_t cells);
+
 // memset to zero followed by a cache flush.  When invalidate is false, the
 // caller promises that the whole range is overwritten by the memset, so stale
 // cache lines cannot survive.  That saves the invalidate pass on a large CMM

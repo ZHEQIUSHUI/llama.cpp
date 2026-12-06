@@ -71,6 +71,28 @@ const std::set<std::string> state_names = {
     "qsa_cache", "qsa_raw", "qsa_pooled", "gdn_state", "gdn_conv", "ple_state",
 };
 
+struct q4e_state_header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t header_bytes;
+    uint64_t context;
+    int64_t  cell;
+    uint64_t tok_n;
+    uint64_t pos_n;
+    uint64_t banks;
+    uint32_t owner;
+    uint32_t shared;
+};
+
+struct q4e_state_bank {
+    char     name[32];
+    uint32_t side;
+    uint32_t layers;
+    uint64_t total_bytes;
+    uint64_t stride;
+    uint64_t used_bytes;
+};
+
 const std::set<std::string> dynamic_names = {
     "x", "ple_embd", "positions", "prefix", "kv_length", "query_count", "cache_location", "pages",
     "q_cos", "q_sin", "index_cos", "index_sin", "cos_block_base", "valid_tokens",
@@ -459,6 +481,9 @@ class qwen4exp final : public model {
   public:
     explicit qwen4exp(const manifest & m) : man(m) {}
     ggml_status compute(ggml_cgraph * g) override;
+    size_t state_size(uint32_t flags) const override;
+    size_t state_write(void * dst, size_t size, uint32_t flags) override;
+    size_t state_read(const void * src, size_t size, uint32_t flags) override;
 
   private:
     struct layered_runtime {
@@ -479,6 +504,9 @@ class qwen4exp final : public model {
     const kernel * pre = nullptr;
     int            pages_dec = 0;
     int64_t        context = 0;
+    // The rope table is laid out for the package maximum, not for every -c.
+    // A smaller request still reads the same first positions from both halves.
+    int64_t        rope_context = 0;
 
     // Context-tiered QSA kernels.  Each tier is a separate compiled image so
     // the paged cache/raw/pooled shapes are exact; the host selects the
@@ -1137,12 +1165,13 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     }
 
     rope_map.open_read(asset_path(man, "rope.bin"));
-    const size_t rope_need = (size_t) context * rotary * sizeof(float) * 2;
+    rope_context = package_context;
+    const size_t rope_need = (size_t) rope_context * rotary * sizeof(float) * 2;
     if (rope_map.n < rope_need) {
-        GGML_ABORT("axera qwen4exp: rope.bin is %zu bytes, context needs %zu\n", rope_map.n, rope_need);
+        GGML_ABORT("axera qwen4exp: rope.bin is %zu bytes, package context needs %zu\n", rope_map.n, rope_need);
     }
     rope_cos = (const float *) rope_map.p;
-    rope_sin = rope_cos + (size_t) context * rotary;
+    rope_sin = rope_cos + (size_t) rope_context * rotary;
 
     auto prepare_q8_table = [&](const ggml_tensor * tbl, const char * what,
                                 std::vector<uint8_t> & hold, const uint8_t *& rows, int64_t & row_bytes) {
@@ -1403,18 +1432,21 @@ void qwen4exp::reset_state() {
     const bool reset_parallel = flag("GGML_AXERA_Q4E_RESET_PARALLEL", true);
     const bool reset_parallel_flush = flag("GGML_AXERA_Q4E_RESET_PARALLEL_FLUSH", true);
     const bool reset_invalidate = flag("GGML_AXERA_Q4E_RESET_INVALIDATE", false);
-    struct reset_bank_ref {
-        std::string        name;
-        const axera_cmm *  c    = nullptr;
-        size_t             bytes = 0;
+    const int64_t used_cells = std::max<int64_t>(cell, (int64_t) tok_hist.size());
+    const int32_t qsa_pages = qsa_pages_for_context();
+    struct reset_span {
+        std::string       name;
+        const axera_cmm * c      = nullptr;
+        int               layers = 1;
+        size_t            stride = 0;
+        size_t            bytes  = 0;  // bytes from the start of every layer
     };
-    auto reset_serial = [&](const reset_bank_ref & b) {
-        const axera_cmm & c = *b.c;
+    auto reset_one = [&](const axera_cmm & c, size_t off, size_t bytes) {
         const qwen4exp_state::range_ops ops = {
             [&c](void * p, size_t n) { invalidate_range(c, p, n); },
             [&c](void * p, size_t n) { flush_range(c, p, n); },
         };
-        qwen4exp_state::reset(c->vir, b.bytes, ops, reset_invalidate);
+        qwen4exp_state::reset((uint8_t *) c->vir + off, bytes, ops, reset_invalidate);
     };
     // A layer-first group always starts with a prefill part, and
     // copy_prefill_to_decode() (or the shared-state view) replaces every decode
@@ -1438,27 +1470,34 @@ void qwen4exp::reset_state() {
     const bool reset_qsa_pooled = flag("GGML_AXERA_Q4E_RESET_QSA_POOLED", true);
     const bool reset_gdn = flag("GGML_AXERA_Q4E_RESET_GDN", !fresh_page_overwrites);
     const bool reset_ple = flag("GGML_AXERA_Q4E_RESET_PLE", true);
-    std::vector<reset_bank_ref> banks;
+    std::vector<reset_span> spans;
     auto reset_bank = [&](const std::string & n, const axera_cmm & c, size_t bytes) {
         if (n == "qsa_cache" || n == "qsa_raw") {
-            if (reset_qsa) banks.push_back({ n, &c, bytes });
-            return;
+            if (!reset_qsa) return;
+        } else if (n == "qsa_pooled") {
+            if (!reset_qsa && !reset_qsa_pooled) return;
+        } else if (n == "gdn_state" || n == "gdn_conv") {
+            if (!reset_gdn) return;
+        } else if (n == "ple_state") {
+            if (!reset_ple) return;
         }
-        if (n == "qsa_pooled") {
-            if (reset_qsa || reset_qsa_pooled) {
-                banks.push_back({ n, &c, bytes });
+        const int layers = std::max(1, qwen4exp_state::layers(n, { n_gdn, n_qsa }));
+        if (bytes % (size_t) layers) {
+            GGML_ABORT("axera qwen4exp: state %s is not a whole number of layers\n", n.c_str());
+        }
+        const size_t stride = bytes / (size_t) layers;
+        size_t used = stride;
+        if (n == "qsa_cache" || n == "qsa_raw" || n == "qsa_pooled") {
+            try {
+                used = qwen4exp_state::qsa_reset_bytes(n, bytes, layers, qsa_pages,
+                                                       std::min<int64_t>(used_cells, context));
+            } catch (const std::invalid_argument & err) {
+                GGML_ABORT("axera qwen4exp: %s: %s\n", n.c_str(), err.what());
             }
-            return;
         }
-        if (n == "gdn_state" || n == "gdn_conv") {
-            if (reset_gdn) banks.push_back({ n, &c, bytes });
-            return;
+        if (used) {
+            spans.push_back({ n, &c, layers, stride, used });
         }
-        if (n == "ple_state") {
-            if (reset_ple) banks.push_back({ n, &c, bytes });
-            return;
-        }
-        banks.push_back({ n, &c, bytes });
     };
     if (reset_dec) {
         for (auto & [n, c] : state_dec) {
@@ -1469,11 +1508,13 @@ void qwen4exp::reset_state() {
         reset_bank(n, c, state_pre_b[n]);
     }
     if (!reset_parallel) {
-        for (const reset_bank_ref & b : banks) {
+        for (const reset_span & b : spans) {
             char what[128];
             std::snprintf(what, sizeof(what), "qwen4exp host_reset %s", b.name.c_str());
             axera_timer t(what);
-            reset_serial(b);
+            for (int l = 0; l < b.layers; ++l) {
+                reset_one(*b.c, (size_t) l * b.stride, b.bytes);
+            }
         }
     } else {
         // memset and cache maintenance are both memory-bandwidth bound.  Join
@@ -1482,21 +1523,24 @@ void qwen4exp::reset_state() {
         // self-contained 4 MiB chunk on the worker that wrote it.
         constexpr size_t PAR_CHUNK = 4u << 20;
         struct reset_chunk {
-            const axera_cmm * c = nullptr;
-            size_t            off = 0;
+            const axera_cmm * c    = nullptr;
+            size_t            off  = 0;
             size_t            bytes = 0;
         };
         std::vector<reset_chunk> chunks;
-        for (const reset_bank_ref & b : banks) {
-            for (size_t off = 0; off < b.bytes; off += PAR_CHUNK) {
-                chunks.push_back({ b.c, off, std::min(PAR_CHUNK, b.bytes - off) });
+        for (const reset_span & b : spans) {
+            for (int l = 0; l < b.layers; ++l) {
+                const size_t base = (size_t) l * b.stride;
+                for (size_t off = 0; off < b.bytes; off += PAR_CHUNK) {
+                    chunks.push_back({ b.c, base + off, std::min(PAR_CHUNK, b.bytes - off) });
+                }
             }
         }
         static const bool trace = std::getenv("GGML_AXERA_Q4E_RESET_TRACE") != nullptr;
         if (trace) {
             std::fprintf(stderr,
-                         "qwen4exp reset: banks=%zu chunks=%zu host_workers=%d parallel_flush=%d invalidate=%d\n",
-                         banks.size(), chunks.size(), axera_host_pool_threads(),
+                         "qwen4exp reset: spans=%zu cells=%lld chunks=%zu host_workers=%d parallel_flush=%d invalidate=%d\n",
+                         spans.size(), (long long) used_cells, chunks.size(), axera_host_pool_threads(),
                          (int) reset_parallel_flush, (int) reset_invalidate);
         }
         axera_host_pool().run((int64_t) chunks.size(), [&](int64_t i) {
@@ -1511,8 +1555,10 @@ void qwen4exp::reset_state() {
             }
         });
         if (!reset_parallel_flush) {
-            for (const reset_bank_ref & b : banks) {
-                flush_range(*b.c, (*b.c)->vir, b.bytes);
+            for (const reset_span & b : spans) {
+                for (int l = 0; l < b.layers; ++l) {
+                    flush_range(*b.c, (uint8_t *) (*b.c)->vir + (size_t) l * b.stride, b.bytes);
+                }
             }
         }
     }
@@ -1525,6 +1571,216 @@ void qwen4exp::reset_state() {
     ver_rows = 0;
     dump_group = false;
     dump_pages = 0;
+}
+
+size_t qwen4exp::state_size(uint32_t flags) const {
+    (void) flags;
+    if (!inited || state_pre.empty()) {
+        return 0;
+    }
+    const int64_t used_cells = cell < 0 ? 0 : std::min<int64_t>(cell, context);
+    const int32_t qsa_pages = qsa_pages_for_context();
+    size_t total = sizeof(q4e_state_header) + tok_hist.size() * sizeof(int32_t) +
+                   pos_hist.size() * sizeof(int32_t);
+    auto add_map = [&](const std::map<std::string, size_t> & sizes) {
+        for (const auto & [name, bytes] : sizes) {
+            const int layers = std::max(1, qwen4exp_state::layers(name, { n_gdn, n_qsa }));
+            if (bytes % (size_t) layers) {
+                return false;
+            }
+            const size_t stride = bytes / (size_t) layers;
+            size_t used = stride;
+            if (name == "qsa_cache" || name == "qsa_raw" || name == "qsa_pooled") {
+                try {
+                    used = qwen4exp_state::qsa_prefix_bytes(name, bytes, layers, qsa_pages, used_cells);
+                } catch (const std::invalid_argument &) {
+                    return false;
+                }
+            }
+            total += sizeof(q4e_state_bank) + (size_t) layers * used;
+        }
+        return true;
+    };
+    if (!add_map(state_pre_b)) {
+        return 0;
+    }
+    if (!state_shared && !add_map(state_dec_b)) {
+        return 0;
+    }
+    return total;
+}
+
+size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
+    (void) flags;
+    const size_t total = state_size(0);
+    if (!total || !dst || size < total) {
+        return 0;
+    }
+    if (cell < 0 || cell > context) {
+        return 0;
+    }
+    const int64_t used_cells = cell;
+    const int32_t qsa_pages = qsa_pages_for_context();
+    uint8_t * o = (uint8_t *) dst;
+    q4e_state_header h;
+    std::memset(&h, 0, sizeof(h));
+    std::memcpy(h.magic, "Q4ESTAT", 7);
+    h.version      = 1;
+    h.header_bytes = sizeof(h);
+    h.context      = (uint64_t) context;
+    h.cell         = cell;
+    h.tok_n        = tok_hist.size();
+    h.pos_n        = pos_hist.size();
+    h.banks        = (state_pre_b.size() + (state_shared ? 0 : state_dec_b.size()));
+    h.owner        = (uint32_t) state_owner;
+    h.shared       = state_shared ? 1u : 0u;
+    std::memcpy(o, &h, sizeof(h));
+    o += sizeof(h);
+    if (!tok_hist.empty()) {
+        std::memcpy(o, tok_hist.data(), tok_hist.size() * sizeof(int32_t));
+        o += tok_hist.size() * sizeof(int32_t);
+    }
+    if (!pos_hist.empty()) {
+        std::memcpy(o, pos_hist.data(), pos_hist.size() * sizeof(int32_t));
+        o += pos_hist.size() * sizeof(int32_t);
+    }
+    auto write_map = [&](const std::map<std::string, size_t> & sizes,
+                         const std::map<std::string, axera_cmm> & state, uint32_t side) {
+        for (const auto & [name, bytes] : sizes) {
+            const int layers = std::max(1, qwen4exp_state::layers(name, { n_gdn, n_qsa }));
+            const size_t stride = bytes / (size_t) layers;
+            size_t used = stride;
+            if (name == "qsa_cache" || name == "qsa_raw" || name == "qsa_pooled") {
+                used = qwen4exp_state::qsa_prefix_bytes(name, bytes, layers, qsa_pages, used_cells);
+            }
+            q4e_state_bank b;
+            std::memset(&b, 0, sizeof(b));
+            std::snprintf(b.name, sizeof(b.name), "%s", name.c_str());
+            b.side        = side;
+            b.layers      = (uint32_t) layers;
+            b.total_bytes = bytes;
+            b.stride      = stride;
+            b.used_bytes  = used;
+            std::memcpy(o, &b, sizeof(b));
+            o += sizeof(b);
+            const axera_cmm & c = state.at(name);
+            for (int l = 0; l < layers; ++l) {
+                uint8_t * p = (uint8_t *) c->vir + (size_t) l * stride;
+                invalidate_range(c, p, used);
+                std::memcpy(o, p, used);
+                o += used;
+            }
+        }
+    };
+    write_map(state_pre_b, state_pre, 0);
+    if (!state_shared) {
+        write_map(state_dec_b, state_dec, 1);
+    }
+    GGML_ASSERT((size_t) (o - (uint8_t *) dst) == total);
+    return total;
+}
+
+size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
+    (void) flags;
+    if (!src || size < sizeof(q4e_state_header) || state_pre.empty()) {
+        return 0;
+    }
+    q4e_state_header h;
+    std::memcpy(&h, src, sizeof(h));
+    if (std::memcmp(h.magic, "Q4ESTAT", 7) != 0 || h.version != 1 ||
+        h.header_bytes != sizeof(h) || h.context != (uint64_t) context ||
+        h.shared != (state_shared ? 1u : 0u) || h.owner > 2 ||
+        h.cell < 0 || h.cell > context || h.tok_n != (uint64_t) h.cell ||
+        h.pos_n != h.tok_n * 4) {
+        return 0;
+    }
+    const size_t base = sizeof(h) + (size_t) h.tok_n * sizeof(int32_t) +
+                        (size_t) h.pos_n * sizeof(int32_t);
+    if (base > size) {
+        return 0;
+    }
+    struct entry {
+        q4e_state_bank       b;
+        const axera_cmm *    c = nullptr;
+        const uint8_t *      payload = nullptr;
+    };
+    std::vector<entry> entries;
+    entries.reserve((size_t) h.banks);
+    const int32_t qsa_pages = qsa_pages_for_context();
+    const uint8_t * p = (const uint8_t *) src + sizeof(h);
+    p += (size_t) h.tok_n * sizeof(int32_t) + (size_t) h.pos_n * sizeof(int32_t);
+    const uint8_t * end = (const uint8_t *) src + size;
+    for (uint64_t i = 0; i < h.banks; ++i) {
+        if ((size_t) (end - p) < sizeof(q4e_state_bank)) {
+            return 0;
+        }
+        entry e;
+        std::memcpy(&e.b, p, sizeof(e.b));
+        p += sizeof(e.b);
+        if (std::memchr(e.b.name, 0, sizeof(e.b.name)) == nullptr || e.b.layers == 0) {
+            return 0;
+        }
+        const std::string name(e.b.name);
+        const auto & sizes = e.b.side == 0 ? state_pre_b : state_dec_b;
+        const auto & state = e.b.side == 0 ? state_pre : state_dec;
+        if (state_shared && (e.b.side != 0)) {
+            return 0;
+        }
+        if (e.b.side > 1 || !sizes.count(name) || !state.count(name)) {
+            return 0;
+        }
+        const size_t bytes = sizes.at(name);
+        const int layers = std::max(1, qwen4exp_state::layers(name, { n_gdn, n_qsa }));
+        if (e.b.layers != (uint32_t) layers || e.b.total_bytes != bytes ||
+            bytes % (size_t) layers || e.b.stride != bytes / (size_t) layers) {
+            return 0;
+        }
+        size_t expect = e.b.stride;
+        if (name == "qsa_cache" || name == "qsa_raw" || name == "qsa_pooled") {
+            try {
+                expect = qwen4exp_state::qsa_prefix_bytes(name, bytes, layers, qsa_pages, h.cell);
+            } catch (const std::invalid_argument &) {
+                return 0;
+            }
+        }
+        if (e.b.used_bytes != expect ||
+            (uint64_t) (end - p) < e.b.layers * e.b.used_bytes) {
+            return 0;
+        }
+        e.c      = &state.at(name);
+        e.payload = p;
+        p += (size_t) e.b.layers * e.b.used_bytes;
+        entries.push_back(e);
+    }
+    if (p != end) {
+        return 0;
+    }
+    for (const entry & e : entries) {
+        const bool pooled = std::strcmp(e.b.name, "qsa_pooled") == 0;
+        for (uint32_t l = 0; l < e.b.layers; ++l) {
+            uint8_t * q = (uint8_t *) (*e.c)->vir + (size_t) l * e.b.stride;
+            const size_t prep = pooled ? e.b.stride : e.b.used_bytes;
+            invalidate_range(*e.c, q, prep);
+            if (pooled) {
+                std::memset(q + e.b.used_bytes, 0, e.b.stride - e.b.used_bytes);
+            }
+            std::memcpy(q, e.payload + (size_t) l * e.b.used_bytes, (size_t) e.b.used_bytes);
+            flush_range(*e.c, q, prep);
+        }
+    }
+    tok_hist.assign((const int32_t *) ((const uint8_t *) src + sizeof(h)),
+                    (const int32_t *) ((const uint8_t *) src + sizeof(h)) + h.tok_n);
+    const uint8_t * pos_src = (const uint8_t *) src + sizeof(h) + (size_t) h.tok_n * sizeof(int32_t);
+    pos_hist.assign((const int32_t *) pos_src, (const int32_t *) pos_src + h.pos_n);
+    cell = h.cell;
+    state_owner = (state_side) h.owner;
+    ver_pending = false;
+    ver_c0 = -1;
+    ver_rows = 0;
+    sequence_decode_dumped = false;
+    dump_group = false;
+    dump_pages = 0;
+    return size;
 }
 
 void qwen4exp::init_ple_cache() {
