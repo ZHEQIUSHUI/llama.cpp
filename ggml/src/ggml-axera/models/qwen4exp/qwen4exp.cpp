@@ -522,6 +522,7 @@ class qwen4exp final : public model {
     const uint8_t * ple_data = nullptr;
     axera_cmm       ple_cmm;
     int64_t        tok_row_bytes = 0, ple_row_bytes = 0;
+    bool           ple_keep_pages = true;
 
     std::vector<int32_t> tok_hist;
     // The [T, H, W, Z] positions of every processed cell, four int32 per
@@ -973,6 +974,9 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     };
     prepare_q8_table(tok_table, "token_embd", tok_q8, tok_data, tok_row_bytes);
     prepare_q8_table(ple_table, "per_layer_token_embd", ple_q8, ple_data, ple_row_bytes);
+    const char * ple_keep_pages_env = std::getenv("GGML_AXERA_Q4E_PLE_KEEP_PAGES");
+    ple_keep_pages = !ple_keep_pages_env || !*ple_keep_pages_env ||
+        std::atoi(ple_keep_pages_env) != 0;
     const char * ple_cmm_env = std::getenv("GGML_AXERA_Q4E_PLE_CMM");
     if (ple_q8.empty() && ple_cmm_env && *ple_cmm_env && std::atoi(ple_cmm_env) != 0) {
         axera_timer t("qwen4exp host_ple_table_cmm");
@@ -3140,9 +3144,12 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
                    dst + (size_t) h * index_row);
         }
     });
-    // A Q8_0 table stays a file mapping and is read row by row; ask for its
-    // pages to be dropped once, after the first gather, not on every token.
-    if (!ple_pages_queued) {
+    // A Q8_0 table stays a file mapping and is read row by row.  Keeping the
+    // pages that the first gather touched avoids re-faulting the same random
+    // rows on the next request; the resident set is only the sparse set of
+    // rows actually read, not the 21.8 GiB file.  PLE_KEEP_PAGES=0 restores
+    // the old one-shot fadvise(DONTNEED).
+    if (!ple_keep_pages && ple_data == (const uint8_t *) ple_table->data && !ple_pages_queued) {
         axera_drop_file_pages(ple_table);
         ple_pages_queued = true;
     }
