@@ -26,6 +26,7 @@
 #include "../../ops/ops.h"
 #include "q8_row_neon.h"
 #include "qwen4exp_layers.h"
+#include "qwen4exp_ple_pages.h"
 #include "qwen4exp_state.h"
 
 #include "ggml-impl.h"
@@ -49,6 +50,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -58,6 +60,10 @@ namespace {
 constexpr int PAGE = 256;
 constexpr int PREFILL_ROWS = 256;
 constexpr size_t FLUSH_CHUNK = 512u << 20;
+
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
 
 const std::set<std::string> state_names = {
     "qsa_cache", "qsa_raw", "qsa_pooled", "gdn_state", "gdn_conv", "ple_state",
@@ -523,6 +529,13 @@ class qwen4exp final : public model {
     axera_cmm       ple_cmm;
     int64_t        tok_row_bytes = 0, ple_row_bytes = 0;
     bool           ple_keep_pages = true;
+    bool           ple_cache_enabled = true;
+    bool           ple_cache_populate = true;
+    size_t         ple_cache_cap_bytes = 0;
+    size_t         ple_page_size = 0;
+    const uint8_t * ple_cache_base = nullptr;
+    size_t         ple_cache_bytes = 0;
+    qwen4exp_ple_pages::cache ple_cache;
 
     std::vector<int32_t> tok_hist;
     // The [T, H, W, Z] positions of every processed cell, four int32 per
@@ -573,6 +586,9 @@ class qwen4exp final : public model {
     void reset_state();
     void copy_prefill_to_decode(bool invalidate_prefill);
     void copy_decode_to_prefill(bool invalidate_decode);
+    void init_ple_cache();
+    void track_ple_pages(const std::vector<int64_t> & rows, int T, int heads,
+                         std::vector<uint32_t> & cold);
     void gather_ngram(const int32_t * tokens, int T, int64_t c0);
     void gather_token_rows(const int32_t * tokens, int T);
     void gather_embd_rows(const ggml_tensor * embd, int T);
@@ -996,6 +1012,8 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         axera_drop_file_pages(ple_table);
     }
 
+    init_ple_cache();
+
     load_weights();
     for (const auto & [n, bytes] : state_pre_b) state_pre[n] = axera_cmm_alloc(bytes);
     const bool share_state_env = [] {
@@ -1261,6 +1279,79 @@ void qwen4exp::reset_state() {
     ver_rows = 0;
     dump_group = false;
     dump_pages = 0;
+}
+
+void qwen4exp::init_ple_cache() {
+    static const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+    auto env_int = [](const char * name, int def) {
+        const char * e = std::getenv(name);
+        return e && *e ? std::atoi(e) : def;
+    };
+    const std::string mode = [&] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_PLE_CACHE");
+        return std::string(e && *e ? e : "sparse");
+    }();
+    ple_cache_enabled = ple_keep_pages && mode != "off" &&
+        ple_data == (const uint8_t *) ple_table->data;
+    if (!ple_cache_enabled) {
+        ple_cache_populate = false;
+        GGML_LOG_INFO("axera qwen4exp: PLE page cache off\n");
+        return;
+    }
+    const int cap_mib = std::max(0, env_int("GGML_AXERA_Q4E_PLE_CACHE_MIB", 2048));
+    ple_cache_cap_bytes = (size_t) cap_mib << 20;
+    ple_cache_populate = env_int("GGML_AXERA_Q4E_NGRAM_POPULATE", 1) != 0;
+    ple_page_size = pg;
+    ple_cache_base = ple_data;
+    ple_cache_bytes = ggml_nbytes(ple_table);
+    ple_cache.init(ple_cache_bytes, pg, ple_cache_cap_bytes);
+
+    int prefetch_mib = std::max(0, env_int("GGML_AXERA_Q4E_PLE_PREFETCH_MIB", 0));
+    if (mode == "full" && std::getenv("GGML_AXERA_Q4E_PLE_PREFETCH_MIB") == nullptr) {
+        prefetch_mib = (int) ((ple_cache_bytes + (1u << 20) - 1) >> 20);
+        if (cap_mib > 0) {
+            prefetch_mib = std::min(prefetch_mib, cap_mib);
+        }
+    }
+    if (cap_mib > 0 && prefetch_mib > cap_mib) {
+        GGML_LOG_WARN("axera qwen4exp: PLE prefetch %d MiB exceeds the cache cap %d MiB; clamping\n",
+                      prefetch_mib, cap_mib);
+        prefetch_mib = cap_mib;
+    }
+    if (prefetch_mib > 0) {
+        const size_t want = std::min<size_t>((size_t) prefetch_mib << 20, ple_cache_bytes);
+        GGML_LOG_INFO("axera qwen4exp: PLE background prefetch %.1f MiB of %.1f GiB\n",
+                      want / 1048576.0, ple_cache_bytes / 1073741824.0);
+        std::thread([base = ple_cache_base, want] {
+            constexpr size_t CHUNK = 4u << 20;
+            for (size_t off = 0; off < want; off += CHUNK) {
+                const size_t n = std::min(CHUNK, want - off);
+                (void) madvise((void *) (base + off), n, MADV_WILLNEED);
+            }
+        }).detach();
+    }
+    GGML_LOG_INFO("axera qwen4exp: PLE page cache mode=%s cap=%s populate=%d prefetch=%d MiB\n",
+                  mode.c_str(), cap_mib > 0 ? (std::to_string(cap_mib) + " MiB").c_str() : "unlimited",
+                  (int) ple_cache_populate, prefetch_mib);
+}
+
+void qwen4exp::track_ple_pages(const std::vector<int64_t> & rows, int T, int heads,
+                               std::vector<uint32_t> & cold) {
+    if (!ple_cache_enabled) {
+        return;
+    }
+    std::vector<qwen4exp_ple_pages::range> evicted;
+    for (int i = 0; i < T; ++i) {
+        for (int h = 0; h < heads; ++h) {
+            const int64_t row = rows[(size_t) i * heads + h];
+            const size_t off = (size_t) row * (size_t) ple_row_bytes;
+            ple_cache.touch(off, (size_t) ple_row_bytes, cold, evicted);
+        }
+    }
+    for (const qwen4exp_ple_pages::range & r : evicted) {
+        (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_DONTNEED);
+        axera_drop_file_range(ple_table, r.off, r.bytes);
+    }
 }
 
 void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
@@ -3117,6 +3208,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     std::vector<int64_t> rows_all((size_t) T * heads);
     static const long pg = sysconf(_SC_PAGESIZE);
     const uint64_t MASK = ~0ull;
+    axera_timer hash_timer("qwen4exp host_ngram_hash");
     axera_host_pool().run(T, [&](int64_t i) {
         thread_local std::vector<int64_t> ctx;
         thread_local std::vector<int64_t> rows;
@@ -3154,7 +3246,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         // rows at valid=3908 costs hundreds of ms.  Tell the kernel about all
         // pages before the conversion pass so the random reads start in
         // parallel instead of one fault per q8_row().
-        if (willneed && ple_data == (const uint8_t *) ple_table->data) {
+        if (willneed && !ple_cache_populate && ple_data == (const uint8_t *) ple_table->data) {
             for (int h = 0; h < heads; ++h) {
                 const uintptr_t a = (uintptr_t) (ple_data + (size_t) rows[(size_t) h] * ple_row_bytes);
                 const uintptr_t b = a + (uintptr_t) ple_row_bytes;
@@ -3164,6 +3256,37 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
             }
         }
     });
+    hash_timer.stop();
+    axera_timer page_timer("qwen4exp host_ngram_pages");
+    std::vector<uint32_t> cold_pages;
+    track_ple_pages(rows_all, T, heads, cold_pages);
+    if (ple_cache_populate && !cold_pages.empty()) {
+        // The row pages arrive in random order.  Sort and coalesce them so one
+        // madvise covers a whole run instead of one syscall per 4 KiB page.
+        std::sort(cold_pages.begin(), cold_pages.end());
+        std::vector<qwen4exp_ple_pages::range> runs;
+        for (size_t i = 0; i < cold_pages.size();) {
+            const size_t first = cold_pages[i];
+            size_t last = first;
+            while (++i < cold_pages.size() && cold_pages[i] == last + 1) {
+                ++last;
+            }
+            const size_t off = first * ple_page_size;
+            runs.push_back({ off, std::min((last - first + 1) * ple_page_size, ple_cache_bytes - off) });
+        }
+        axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
+            const qwen4exp_ple_pages::range & r = runs[(size_t) i];
+            const size_t off = r.off;
+            const size_t len = r.bytes;
+            uint8_t * p = (uint8_t *) ple_cache_base + off;
+            if (madvise(p, len, MADV_POPULATE_READ) != 0) {
+                volatile uint8_t sink = p[0];
+                (void) sink;
+            }
+        });
+    }
+    page_timer.stop();
+    axera_timer convert_timer("qwen4exp host_ngram_convert");
     axera_host_pool().run(T, [&](int64_t i) {
         ggml_bf16_t * dst = pleb.data() + (size_t) i * heads * index_row;
         const int64_t * rows = rows_all.data() + (size_t) i * heads;
@@ -3178,6 +3301,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
                    dst + (size_t) h * index_row);
         }
     });
+    convert_timer.stop();
     // A Q8_0 table stays a file mapping and is read row by row.  Keeping the
     // pages that the first gather touched avoids re-faulting the same random
     // rows on the next request; the resident set is only the sparse set of

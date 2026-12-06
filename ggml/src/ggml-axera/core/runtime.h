@@ -55,6 +55,9 @@ void axera_drop_mapped(const struct ggml_tensor * t, bool force = false);
 void axera_keep_mapped(const struct ggml_tensor * t);
 // queue the same pages for release from the kernel page cache (posix_fadvise DONTNEED), not from the process mapping
 void axera_drop_file_pages(const struct ggml_tensor * t);
+// release one mapped tensor's byte range from the kernel page cache; the caller keeps the mapping and may fault it in
+// again.  The request runs on the background queue, so a page-cache trim does not stall a gather.
+void axera_drop_file_range(const struct ggml_tensor * t, size_t off, size_t bytes);
 // coalesce and release the queued file-page ranges: the backend calls it after the model's first graph (its init)
 void axera_flush_file_pages();
 // read a mapped tensor's file range into the page cache on the host pool, ahead of a conversion that reads it whole

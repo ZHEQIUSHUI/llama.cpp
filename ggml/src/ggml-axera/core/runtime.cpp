@@ -387,6 +387,34 @@ void axera_drop_file_pages(const ggml_tensor * t) {
     }
 }
 
+void axera_drop_file_range(const ggml_tensor * t, size_t off, size_t bytes) {
+    if (!t || !t->data || bytes == 0 || off > ggml_nbytes(t) || bytes > ggml_nbytes(t) - off) {
+        return;
+    }
+    static const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t        lo = (uintptr_t) t->data;
+    off_t                  file_off = 0;
+    int                    fd       = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_file_mappings_mu);
+        const axera_file_mapping * m = axera_find_file_mapping(lo);
+        if (!m || lo >= m->end) {
+            return;
+        }
+        file_off = m->off + (off_t) (lo - m->start) + (off_t) off;
+        fd       = axera_file_fd(m->path);
+    }
+    if (fd < 0) {
+        return;
+    }
+    off_t end = file_off + (off_t) bytes;
+    file_off &= ~(off_t) (pg - 1);
+    end       = (end + (off_t) pg - 1) & ~(off_t) (pg - 1);
+    axera_bg().push([fd, file_off, end] {
+        posix_fadvise(fd, file_off, end - file_off, POSIX_FADV_DONTNEED);
+    });
+}
+
 void axera_flush_file_pages() {
     std::vector<axera_file_range> ranges;
     {
