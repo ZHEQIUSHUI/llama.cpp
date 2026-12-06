@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -138,6 +139,9 @@ class minicpm5_moe final : public model {
 
     bool inited = false;
     const void * bound = nullptr;
+    bool call_trace = false;
+    int64_t cur_hist = 0;
+    int32_t cur_valid = 0;
 
     void init(const std::map<std::string, ggml_tensor *> & t);
     void load_bank_index();
@@ -398,6 +402,7 @@ void minicpm5_moe::init(const std::map<std::string, ggml_tensor *> & t) {
                       for (auto & [k, b] : banks) n += b.bytes;
                       return n / 1073741824.0;
                   }());
+    call_trace = std::getenv("GGML_AXERA_CALL_TRACE") != nullptr;
     inited = true;
 }
 
@@ -407,6 +412,11 @@ void minicpm5_moe::set_paging(int64_t hist) {
     }
     const int pages = hist == 0 ? 0 : (int) ((hist + PAGE - 1) / PAGE);
     const int last  = hist == 0 ? 0 : (int) (hist - (int64_t) (pages - 1) * PAGE);
+    if (pages < 0 || pages > max_pages || last < 0 || last > PAGE) {
+        GGML_ABORT("axera minicpm5_moe: paging hist=%lld pages=%d last=%d invalid (max_pages=%d)\n",
+                   (long long) hist, pages, last, max_pages);
+    }
+    cur_hist = hist;
     int32_t * ip = (int32_t *) indptr->vir;
     ip[0] = 0;
     ip[1] = pages;
@@ -423,11 +433,22 @@ void minicpm5_moe::set_paging(int64_t hist) {
 }
 
 void minicpm5_moe::set_valid(int32_t v) {
+    if (v < 0 || v > MAX_GROUP_ROWS) {
+        GGML_ABORT("axera minicpm5_moe: valid_tokens=%d outside [0,%d]\n", v, MAX_GROUP_ROWS);
+    }
+    cur_valid = v;
     *(int32_t *) valid->vir = v;
     valid->flush(valid->vir, sizeof(int32_t));
 }
 
 void minicpm5_moe::gather(const int32_t * tokens, int n, const axera_cmm & dst, size_t off) {
+    if (n <= 0 || n > MAX_GROUP_ROWS) {
+        GGML_ABORT("axera minicpm5_moe: gather rows=%d outside [1,%d]\n", n, MAX_GROUP_ROWS);
+    }
+    if (off > dst->size || (size_t) n * hidden * sizeof(ggml_bf16_t) > dst->size - off) {
+        GGML_ABORT("axera minicpm5_moe: gather %d rows at %zu exceeds buffer %zu\n",
+                   n, off, dst->size);
+    }
     uint8_t * out = (uint8_t *) dst->vir + off;
     const uint8_t * tab = (const uint8_t *) tok_table->data;
     for (int r = 0; r < n; ++r) {
@@ -466,35 +487,50 @@ void minicpm5_moe::bind_input(const kernel & k, int layer, const char * role,
                               std::vector<AX_ENGINE_IO_BUFFER_T> & out) {
     (void) valid_rows;
     auto layer_for_weights = [&]() { return this->weight_layer(role, layer); };
+    auto check_sz = [&](const char * what, size_t need, size_t have) {
+        if (need > have) {
+            GGML_ABORT("axera minicpm5_moe: %s %s wants %zu bytes, buffer has %zu\n",
+                       role, what, need, have);
+        }
+    };
     in.clear();
     in.reserve(k.desc->in.size());
     for (const io_desc & d : k.desc->in) {
         const std::string & n = d.name;
         if (n == "res_in") {
-            if (res_in == 2) {
-                in.push_back(axera_io(res_mid.get(), (uint8_t *) res_mid->vir + res_in_off, d.bytes));
-            } else if (res_in >= 0 && res_in < 2) {
-                in.push_back(axera_io(res[res_in].get(), (uint8_t *) res[res_in]->vir + res_in_off, d.bytes));
-            } else {
-                GGML_ABORT("axera minicpm5_moe: %s has invalid res_in %d\n", role, res_in);
+            const axera_cmm & dst = res_in == 2 ? res_mid : (res_in >= 0 && res_in < 2 ? res[res_in] : res[0]);
+            if (!(res_in == 2 || (res_in >= 0 && res_in < 2)) || res_in_off > dst->size ||
+                d.bytes > dst->size - res_in_off) {
+                GGML_ABORT("axera minicpm5_moe: %s res_in=%d off=%zu bytes=%zu exceeds buffer %zu\n",
+                           role, res_in, res_in_off, d.bytes, dst->size);
             }
+            in.push_back(axera_io(dst.get(), (uint8_t *) dst->vir + res_in_off, d.bytes));
         } else if (n == "moe_scratch") {
+            check_sz(n.c_str(), d.bytes, scratch->size);
             in.push_back(axera_io(scratch.get(), scratch->vir, d.bytes));
         } else if (n == "valid_tokens") {
+            check_sz(n.c_str(), d.bytes, valid->size);
             in.push_back(axera_io(valid.get(), valid->vir, d.bytes));
         } else if (n == "position_ids") {
+            check_sz(n.c_str(), d.bytes, pos_ids->size);
             in.push_back(axera_io(pos_ids.get(), pos_ids->vir, d.bytes));
         } else if (n == "indptr") {
+            check_sz(n.c_str(), d.bytes, indptr->size);
             in.push_back(axera_io(indptr.get(), indptr->vir, d.bytes));
         } else if (n == "indices") {
+            check_sz(n.c_str(), d.bytes, indices->size);
             in.push_back(axera_io(indices.get(), indices->vir, d.bytes));
         } else if (n == "last_page_len") {
+            check_sz(n.c_str(), d.bytes, last_len->size);
             in.push_back(axera_io(last_len.get(), last_len->vir, d.bytes));
         } else if (n == "kv_write_page_offset") {
+            check_sz(n.c_str(), d.bytes, kv_off->size);
             in.push_back(axera_io(kv_off.get(), kv_off->vir, d.bytes));
         } else if (n == "q_norm_w") {
+            check_sz(n.c_str(), d.bytes, q_dummy->size);
             in.push_back(axera_io(q_dummy.get(), q_dummy->vir, d.bytes));
         } else if (n == "k_norm_w") {
+            check_sz(n.c_str(), d.bytes, k_dummy->size);
             in.push_back(axera_io(k_dummy.get(), k_dummy->vir, d.bytes));
         } else if (n == "attn_cache") {
             auto s = bank_slice(n, d.bytes, layer);
@@ -514,20 +550,29 @@ void minicpm5_moe::bind_input(const kernel & k, int layer, const char * role,
     for (const io_desc & d : k.desc->out) {
         const std::string & n = d.name;
         if (n == "res_out") {
-            if (res_out == 2) {
-                out.push_back(axera_io(res_mid.get(), (uint8_t *) res_mid->vir + res_out_off, d.bytes));
-            } else if (res_out >= 0) {
-                out.push_back(axera_io(res[res_out].get(), (uint8_t *) res[res_out]->vir + res_out_off, d.bytes));
+            if (res_out == 2 || (res_out >= 0 && res_out < 2)) {
+                const axera_cmm & dst = res_out == 2 ? res_mid : res[res_out];
+                if (res_out_off > dst->size || d.bytes > dst->size - res_out_off) {
+                    GGML_ABORT("axera minicpm5_moe: %s res_out=%d off=%zu bytes=%zu exceeds buffer %zu\n",
+                               role, res_out, res_out_off, d.bytes, dst->size);
+                }
+                out.push_back(axera_io(dst.get(), (uint8_t *) dst->vir + res_out_off, d.bytes));
             } else {
                 GGML_ABORT("axera minicpm5_moe: %s has res_out but no destination\n", role);
             }
         } else if (n == "kv_page_out") {
+            check_sz(n.c_str(), d.bytes, kv_page->size);
             out.push_back(axera_io(kv_page.get(), kv_page->vir, d.bytes));
         } else if (n == "k_cache_out") {
+            check_sz(n.c_str(), d.bytes, kv_cur->size);
             out.push_back(axera_io(kv_cur.get(), kv_cur->vir, d.bytes));
         } else if (n == "v_cache_out") {
+            if (kv_cur->size < d.bytes || d.bytes > kv_cur->size - d.bytes) {
+                GGML_ABORT("axera minicpm5_moe: %s v_cache_out exceeds kv_cur\n", role);
+            }
             out.push_back(axera_io(kv_cur.get(), (uint8_t *) kv_cur->vir + d.bytes, d.bytes));
         } else if (n == "logits") {
+            check_sz(n.c_str(), d.bytes, head_out->size);
             out.push_back(axera_io(head_out.get(), head_out->vir, d.bytes));
         } else {
             GGML_ABORT("axera minicpm5_moe: %s has unexpected output %s\n", role, n.c_str());
@@ -537,14 +582,67 @@ void minicpm5_moe::bind_input(const kernel & k, int layer, const char * role,
 
 void minicpm5_moe::run_role(const char * role, int layer, int res_in, size_t res_in_off,
                             int res_out, size_t res_out_off, int valid_rows) {
+    if (valid_rows < 0 || valid_rows > MAX_GROUP_ROWS) {
+        GGML_ABORT("axera minicpm5_moe: %s valid_rows=%d outside [0,%d]\n",
+                   role, valid_rows, MAX_GROUP_ROWS);
+    }
+    if (res_in_off % page_res_b != 0 || res_out_off % page_res_b != 0) {
+        GGML_ABORT("axera minicpm5_moe: %s unaligned offsets in=%zu out=%zu page=%zu\n",
+                   role, res_in_off, res_out_off, page_res_b);
+    }
+    const bool pre = strncmp(role, "pre_", 4) == 0;
+    if (!pre && valid_rows != 1) {
+        GGML_ABORT("axera minicpm5_moe: decode %s valid_rows=%d, expected 1\n", role, valid_rows);
+    }
+    if (strncmp(role, "pre_moe_", 8) == 0) {
+        const int cap = std::atoi(role + 8);
+        if (cap <= 0 || valid_rows > cap) {
+            GGML_ABORT("axera minicpm5_moe: %s valid_rows=%d exceeds tier %d\n",
+                       role, valid_rows, cap);
+        }
+    } else if (strcmp(role, "pre_attn") == 0) {
+        if (valid_rows < 1 || valid_rows > PAGE) {
+            GGML_ABORT("axera minicpm5_moe: %s valid_rows=%d outside [1,%d]\n",
+                       role, valid_rows, PAGE);
+        }
+    } else if (pre && valid_rows != PAGE) {
+        GGML_ABORT("axera minicpm5_moe: %s valid_rows=%d, expected a full page (%d)\n",
+                   role, valid_rows, PAGE);
+    }
+
     const kernel & k = man.get(role);
     std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
     bind_input(k, layer, role, res_in, res_in_off, res_out, res_out_off, valid_rows, in, out);
+
+    const int pages = cur_hist == 0 ? 0 : (int) ((cur_hist + PAGE - 1) / PAGE);
+    const int last  = cur_hist == 0 ? 0 : (int) (cur_hist - (int64_t) (pages - 1) * PAGE);
+    if (call_trace) {
+        fprintf(stderr,
+                "axera trace BEFORE role=%s layer=%d valid=%d hist=%lld pages=%d last=%d "
+                "res_in=%d off=%zu res_out=%d off=%zu in=%zu out=%zu\n",
+                role, layer, valid_rows, (long long) cur_hist, pages, last,
+                res_in, res_in_off, res_out, res_out_off, in.size(), out.size());
+        fflush(stderr);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
     k.run(in, out, role);
+    if (call_trace) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "axera trace AFTER  role=%s layer=%d ok=1 ms=%.3f\n", role, layer, ms);
+        fflush(stderr);
+    }
 }
 
 void minicpm5_moe::copy_kv_prefill(int layer, int64_t cell, int rows) {
     if (rows <= 0) return;
+    if (rows > PAGE) {
+        GGML_ABORT("axera minicpm5_moe: KV prefill rows=%d exceeds page %d\n", rows, PAGE);
+    }
+    if (cell < 0 || cell % PAGE != 0) {
+        GGML_ABORT("axera minicpm5_moe: KV prefill cell=%lld is not page aligned\n",
+                   (long long) cell);
+    }
     const int64_t page = cell / PAGE;
     if (page < 0 || page >= max_pages) {
         GGML_ABORT("axera minicpm5_moe: KV page %lld outside %d\n", (long long) page, max_pages);
@@ -582,6 +680,13 @@ void minicpm5_moe::copy_kv_decode(int layer, int64_t cell) {
 }
 
 void minicpm5_moe::publish_row(int local_row, int graph_row, ggml_tensor * logits) {
+    if (local_row < 0 || local_row >= PAGE) {
+        GGML_ABORT("axera minicpm5_moe: logits row %d outside page [0,%d)\n", local_row, PAGE);
+    }
+    if (graph_row < 0 || graph_row >= (int) logits->ne[1]) {
+        GGML_ABORT("axera minicpm5_moe: graph logits row %d outside [0,%lld)\n",
+                   graph_row, (long long) logits->ne[1]);
+    }
     const size_t row_b = (size_t) vocab * sizeof(float);
     const size_t src_b = (size_t) vocab * sizeof(ggml_bf16_t);
     invalidate_range(head_out, (uint8_t *) head_out->vir + (size_t) local_row * src_b, src_b);
@@ -604,7 +709,14 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
         GGML_ABORT("axera minicpm5_moe: invalid prefill group c0=%lld rows=%d\n",
                    (long long) c0, rows);
     }
+    if (c0 < 0 || c0 + rows > context) {
+        GGML_ABORT("axera minicpm5_moe: prefill c0=%lld rows=%d exceeds context %d\n",
+                   (long long) c0, rows, context);
+    }
     const int pages = (rows + PAGE - 1) / PAGE;
+    if (pages <= 0 || pages > MAX_GROUP_PAGES) {
+        GGML_ABORT("axera minicpm5_moe: prefill pages=%d outside [1,%d]\n", pages, MAX_GROUP_PAGES);
+    }
     if (std::getenv("GGML_AXERA_SCHED_TRACE")) {
         fprintf(stderr, "axera minicpm5_moe: prefill c0=%lld rows=%d pages=%d\n",
                 (long long) c0, rows, pages);
@@ -658,6 +770,14 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
 }
 
 void minicpm5_moe::decode_row(int64_t cell, int32_t token, ggml_tensor * logits, int graph_row) {
+    if (cell < 0 || cell >= context) {
+        GGML_ABORT("axera minicpm5_moe: decode cell=%lld outside context %d\n",
+                   (long long) cell, context);
+    }
+    if (graph_row >= (int) logits->ne[1]) {
+        GGML_ABORT("axera minicpm5_moe: decode graph row %d outside [0,%lld)\n",
+                   graph_row, (long long) logits->ne[1]);
+    }
     if (std::getenv("GGML_AXERA_SCHED_TRACE")) {
         fprintf(stderr, "axera minicpm5_moe: decode cell=%lld\n", (long long) cell);
     }
