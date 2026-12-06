@@ -143,7 +143,51 @@ static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> 
     expect(sum == rows && at == c0 + rows, "batch split does not cover the batch");
 }
 
+static void check_shared_state() {
+    const std::map<std::string, size_t> six = {
+        { "qsa_cache", 4096 }, { "qsa_raw", 512 }, { "qsa_pooled", 128 },
+        { "gdn_state", 2048 }, { "gdn_conv", 64 }, { "ple_state", 32 },
+    };
+    expect(shareable_state(six, six), "identical state maps are not shareable");
+    expect(!shareable_state(six, {}), "an empty decode map was shareable");
+
+    auto wrong = six;
+    wrong["gdn_state"] += 1;
+    expect(!shareable_state(six, wrong), "different state bytes were shareable");
+
+    auto missing = six;
+    missing.erase("ple_state");
+    expect(!shareable_state(six, missing), "a missing state bank was shareable");
+
+    auto extra = six;
+    extra["extra_state"] = 1;
+    expect(!shareable_state(six, extra), "an extra state bank was shareable");
+
+    // Alias semantics: one allocation, so reset/prefill/decode cannot leave
+    // the two sides holding different sequences.
+    std::vector<uint8_t> state(64, 0xa5);
+    const range_ops no_ops;
+    reset(state.data(), state.size(), no_ops);
+    expect(std::all_of(state.begin(), state.end(), [](uint8_t v) { return v == 0; }),
+           "shared reset did not clear the aliased state");
+    for (size_t i = 0; i < state.size(); ++i) {
+        state[i] = (uint8_t) (i * 7 + 3);  // prefill writes through the view
+    }
+    const std::vector<uint8_t> after_prefill = state;
+    for (size_t i = 0; i < state.size(); ++i) {
+        expect(state[i] == after_prefill[i], "decode view did not see prefill bytes");
+    }
+    for (uint8_t & v : state) {
+        v ^= 0x5a;  // decode writes through the same allocation
+    }
+    expect(state != after_prefill, "aliased decode write was lost");
+    reset(state.data(), state.size(), no_ops);
+    expect(std::all_of(state.begin(), state.end(), [](uint8_t v) { return v == 0; }),
+           "second shared reset differed from a fresh allocation");
+}
+
 int main() {
+    check_shared_state();
     auto states = make_states();
     int invalidates = 0;
     int flushes     = 0;
@@ -284,7 +328,7 @@ int main() {
     check_parts(300, 200, { { batch_part_kind::prefill, 300, 200 } }, true, true);
     check_parts(300, 1, { { batch_part_kind::decode, 300, 1 } }, true, true);
 
-    std::printf("ok: two sequences, %zu states, both copy directions, page-aligned, tail-prefill and leading-partial splits\n",
+    std::printf("ok: shared-state layout/alias, two sequences, %zu states, both copy directions, page-aligned, tail-prefill and leading-partial splits\n",
                 states.size());
     return 0;
 }

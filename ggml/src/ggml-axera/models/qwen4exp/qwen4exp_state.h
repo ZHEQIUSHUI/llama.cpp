@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,12 @@ struct range_ops {
     std::function<void(void *, size_t)> invalidate;
     std::function<void(void *, size_t)> flush;
 };
+
+// True when prefill and decode expose exactly the same mutable state banks.
+// Equal total bytes alone are not enough: a view is only safe when every bank
+// in either side has a same-sized counterpart in the other side.
+bool shareable_state(const std::map<std::string, size_t> & prefill,
+                     const std::map<std::string, size_t> & decode);
 
 // The GDN/QSA layer counts of one model.  The PLE state is always one row.
 struct layout {

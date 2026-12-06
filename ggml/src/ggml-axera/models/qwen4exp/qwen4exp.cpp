@@ -459,6 +459,11 @@ class qwen4exp final : public model {
     std::map<std::string, axera_cmm>    weights;
     std::map<std::string, size_t>       state_pre_b, state_dec_b;
     std::map<std::string, axera_cmm>    state_pre, state_dec;
+    // With the released manifest the prefill and decode kernels expose the six
+    // mutable state tensors with identical shapes.  Layering one set of CMM
+    // buffers over the other removes the per-prompt prefill->decode memcpy and
+    // keeps the two sides from ever holding different sequences.
+    bool                                state_shared = false;
     // Diagnostic decode selfcheck (GGML_AXERA_Q4E_DEC_SELFCHECK=1): the
     // exact per-layer dec_* chain and dec_loop40 run from the same snapshot.
     bool                                dec_selfcheck = false;
@@ -953,7 +958,24 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
 
     load_weights();
     for (const auto & [n, bytes] : state_pre_b) state_pre[n] = axera_cmm_alloc(bytes);
-    for (const auto & [n, bytes] : state_dec_b) state_dec[n] = axera_cmm_alloc(bytes);
+    const bool share_state_env = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_SHARED_STATE");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    // The selfcheck page harness snapshots prefill state by copying it into the
+    // decode buffers and then replays decode in place; it needs two buffers.
+    const char * tail_env_load = std::getenv("GGML_AXERA_Q4E_TAIL_PREFILL");
+    const bool tail_prefill_load = tail_env_load && *tail_env_load
+        ? std::atoi(tail_env_load) != 0 : layered_plan.tail_prefill;
+    const bool selfcheck_env = std::getenv("GGML_AXERA_Q4E_SELFCHECK") != nullptr;
+    bool share_state = share_state_env && layered_plan.layer_first && tail_prefill_load &&
+        !selfcheck_env;
+    share_state = share_state && qwen4exp_state::shareable_state(state_pre_b, state_dec_b);
+    for (const auto & [n, bytes] : state_dec_b) {
+        state_dec[n] = share_state ? axera_cmm_view(state_pre.at(n).get(), 0, bytes)
+                                   : axera_cmm_alloc(bytes);
+    }
+    state_shared = share_state;
     {
         const char * sc = std::getenv("GGML_AXERA_Q4E_DEC_SELFCHECK");
         dec_selfcheck = sc && *sc && std::atoi(sc) != 0 && man.has("dec_loop40");
@@ -1102,6 +1124,9 @@ void qwen4exp::reset_state() {
 
 void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
     axera_timer timer("qwen4exp host_state_pre_to_dec");
+    if (state_shared) {
+        return;
+    }
     for (const auto & [n, c] : state_pre) {
         char what[128];
         std::snprintf(what, sizeof(what), "qwen4exp host_state_pre_to_dec %s", n.c_str());
@@ -1127,6 +1152,9 @@ void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
 
 void qwen4exp::copy_decode_to_prefill(bool invalidate_decode) {
     axera_timer timer("qwen4exp host_state_dec_to_pre");
+    if (state_shared) {
+        return;
+    }
     for (const auto & [n, c] : state_dec) {
         char what[128];
         std::snprintf(what, sizeof(what), "qwen4exp host_state_dec_to_pre %s", n.c_str());
