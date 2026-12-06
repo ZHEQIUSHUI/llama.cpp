@@ -3014,6 +3014,15 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     if ((int64_t) all.size() != c0 + T) {
         GGML_ABORT("axera qwen4exp: token history %zu, batch starts at %lld + %d\n", all.size(), (long long) c0, T);
     }
+    const bool prefetch = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_PREFETCH");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    // The 24 row addresses are effectively random in the 21.8 GB PLE table.
+    // Start the next few rows while q8_row() converts the current one; this is
+    // only a cache hint, so the selected rows and every output byte are
+    // unchanged.  An index row is 136 bytes for the released model.
+    constexpr int PREFETCH_ROWS = 4;
     const uint64_t MASK = ~0ull;
     axera_host_pool().run(T, [&](int64_t i) {
         thread_local std::vector<int64_t> ctx;
@@ -3042,6 +3051,13 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         }
         ggml_bf16_t * dst = pleb.data() + (size_t) i * heads * index_row;
         for (int h = 0; h < heads; ++h) {
+            if (prefetch && h + PREFETCH_ROWS < heads) {
+                const int64_t next = rows[(size_t) (h + PREFETCH_ROWS)];
+                const uint8_t * src = ple_data + (size_t) next * ple_row_bytes;
+                __builtin_prefetch(src, 0, 1);
+                __builtin_prefetch(src + 64, 0, 1);
+                __builtin_prefetch(src + 128, 0, 1);
+            }
             const int64_t row = rows[h];
             if (row < 0 || row >= ple_table->ne[1]) {
                 GGML_ABORT("axera qwen4exp: n-gram row %lld outside [0, %lld)\n", (long long) row,
