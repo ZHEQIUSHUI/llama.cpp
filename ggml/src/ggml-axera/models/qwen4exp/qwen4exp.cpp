@@ -26,6 +26,7 @@
 #include "../../ops/ops.h"
 #include "q8_row_neon.h"
 #include "qwen4exp_layers.h"
+#include "qwen4exp_ngram.h"
 #include "qwen4exp_nondet.h"
 #include "qwen4exp_ple_pages.h"
 #include "qwen4exp_state.h"
@@ -3451,7 +3452,12 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     constexpr int PREFETCH_ROWS = 4;
     std::vector<int64_t> rows_all((size_t) T * heads);
     const uint64_t MASK = ~0ull;
+    static const bool ngram_trace = std::getenv("GGML_AXERA_Q4E_NGRAM_TRACE") != nullptr &&
+        *std::getenv("GGML_AXERA_Q4E_NGRAM_TRACE") &&
+        std::atoi(std::getenv("GGML_AXERA_Q4E_NGRAM_TRACE")) != 0;
     axera_timer hash_timer("qwen4exp host_ngram_hash");
+    qwen4exp_ngram::phase_probe hash_probe;
+    hash_probe.start();
     axera_host_pool().run(T, [&](int64_t i) {
         thread_local std::vector<int64_t> ctx;
         thread_local std::vector<int64_t> rows;
@@ -3487,8 +3493,13 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         }
     });
     hash_timer.stop();
+    const double hash_ms = hash_probe.ms();
+    const long   hash_flt = hash_probe.faults();
     axera_timer page_timer("qwen4exp host_ngram_pages");
+    qwen4exp_ngram::phase_probe page_probe;
+    page_probe.start();
     std::vector<uint32_t> cold_pages;
+    size_t io_page_count = 0;
     track_ple_pages(rows_all, T, heads, cold_pages);
     if (ple_cache_enabled && (ple_cache_populate || ple_cache_willneed) && !cold_pages.empty()) {
         // A hot page cache is the common second-request case: the tracker is
@@ -3497,6 +3508,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         probe_ple_residency();
         const std::vector<uint32_t> io_pages =
             qwen4exp_ple_pages::filter_absent(cold_pages, ple_resident);
+        io_page_count = io_pages.size();
         const std::vector<qwen4exp_ple_pages::range> runs =
             qwen4exp_ple_pages::coalesce_pages(io_pages, ple_page_size, ple_cache_bytes);
         if (ple_cache_populate) {
@@ -3528,6 +3540,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         }
         std::sort(pages.begin(), pages.end());
         pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        io_page_count = pages.size();
         const std::vector<qwen4exp_ple_pages::range> runs =
             qwen4exp_ple_pages::coalesce_pages(pages, ple_page_size, ple_cache_bytes);
         axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
@@ -3536,7 +3549,11 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         });
     }
     page_timer.stop();
+    const double page_ms = page_probe.ms();
+    const long   page_flt = page_probe.faults();
     axera_timer convert_timer("qwen4exp host_ngram_convert");
+    qwen4exp_ngram::phase_probe convert_probe;
+    convert_probe.start();
     axera_host_pool().run(T, [&](int64_t i) {
         ggml_bf16_t * dst = pleb.data() + (size_t) i * heads * index_row;
         const int64_t * rows = rows_all.data() + (size_t) i * heads;
@@ -3552,16 +3569,22 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         }
     });
     convert_timer.stop();
+    const double convert_ms = convert_probe.ms();
+    const long   convert_flt = convert_probe.faults();
+    axera_timer evict_timer("qwen4exp host_ngram_evict");
+    qwen4exp_ngram::phase_probe evict_probe;
+    evict_probe.start();
+    size_t evicted_pages = 0;
     // The conversion has read every row of this request, so a small cap can
     // evict now without stealing a page the request still needs.  By default
     // we only drop the process's PTEs (MADV_DONTNEED); the kernel page cache
     // is left alone so the next process can reuse it.  PLE_EVICT_FADVISE=1
     // restores the old aggressive file-range trim.
     if (ple_cache_enabled) {
-        axera_timer evict_timer("qwen4exp host_ngram_evict");
         std::vector<qwen4exp_ple_pages::range> evicted;
         ple_cache.evict_to_cap(evicted);
         for (const qwen4exp_ple_pages::range & r : evicted) {
+            evicted_pages += r.bytes / ple_page_size;
             (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_DONTNEED);
             if (ple_cache_evict_fadvise) {
                 axera_drop_file_range(ple_table, r.off, r.bytes);
@@ -3576,6 +3599,20 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
                 }
             }
         }
+    }
+    evict_timer.stop();
+    const double evict_ms = evict_probe.ms();
+    const long   evict_flt = evict_probe.faults();
+    if (ngram_trace) {
+        std::fprintf(stderr,
+                     "qwen4exp ngram: T=%d rows=%zu hash=%.3f ms/%ld flt pages=%.3f ms/%ld flt "
+                     "(cold=%zu io=%zu) convert=%.3f ms/%ld flt(%s) evict=%.3f ms/%ld flt "
+                     "(pages=%zu) pop=%d will=%d\n",
+                     T, rows_all.size(), hash_ms, hash_flt, page_ms, page_flt, cold_pages.size(),
+                     io_page_count, convert_ms, convert_flt,
+                     qwen4exp_ngram::fault_owner(ple_cache_populate, ple_cache_willneed),
+                     evict_ms, evict_flt, evicted_pages, (int) ple_cache_populate,
+                     (int) ple_cache_willneed);
     }
     if (ple_cache_enabled && !ple_resident.empty()) {
         // These rows were just read through the mapping; remember that for
