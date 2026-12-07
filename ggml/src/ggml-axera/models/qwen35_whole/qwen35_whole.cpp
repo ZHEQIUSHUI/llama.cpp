@@ -258,7 +258,7 @@ void qwen35_whole::init(const std::map<std::string, ggml_tensor *> & t, const gg
         for (const auto & d : pk.desc->in) {
             const std::string & n = d.name;
             if (n == "head_on" || n == "out_row" || n == "nout" || n == "norm_w" || n == "w_lm" || n == "s_lm") {
-                c.in.push_back(AX_ENGINE_IO_BUFFER_T{});  // a merged head's: bind_head_calls
+                c.in.push_back(axera_io_buffer{});  // a merged head's: bind_head_calls
                 continue;
             }
             const axera_cmm *   b = n == "x" ? (k == 0 ? &P.X : &P.OUT[(k - 1) & 1]) : n == "position_ids" ? &P.POS :
@@ -299,13 +299,13 @@ void qwen35_whole::init(const std::map<std::string, ggml_tensor *> & t, const gg
                 off = (*b)->size >= (size_t) ncall * d.bytes ? (size_t) k * d.bytes : 0;
             }
             GGML_ASSERT((*b)->size >= off + (n == "b3_kv" ? kv_alloc : d.bytes));
-            c.in.push_back(axera_io(b->get(), (char *) (*b)->vir + off, (uint32_t) d.bytes));
+            c.in.push_back(axera_io(b->get(), (char *) (*b)->map() + off, (uint32_t) d.bytes));
         }
         for (const auto & d : pk.desc->out) {
             if (d.name == "output") {
                 c.out.push_back(axera_io(P.OUT[k & 1], d.bytes));
             } else if (d.name == "logits" || d.name == "ids" || d.name == "top_logits") {
-                c.out.push_back(AX_ENGINE_IO_BUFFER_T{});  // a merged head's: bind_head_calls
+                c.out.push_back(axera_io_buffer{});  // a merged head's: bind_head_calls
             } else {
                 GGML_ABORT("axera qwen35_whole: prefill: unexpected output %s\n", d.name.c_str());
             }
@@ -316,7 +316,7 @@ void qwen35_whole::init(const std::map<std::string, ggml_tensor *> & t, const gg
     seq_config cfg = seq_config_env(1, env_int("GGML_AXERA_VERIFY_CHAIN", ver_rows));  // the pre-migration path only verified batches up to the kernel's rows
     seq = std::make_unique<seqstate>(*this, cfg);
 
-    std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> live;
+    std::vector<const std::vector<axera_io_buffer> *> live;
     for (auto & c : dec) {
         live.push_back(&c.in);
     }
@@ -366,10 +366,10 @@ bool qwen35_whole::seq_run_decode(int64_t c, const uint16_t * x, const int32_t *
     gdn_each each;
     if (dec_head) {  // the last group writes the logits: its head flags between the calls
         each = [&](size_t, bool last) {
-            *(int32_t *) head.mgh->vir = last ? 1 : 0;
-            *(int32_t *) head.mgt->vir = last && head.merged_topk() ? 1 : 0;
-            head.mgh->flush(head.mgh->vir, sizeof(int32_t));
-            head.mgt->flush(head.mgt->vir, sizeof(int32_t));
+            *(int32_t *) head.mgh->map() = last ? 1 : 0;
+            *(int32_t *) head.mgt->map() = last && head.merged_topk() ? 1 : 0;
+            head.mgh->sync_to_device(head.mgh->map(), sizeof(int32_t));
+            head.mgt->sync_to_device(head.mgt->map(), sizeof(int32_t));
         };
     }
     decode(c, x, out_h, each);
@@ -508,25 +508,25 @@ void qwen35_whole::prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32
                 }
             }
             for (size_t j = 0; j < page_rows.size(); ++j) {
-                ((int32_t *) head.mpr->vir)[j] = page_rows[j].second;
+                ((int32_t *) head.mpr->map())[j] = page_rows[j].second;
             }
-            head.mpr->flush(head.mpr->vir, page_rows.size() * sizeof(int32_t));
+            head.mpr->sync_to_device(head.mpr->map(), page_rows.size() * sizeof(int32_t));
         };
         o.each = [&](size_t, bool last_call) {
-            *(int32_t *) head.mgh->vir = last_call && !page_rows.empty() ? 1 : 0;
-            *(int32_t *) head.mgt->vir = last_call ? (int32_t) page_rows.size() : 0;
-            head.mgh->flush(head.mgh->vir, sizeof(int32_t));
-            head.mgt->flush(head.mgt->vir, sizeof(int32_t));
+            *(int32_t *) head.mgh->map() = last_call && !page_rows.empty() ? 1 : 0;
+            *(int32_t *) head.mgt->map() = last_call ? (int32_t) page_rows.size() : 0;
+            head.mgh->sync_to_device(head.mgh->map(), sizeof(int32_t));
+            head.mgt->sync_to_device(head.mgt->map(), sizeof(int32_t));
         };
         o.page_end = [&]() {
             if (page_rows.empty()) {
                 return;
             }
             const int64_t N = logits->ne[0];
-            head.mvl->invalidate(head.mvl->vir, (size_t) page_rows.size() * N * sizeof(float));
+            head.mvl->sync_from_device(head.mvl->map(), (size_t) page_rows.size() * N * sizeof(float));
             for (size_t j = 0; j < page_rows.size(); ++j) {
                 memcpy((char *) logits->data + (size_t) page_rows[j].first * logits->nb[1],
-                       (const char *) head.mvl->vir + j * N * sizeof(float), (size_t) N * sizeof(float));
+                       (const char *) head.mvl->map() + j * N * sizeof(float), (size_t) N * sizeof(float));
             }
             if (ggml_backend_buffer_is_axera(logits->buffer)) {
                 auto * dctx       = (ggml_backend_axera_buffer_context *) logits->buffer->context;

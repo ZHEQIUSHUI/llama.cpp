@@ -19,7 +19,7 @@ namespace axera {
 // one kernel call: the kernel and its bound IO
 struct npu_call {
     const kernel *                     k = nullptr;
-    std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+    std::vector<axera_io_buffer> in, out;
 };
 
 // Layer 0's input rows ([H][T] f32): from attn_norm-0 back to its RMS_NORM, that node's source. A layer-0 input the
@@ -80,10 +80,10 @@ struct cmm_kv_pools final : kv_pools {
         }
     }
     size_t    count() const override { return p.size(); }
-    uint8_t * pages(size_t i) override { return (uint8_t *) (*p[i].c)->vir + p[i].off; }
+    uint8_t * pages(size_t i) override { return (uint8_t *) (*p[i].c)->map() + p[i].off; }
     size_t    page_b(size_t i) const override { return p[i].page_b; }
-    void      to_host(size_t i, size_t n) override { (*p[i].c)->invalidate(pages(i), n); }
-    void      to_npu(size_t i, size_t n) override { (*p[i].c)->flush(pages(i), n); }
+    void      to_host(size_t i, size_t n) override { (*p[i].c)->sync_from_device(pages(i), n); }
+    void      to_npu(size_t i, size_t n) override { (*p[i].c)->sync_to_device(pages(i), n); }
 };
 
 // a [rows] or [rows][cols] f32 copy of any small GGUF tensor

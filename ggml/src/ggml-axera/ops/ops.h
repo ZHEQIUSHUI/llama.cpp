@@ -109,7 +109,7 @@ struct output_head {
     bool       mx4 = false;
     std::vector<float>                 yn;    // the normalized output rows
     std::vector<int>                   rows;  // their rows in the graph
-    std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+    std::vector<axera_io_buffer> in, out;
     std::vector<float> wf;            // the projection in f32 (the CPU's)
     // a draft head (speculative drafts): the rows of a draft vocabulary (ids ascending) gathered from q / s, one row
     // per call; the other logits -inf
@@ -142,7 +142,7 @@ struct output_head {
     const kernel *                             fk = nullptr;
     axera_cmm                                  fkw;  // the final norm weight, f32
     const float *                              fgw = nullptr;
-    std::vector<AX_ENGINE_IO_BUFFER_T>         fin, fout;
+    std::vector<axera_io_buffer>         fin, fout;
     // The combined output head (role lm_head): final RMSNorm + projection + greedy argmax. It always writes the full
     // logits for the fallback path, plus one id/logit per row. The greedy sampler reads only the latter.
     const kernel *                     ck = nullptr;
@@ -151,7 +151,7 @@ struct output_head {
     int64_t                            cVP = 0;  // the head kernel's padded vocabulary (>= w->ne[1])
     axera_cmm                          cnorm, cids, ctop, cx, cpad;
     const float *                      cgw = nullptr;
-    std::vector<AX_ENGINE_IO_BUFFER_T> cin, cout;
+    std::vector<axera_io_buffer> cin, cout;
     // a layer kernel's merged output head: the last group call writes logits / ids / top_logits (and, for the
     // decode group, the sampler's top-K). The host only publishes the outputs, no head kernel call.
     const kernel *                     mg = nullptr;  // the decode group
@@ -176,7 +176,7 @@ struct output_head {
     const kernel *                     c4k = nullptr;
     axera_cmm                          c4norm, c4x, c4m, c4ids, c4top;
     const float *                      c4gw = nullptr;
-    std::vector<AX_ENGINE_IO_BUFFER_T> c4in, c4out;
+    std::vector<axera_io_buffer> c4in, c4out;
 
     void bind(const kernel & lm, const ggml_tensor * output_weight);
     void bind_topk(const kernel & lm);  // after bind, when the manifest has lm_head.topk

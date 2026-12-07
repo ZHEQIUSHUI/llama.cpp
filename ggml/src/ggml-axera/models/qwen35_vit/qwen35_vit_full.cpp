@@ -43,7 +43,7 @@ class qwen35_vit_full final : public model {
     int                               w_frames = 0; // the frames per call w_patch is filled for
     std::thread                       pairs_bg;     // builds the frame pairs' weight while the model loads
 
-    axera_cmm & io(const char * n, bool out = false) {
+    axera_cmm & io(const std::string & n, bool out = false) {
         auto & c = buf[n];
         if (!c) {
             c = axera_cmm_alloc(out ? k.out_bytes(n) : k.in_bytes(n));
@@ -85,10 +85,10 @@ void qwen35_vit_full::weights(int L, int H) {
         axera_host_pool().run(L, [&](int64_t l) {
             const ggml_tensor * w = names.at("v.blk." + std::to_string(l) + "." + t);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in) / L);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + l * (k.in_bytes(in) / L)));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + l * (k.in_bytes(in) / L)));
             axera_drop_mapped(w);  // (an mmproj mapped by mtmd: the copy above is the only one kept)
         });
-        c->flush();
+        c->sync_to_device();
     }
     static const std::pair<const char *, const char *> whole[] = {
         { "b_patch", "v.patch_embd.bias" }, { "post_w", "v.post_ln.weight" }, { "post_b", "v.post_ln.bias" },
@@ -97,8 +97,8 @@ void qwen35_vit_full::weights(int L, int H) {
     for (const auto & [in, t] : whole) {
         const ggml_tensor * w = names.at(t);
         GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in));
-        to_bf16(w, (ggml_bf16_t *) io(in)->vir);
-        io(in)->flush();
+        to_bf16(w, (ggml_bf16_t *) io(in)->map());
+        io(in)->sync_to_device();
         axera_drop_mapped(w);
     }
     axera_flush_file_pages();
@@ -129,8 +129,8 @@ void qwen35_vit_full::patch_weight(int frames) {
         axera_host_pool().run(n, fn);
     }) : pemb.weight_still();
     GGML_ASSERT(w.size() * sizeof(ggml_bf16_t) == k.in_bytes("w_patch"));
-    ggml_fp32_to_bf16_row(w.data(), (ggml_bf16_t *) io("w_patch")->vir, (int64_t) w.size());
-    io("w_patch")->flush();
+    ggml_fp32_to_bf16_row(w.data(), (ggml_bf16_t *) io("w_patch")->map(), (int64_t) w.size());
+    io("w_patch")->sync_to_device();
     w_frames = frames;
     if (frames == 2) {
         GGML_LOG_INFO("axera qwen35_vit_full: video frame pairs through %d-wide patch rows (basis residual %.1e)\n", pemb.width(),
@@ -154,7 +154,7 @@ void qwen35_vit_full::tables(int gh, int gw, int n, const ggml_tensor * pe, int 
     // learned positions [side x side][H] (x fastest), bilinear with align corners to gh x gw
     const int     side = (int) std::lround(std::sqrt((double) pe->ne[1]));
     const float * tab  = (const float *) pe->data;
-    auto *        pos  = (ggml_bf16_t *) io("pos")->vir;
+    auto *        pos  = (ggml_bf16_t *) io("pos")->map();
     GGML_ASSERT(pe->type == GGML_TYPE_F32 && side * side == pe->ne[1]);
     axera_host_pool().run(N, [&](int64_t i) {
         ggml_bf16_t * d = pos + i * H;
@@ -172,13 +172,13 @@ void qwen35_vit_full::tables(int gh, int gw, int n, const ggml_tensor * pe, int 
             d[j] = ggml_fp32_to_bf16((1 - fy) * ((1 - fx) * a[j] + fx * b[j]) + fy * ((1 - fx) * c[j] + fx * e[j]));
         }
     });
-    io("pos")->flush();
+    io("pos")->sync_to_device();
     // RoPE: frequency j of HD / 4 for the row, then HD / 4 for the column, 10000^(-4 j / HD)
     std::vector<float> inv(HD / 4);
     for (int q = 0; q < HD / 4; ++q) {
         inv[q] = (float) std::pow(10000.0, -4.0 * q / HD);
     }
-    auto * cs = (ggml_bf16_t *) io("cos")->vir, *sn = (ggml_bf16_t *) io("sin")->vir;
+    auto * cs = (ggml_bf16_t *) io("cos")->map(), *sn = (ggml_bf16_t *) io("sin")->map();
     axera_host_pool().run(N, [&](int64_t i) {
         for (int j = 0; j < HD / 2; ++j) {
             const float a = (float) (j < HD / 4 ? py[i] : px[i]) * inv[j % (HD / 4)];
@@ -186,12 +186,12 @@ void qwen35_vit_full::tables(int gh, int gw, int n, const ggml_tensor * pe, int 
             sn[i * (HD / 2) + j] = ggml_fp32_to_bf16(std::sin(a));
         }
     });
-    io("cos")->flush();
-    io("sin")->flush();
+    io("cos")->sync_to_device();
+    io("sin")->sync_to_device();
     // keys: the n patches in nblk blocks, the padding of the last hidden ([N / BC][QB][BC], the key row repeated)
-    *(int32_t *) io("nblk")->vir = (n + BC - 1) / BC;
-    io("nblk")->flush();
-    auto * km = (ggml_bf16_t *) io("kmask")->vir;
+    *(int32_t *) io("nblk")->map() = (n + BC - 1) / BC;
+    io("nblk")->sync_to_device();
+    auto * km = (ggml_bf16_t *) io("kmask")->map();
     axera_host_pool().run(N / BC, [&](int64_t b) {
         std::vector<ggml_bf16_t> row(BC);
         for (int c = 0; c < BC; ++c) {
@@ -201,7 +201,7 @@ void qwen35_vit_full::tables(int gh, int gw, int n, const ggml_tensor * pe, int 
             memcpy(km + ((size_t) b * QB + r) * BC, row.data(), BC * sizeof(ggml_bf16_t));
         }
     });
-    io("kmask")->flush();
+    io("kmask")->sync_to_device();
 }
 
 // the kernel's sizes, once
@@ -209,8 +209,8 @@ void qwen35_vit_full::shapes(int CP) {
     if (N != 0) {
         return;
     }
-        const AX_ENGINE_IOMETA_T & km = k.info->pInputs[k.input("kmask")];  // [N / BC, QB, BC]
-        const AX_ENGINE_IOMETA_T & cm = k.info->pInputs[k.input("cos")];    // [N, HD / 2]
+        const axera_io_meta & km = k.info->pInputs[k.input("kmask")];  // [N / BC, QB, BC]
+        const axera_io_meta & cm = k.info->pInputs[k.input("cos")];    // [N, HD / 2]
         GGML_ASSERT(km.nShapeSize == 3 && cm.nShapeSize == 2);
         N  = (int) cm.pShape[0];
         QB = (int) km.pShape[1];
@@ -277,7 +277,7 @@ ggml_status qwen35_vit_full::compute(ggml_cgraph * g) {
         const int64_t W = raw->ne[0], HI = raw->ne[1];
         const int     PW = pemb.width();
         const bool    plain = frames == 1 && PW == CP;  // the pixels are the row
-        auto *        pxb = (ggml_bf16_t *) io("px")->vir;
+        auto *        pxb = (ggml_bf16_t *) io("px")->map();
         axera_host_pool().run(N, [&](int64_t i) {
             ggml_bf16_t * d = pxb + i * PW;
             if (i >= n) {
@@ -305,15 +305,15 @@ ggml_status qwen35_vit_full::compute(ggml_cgraph * g) {
             pemb.row(p.data(), frames == 2 ? p.data() + CP : nullptr, p.data() + 2 * CP);
             ggml_fp32_to_bf16_row(p.data() + 2 * CP, d, PW);
         });
-        io("px")->flush();
+        io("px")->sync_to_device();
     }
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(k.info->nInputSize), outs(k.info->nOutputSize);
+    std::vector<axera_io_buffer> in(k.info->nInputSize), outs(k.info->nOutputSize);
     for (uint32_t i = 0; i < k.info->nInputSize; ++i) {
-        const AX_ENGINE_IOMETA_T & m = k.info->pInputs[i];
+        const axera_io_meta & m = k.info->pInputs[i];
         in[i]                        = axera_io(io(m.pName), m.nSize);
     }
     for (uint32_t i = 0; i < k.info->nOutputSize; ++i) {
-        const AX_ENGINE_IOMETA_T & m = k.info->pOutputs[i];
+        const axera_io_meta & m = k.info->pOutputs[i];
         outs[i]                      = axera_io(io(m.pName, true), m.nSize);
     }
     {
@@ -324,10 +324,10 @@ ggml_status qwen35_vit_full::compute(ggml_cgraph * g) {
     const int    OUTD  = (int) (k.out_bytes("out") / sizeof(float) / (N / 4));
     const size_t bytes = (size_t) (n / 4) * OUTD * sizeof(float);
     GGML_ASSERT(out->type == GGML_TYPE_F32 && out->ne[0] == OUTD && out->ne[1] == n / 4);
-    o->invalidate(o->vir, bytes);
-    memcpy(out->data, o->vir, bytes);
+    o->sync_from_device(o->map(), bytes);
+    memcpy(out->data, o->map(), bytes);
     if (ggml_backend_buffer_is_axera(out->buffer)) {
-        ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, bytes);
+        ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, bytes);
     }
     return GGML_STATUS_SUCCESS;
 }

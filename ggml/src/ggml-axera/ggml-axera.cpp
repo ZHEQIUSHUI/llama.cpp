@@ -27,16 +27,16 @@ bool ggml_backend_axera_vit_raw_u8(void) {
     const axera::kernel & k = m->get("vit");
     const int frames = k.find_input("frames");
     if (frames >= 0) {
-        const AX_ENGINE_IOMETA_T & mt = k.info->pInputs[frames];
-        return mt.eDataType == AX_ENGINE_DT_UINT8 && mt.nShapeSize == 4 && mt.pShape[0] == 2 &&
+        const axera_io_meta & mt = k.info->pInputs[frames];
+        return mt.eDataType == axera_dtype_uint8 && mt.nShapeSize == 4 && mt.pShape[0] == 2 &&
                mt.pShape[1] == 256 && mt.pShape[2] == 448 && mt.pShape[3] == 3;
     }
     // The F32-input U16 kernel has the same one-tubelet geometry.  Its adapter also accepts the raw frames and does
     // the normalization while packing the patch rows, so mtmd does not need to materialize a normalized F32 image.
     const int pixel = k.find_input("pixel");
     if (pixel >= 0) {
-        const AX_ENGINE_IOMETA_T & mt = k.info->pInputs[pixel];
-        return mt.eDataType == AX_ENGINE_DT_FLOAT32 && mt.nShapeSize == 2 && mt.pShape[0] == 448 &&
+        const axera_io_meta & mt = k.info->pInputs[pixel];
+        return mt.eDataType == axera_dtype_float32 && mt.nShapeSize == 2 && mt.pShape[0] == 448 &&
                mt.pShape[1] == 1536;
     }
     return false;
@@ -56,15 +56,15 @@ bool ggml_backend_axera_vit_fixed_geometry(int32_t * width, int32_t * height, in
     if (feat < 0) {
         return false;
     }
-    const AX_ENGINE_IOMETA_T & fm = k.info->pOutputs[feat];
-    if (fm.eDataType != AX_ENGINE_DT_FLOAT32 || fm.nShapeSize != 2 || fm.pShape[0] != 112 || fm.pShape[1] != 10240) {
+    const axera_io_meta & fm = k.info->pOutputs[feat];
+    if (fm.eDataType != axera_dtype_float32 || fm.nShapeSize != 2 || fm.pShape[0] != 112 || fm.pShape[1] != 10240) {
         return false;
     }
 
     const int raw = k.find_input("frames");
     if (raw >= 0) {
-        const AX_ENGINE_IOMETA_T & mt = k.info->pInputs[raw];
-        if (mt.eDataType == AX_ENGINE_DT_UINT8 && mt.nShapeSize == 4 && mt.pShape[0] == 2 &&
+        const axera_io_meta & mt = k.info->pInputs[raw];
+        if (mt.eDataType == axera_dtype_uint8 && mt.nShapeSize == 4 && mt.pShape[0] == 2 &&
             mt.pShape[1] == 256 && mt.pShape[2] == 448 && mt.pShape[3] == 3) {
             if (width)  *width  = 448;
             if (height) *height = 256;
@@ -75,8 +75,8 @@ bool ggml_backend_axera_vit_fixed_geometry(int32_t * width, int32_t * height, in
 
     const int pixel = k.find_input("pixel");
     if (pixel >= 0) {
-        const AX_ENGINE_IOMETA_T & mt = k.info->pInputs[pixel];
-        if (mt.eDataType == AX_ENGINE_DT_FLOAT32 && mt.nShapeSize == 2 && mt.pShape[0] == 448 &&
+        const axera_io_meta & mt = k.info->pInputs[pixel];
+        if (mt.eDataType == axera_dtype_float32 && mt.nShapeSize == 2 && mt.pShape[0] == 448 &&
             mt.pShape[1] == 1536) {
             if (width)  *width  = 448;
             if (height) *height = 256;

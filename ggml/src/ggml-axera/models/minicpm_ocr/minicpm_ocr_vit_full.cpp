@@ -29,7 +29,7 @@ class minicpm_ocr_vit_full final : public model {
     int                              N = 0, QB = 0, BC = 0;
     patch_embed                      pemb;
 
-    axera_cmm & io(const char * n, bool out = false) {
+    axera_cmm & io(const std::string & n, bool out = false) {
         auto & c = buf[n];
         if (!c) {
             c = axera_cmm_alloc(out ? k.out_bytes(n) : k.in_bytes(n));
@@ -64,9 +64,9 @@ void minicpm_ocr_vit_full::weights(int L, int H, int CP) {
         axera_host_pool().run(L, [&](int64_t l) {
             const ggml_tensor * w = names.at("v.blk." + std::to_string(l) + "." + suffix);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == per);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + l * per));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + l * per));
         });
-        c->flush();
+        c->sync_to_device();
     };
     stack("ln1_w", "ln1.weight");
     stack("ln1_b", "ln1.bias");
@@ -88,12 +88,12 @@ void minicpm_ocr_vit_full::weights(int L, int H, int CP) {
         const size_t per = abi / L;
         GGML_ASSERT(per == 3 * x.elem * sizeof(ggml_bf16_t));
         axera_host_pool().run(L, [&](int64_t l) {
-            char * d = (char *) c->vir + l * per;
+            char * d = (char *) c->map() + l * per;
             to_bf16(names.at("v.blk." + std::to_string(l) + "." + x.q), (ggml_bf16_t *) d);
             to_bf16(names.at("v.blk." + std::to_string(l) + "." + x.kk), (ggml_bf16_t *) (d + x.elem * sizeof(ggml_bf16_t)));
             to_bf16(names.at("v.blk." + std::to_string(l) + "." + x.v), (ggml_bf16_t *) (d + 2 * x.elem * sizeof(ggml_bf16_t)));
         });
-        c->flush();
+        c->sync_to_device();
     }
 
     static const std::pair<const char *, const char *> whole[] = {
@@ -104,8 +104,8 @@ void minicpm_ocr_vit_full::weights(int L, int H, int CP) {
     for (const auto & [in, t] : whole) {
         const ggml_tensor * w = names.at(t);
         GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in));
-        to_bf16(w, (ggml_bf16_t *) io(in)->vir);
-        io(in)->flush();
+        to_bf16(w, (ggml_bf16_t *) io(in)->map());
+        io(in)->sync_to_device();
     }
     const ggml_tensor * wp = names.at("v.patch_embd.weight");
     GGML_ASSERT((size_t) ggml_nelements(wp) == (size_t) H * CP);
@@ -121,11 +121,11 @@ void minicpm_ocr_vit_full::weights(int L, int H, int CP) {
     GGML_ASSERT(pemb.init(pw.data(), zero.data(), H, CP, PW));
     const std::vector<float> & ws = pemb.weight_still();
     GGML_ASSERT(ws.size() * sizeof(ggml_bf16_t) == k.in_bytes("w_patch"));
-    ggml_fp32_to_bf16_row(ws.data(), (ggml_bf16_t *) io("w_patch")->vir, (int64_t) ws.size());
+    ggml_fp32_to_bf16_row(ws.data(), (ggml_bf16_t *) io("w_patch")->map(), (int64_t) ws.size());
     axera_drop_mapped(wp);
     axera_flush_file_pages();
     axera_keep_mapped(names.at("v.position_embd.weight"));  // (tables() reads it per image size)
-    io("w_patch")->flush();
+    io("w_patch")->sync_to_device();
 }
 
 void minicpm_ocr_vit_full::tables(int gh, int gw, int n, const ggml_tensor * pe, int H) {
@@ -142,7 +142,7 @@ void minicpm_ocr_vit_full::tables(int gh, int gw, int n, const ggml_tensor * pe,
     const int     side = (int) std::lround(std::sqrt((double) pe->ne[1]));
     const float * tab  = (const float *) pe->data;
     GGML_ASSERT(pe->type == GGML_TYPE_F32 && pe->ne[0] == H && side == 70);
-    auto * pos = (ggml_bf16_t *) io("pos")->vir;
+    auto * pos = (ggml_bf16_t *) io("pos")->map();
     axera_host_pool().run(N, [&](int64_t i) {
         ggml_bf16_t * d = pos + i * H;
         if (i >= n) {
@@ -153,11 +153,11 @@ void minicpm_ocr_vit_full::tables(int gh, int gw, int n, const ggml_tensor * pe,
         const int x = (int) ((int64_t) px[i] * side / gw);
         ggml_fp32_to_bf16_row((const float *) (tab + ((int64_t) y * side + x) * H), d, H);
     });
-    io("pos")->flush();
+    io("pos")->sync_to_device();
 
-    *(int32_t *) io("nblk")->vir = (n + BC - 1) / BC;
-    io("nblk")->flush();
-    auto * km = (ggml_bf16_t *) io("kmask")->vir;
+    *(int32_t *) io("nblk")->map() = (n + BC - 1) / BC;
+    io("nblk")->sync_to_device();
+    auto * km = (ggml_bf16_t *) io("kmask")->map();
     axera_host_pool().run(N / BC, [&](int64_t b) {
         std::vector<ggml_bf16_t> row(BC);
         for (int c = 0; c < BC; ++c) {
@@ -167,7 +167,7 @@ void minicpm_ocr_vit_full::tables(int gh, int gw, int n, const ggml_tensor * pe,
             memcpy(km + ((size_t) b * QB + r) * BC, row.data(), BC * sizeof(ggml_bf16_t));
         }
     });
-    io("kmask")->flush();
+    io("kmask")->sync_to_device();
 }
 
 ggml_status minicpm_ocr_vit_full::compute(ggml_cgraph * g) {
@@ -183,7 +183,7 @@ ggml_status minicpm_ocr_vit_full::compute(ggml_cgraph * g) {
     }
     if (N == 0) {
         N = (int) (k.in_bytes("px") / (CP * sizeof(ggml_bf16_t)));
-        const AX_ENGINE_IOMETA_T & km = k.info->pInputs[k.input("kmask")];
+        const axera_io_meta & km = k.info->pInputs[k.input("kmask")];
         GGML_ASSERT(km.nShapeSize == 3);
         QB = (int) km.pShape[1];
         BC = (int) km.pShape[2];
@@ -204,7 +204,7 @@ ggml_status minicpm_ocr_vit_full::compute(ggml_cgraph * g) {
         axera_timer   tm("ocr vit patches (cpu)");
         const float * img = (const float *) raw->data;
         const int64_t W = raw->ne[0], HI = raw->ne[1];
-        auto *        pxb = (ggml_bf16_t *) io("px")->vir;
+        auto *        pxb = (ggml_bf16_t *) io("px")->map();
         const int     PW = pemb.width();
         axera_host_pool().run(N, [&](int64_t i) {
             ggml_bf16_t * d = pxb + i * PW;
@@ -226,15 +226,15 @@ ggml_status minicpm_ocr_vit_full::compute(ggml_cgraph * g) {
             pemb.row(p.data(), nullptr, row.data());
             ggml_fp32_to_bf16_row(row.data(), d, PW);
         });
-        io("px")->flush();
+        io("px")->sync_to_device();
     }
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(k.info->nInputSize), outs(k.info->nOutputSize);
+    std::vector<axera_io_buffer> in(k.info->nInputSize), outs(k.info->nOutputSize);
     for (uint32_t i = 0; i < k.info->nInputSize; ++i) {
-        const AX_ENGINE_IOMETA_T & m = k.info->pInputs[i];
+        const axera_io_meta & m = k.info->pInputs[i];
         in[i] = axera_io(io(m.pName), m.nSize);
     }
     for (uint32_t i = 0; i < k.info->nOutputSize; ++i) {
-        const AX_ENGINE_IOMETA_T & m = k.info->pOutputs[i];
+        const axera_io_meta & m = k.info->pOutputs[i];
         outs[i] = axera_io(io(m.pName, true), m.nSize);
     }
     {
@@ -245,10 +245,10 @@ ggml_status minicpm_ocr_vit_full::compute(ggml_cgraph * g) {
     const size_t bytes = (size_t) (n / 4) * 1024 * sizeof(float);
     const int    OUTD = (int) (k.out_bytes("out") / sizeof(float) / (N / 4));
     GGML_ASSERT(out->type == GGML_TYPE_F32 && out->ne[0] == OUTD && out->ne[1] == n / 4 && OUTD == 1024);
-    o->invalidate(o->vir, bytes);
-    memcpy(out->data, o->vir, bytes);
+    o->sync_from_device(o->map(), bytes);
+    memcpy(out->data, o->map(), bytes);
     if (ggml_backend_buffer_is_axera(out->buffer)) {
-        ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, bytes);
+        ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, bytes);
     }
     return GGML_STATUS_SUCCESS;
 }

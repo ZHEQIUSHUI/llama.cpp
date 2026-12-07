@@ -24,7 +24,7 @@ struct io_desc {
     std::string          name;
     std::string          param, kind;  // a layer parameter input: the parameter and its kind (params), else empty
     size_t               bytes = 0;
-    int                  dtype = 0;  // AX_ENGINE_DATA_TYPE_T
+    int                  dtype = 0;  // engine data type
     std::vector<int64_t> shape;
 };
 
@@ -68,14 +68,11 @@ bool axera_npu_async();
 // a loaded kernel
 struct kernel {
     const kernel_desc *   desc   = nullptr;
-    AX_ENGINE_HANDLE      handle = nullptr;
-    AX_ENGINE_IO_INFO_T * info   = nullptr;
+    axera_kernel_handle   handle = nullptr;
+    std::unique_ptr<axera_io_info> info;
     std::vector<char>     model;  // the axmodel's bytes, kept for the handle's lifetime
     // the async contexts of the handle: a context runs one call at a time, so a batch of n calls in flight on this
     // kernel takes n of them (made on demand)
-    mutable std::vector<AX_ENGINE_CONTEXT_T> actx;
-    mutable bool                             async_refused = false;  // the runtime refused it: synchronous calls
-    mutable std::mutex                       amu;  // actx, async_refused
     ~kernel();
     int  input(const std::string & name) const;   // index, aborts if absent
     int  output(const std::string & name) const;  // index, aborts if absent
@@ -84,7 +81,7 @@ struct kernel {
     size_t in_bytes(const std::string & name) const { return info->pInputs[input(name)].nSize; }
     size_t out_bytes(const std::string & name) const { return info->pOutputs[output(name)].nSize; }
     // one call; aborts with `what` and the IO on failure
-    void run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_IO_BUFFER_T> & out, const char * what) const;
+    void run(std::vector<axera_io_buffer> & in, std::vector<axera_io_buffer> & out, const char * what) const;
 };
 
 // dependent calls submitted together and waited for once (async; each call runs after the one before it, as the
@@ -96,7 +93,7 @@ class axera_npu_batch {
     ~axera_npu_batch();  // waits
     axera_npu_batch(const axera_npu_batch &)             = delete;
     axera_npu_batch & operator=(const axera_npu_batch &) = delete;
-    void   add(const kernel & k, std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_IO_BUFFER_T> & out,
+    void   add(const kernel & k, std::vector<axera_io_buffer> & in, std::vector<axera_io_buffer> & out,
                const char * what);
     void   wait();
     size_t size() const;

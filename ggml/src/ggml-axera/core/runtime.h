@@ -1,18 +1,14 @@
-// Axera NPU backend core: the NPU runtime, CMM buffers, the host worker pool, profiling (model independent)
+// Axera NPU backend core: the NPU runtime, device buffers, the host worker pool, profiling (model independent)
 //
-// - Device memory is CMM allocated cached (AX_SYS_MemAllocCached). It is host-visible, so the CPU backend works on
-//   it directly for every op this backend does not take; the NPU addresses it physically. Cache maintenance: the CPU
-//   side flushes after writing, the NPU side flushes its output range before a run (no dirty line may be evicted over
-//   the result) and invalidates it afterwards.
+// - Device memory comes from core/ax_rt.h.  On the native board it is cached CMM, host-visible: map() is the CMM VA and
+//   sync_to_device/sync_from_device are the old flush/invalidate.  On AXCL map() is a shadow and those two copy H2D/D2H.
 // - GGML_AXERA_PROF=1: wall time per part, printed at exit. GGML_AXERA_TRACE=1: every graph's kind and time.
 #pragma once
 
 #include "ggml-impl.h"
 
 #include "affinity.h"
-
-#include <ax_engine_api.h>
-#include <ax_sys_api.h>
+#include "ax_rt.h"
 
 #include <atomic>
 #include <chrono>
@@ -40,7 +36,7 @@ bool axera_runtime_init();
 // GGML_AXERA_NPU_CORES: validate each kernel's compiled core count and bind its handle to those physical cores
 bool axera_npu_cores_enabled();
 void axera_npu_check_cores(const char * role, const char * file);
-void axera_npu_set_affinity(AX_ENGINE_HANDLE handle, const char * role, const char * file);
+void axera_npu_set_affinity(axera_kernel_handle handle, const char * role, const char * file);
 // CMM total / free (/proc/ax_proc/mem_cmm_info)
 void axera_cmm_memory(size_t * free, size_t * total);
 // GGML_AXERA_KEEP_PAGES=1: the load keeps the old pinning and page-release timing, for debugging
@@ -83,8 +79,7 @@ uint32_t axera_n_seq_max();
 void axera_mem_trace(const char * ev, const char * tag, uint64_t phy, size_t size);
 
 struct ggml_backend_axera_buffer_context {
-    AX_U64 phy  = 0;
-    void * vir  = nullptr;
+    axera::rt::memory mem;
     size_t size = 0;
     bool   nc   = false;  // non-cacheable: no cache maintenance (host writes only)
     bool   view = false;  // a range of another buffer (axera_cmm_view): not freed
@@ -95,49 +90,47 @@ struct ggml_backend_axera_buffer_context {
     mutable uint64_t     clean_epoch = 0;
 
     ~ggml_backend_axera_buffer_context() {
-        if (vir && !view) {
-            if (!nc && size) {  // no dirty line of ours may reach the memory after its next owner (the engine) writes it
-                AX_SYS_MflushCache(phy, vir, (AX_U32) size);
-                AX_SYS_MinvalidateCache(phy, vir, (AX_U32) size);
-            }
-            axera_mem_trace("free", nc ? "nc" : "c", phy, size);
-            AX_SYS_MemFree(phy, vir);
+        if (mem.owned && mem.host) {
+            axera_mem_trace("free", nc ? "nc" : "c", mem.phy, size);
+            axera::rt::free(&mem);
         }
     }
 
-    AX_U64 phy_of(const void * p) const { return phy + ((const char *) p - (const char *) vir); }
+    // the host access primitive: native CMM VA or the AXCL shadow, at a byte offset
+    void * map(size_t off = 0) const { return axera::rt::map(mem, off); }
+    void * dev_of(const void * p) const { return (char *) mem.dev + off_of(p); }
+    size_t off_of(const void * p) const { return (size_t) ((const char *) p - (const char *) mem.host); }
+    uint64_t phy_of(const void * p) const { return mem.phy + off_of(p); }
 
-    void flush(void * p, size_t n) const {
-        if (n && !nc) {
-            AX_SYS_MflushCache(phy_of(p), p, (AX_U32) n);
+    void sync_to_device(void * p, size_t n) const {
+        if (n && (!nc || axera::rt::copy_backend())) {
+            axera::rt::sync_to_device(mem, off_of(p), n);
         }
     }
-
-    void invalidate(void * p, size_t n) const {
-        if (n && !nc) {
-            AX_SYS_MinvalidateCache(phy_of(p), p, (AX_U32) n);
+    void sync_from_device(void * p, size_t n) const {
+        if (n && (!nc || axera::rt::copy_backend())) {
+            axera::rt::sync_from_device(mem, off_of(p), n);
         }
     }
-
-    void flush() const { flush(vir, size); }
-    void invalidate() const { invalidate(vir, size); }
+    void sync_to_device() const { sync_to_device(map(), size); }
+    void sync_from_device() const { sync_from_device(map(), size); }
 };
 
 using axera_cmm = std::unique_ptr<ggml_backend_axera_buffer_context>;
 
-axera_cmm axera_cmm_alloc(size_t size);     // cached, zeroed
-axera_cmm axera_cmm_alloc_bank(size_t size);  // zeroed on the host pool, not flushed (the caller fills and flushes)
-axera_cmm axera_cmm_alloc_raw(size_t size); // cached, no zero / cache flush (the caller zeroes it)
-axera_cmm axera_cmm_alloc_nc(size_t size);  // non-cacheable (host writes only)
+axera_cmm axera_cmm_alloc(size_t size);      // cached, zeroed
+axera_cmm axera_cmm_alloc_bank(size_t size); // zeroed on the host pool, not flushed (the caller fills and flushes)
+axera_cmm axera_cmm_alloc_raw(size_t size);  // cached, no zero / cache flush (the caller zeroes it)
+axera_cmm axera_cmm_alloc_nc(size_t size);   // non-cacheable (host writes only)
 // bytes off .. off + size of b as a buffer of its own (b outlives it)
 axera_cmm axera_cmm_view(const ggml_backend_axera_buffer_context * b, size_t off, size_t size);
 // a kernel IO entry over p (within ctx)
-AX_ENGINE_IO_BUFFER_T axera_io(const ggml_backend_axera_buffer_context * ctx, void * p, uint64_t size);
-inline AX_ENGINE_IO_BUFFER_T axera_io(const axera_cmm & c, size_t size) {
-    return axera_io(c.get(), c->vir, size);
+axera_io_buffer axera_io(const ggml_backend_axera_buffer_context * ctx, void * p, uint64_t size);
+inline axera_io_buffer axera_io(const axera_cmm & c, size_t size) {
+    return axera_io(c.get(), c->map(), size);
 }
-inline AX_ENGINE_IO_BUFFER_T axera_io(const axera_cmm & c) {
-    return axera_io(c.get(), c->vir, c->size);
+inline axera_io_buffer axera_io(const axera_cmm & c) {
+    return axera_io(c.get(), c->map(), c->size);
 }
 
 extern std::atomic<uint64_t> axera_graph_epoch;  // graphs computed so far

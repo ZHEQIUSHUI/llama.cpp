@@ -60,7 +60,7 @@ class q3vl30_vit_full final : public model {
 
     static bool is_weight(const std::string & n);
     // a weight's buffer (shared)
-    axera_cmm & io(const char * n) {
+    axera_cmm & io(const std::string & n) {
         GGML_ASSERT(is_weight(n));
         auto & c = wbuf[n];
         if (!c) {
@@ -69,7 +69,7 @@ class q3vl30_vit_full final : public model {
         return c;
     }
     // any IO of kernel v: a weight's shared buffer or v's own
-    axera_cmm & io(sized & v, const char * n, bool out = false) {
+    axera_cmm & io(sized & v, const std::string & n, bool out = false) {
         if (!out && is_weight(n)) {
             return io(n);
         }
@@ -115,8 +115,8 @@ q3vl30_vit_full::q3vl30_vit_full(const manifest & m) :
             sized s;
             s.k    = &m.get(role);
             s.role = role;
-            const AX_ENGINE_IOMETA_T & km = s.k->info->pInputs[s.k->input("kmask")];  // [N / BC, QB, BC]
-            const AX_ENGINE_IOMETA_T & cm = s.k->info->pInputs[s.k->input("cos")];    // [N, HD / 2]
+            const axera_io_meta & km = s.k->info->pInputs[s.k->input("kmask")];  // [N / BC, QB, BC]
+            const axera_io_meta & cm = s.k->info->pInputs[s.k->input("cos")];    // [N, HD / 2]
             GGML_ASSERT(km.nShapeSize == 3 && cm.nShapeSize == 2);
             s.N  = (int) cm.pShape[0];
             s.QB = (int) km.pShape[1];
@@ -133,9 +133,9 @@ q3vl30_vit_full::q3vl30_vit_full(const manifest & m) :
         GGML_ASSERT(2 * (int) v.k->info->pInputs[v.k->input("cos")].pShape[1] == HD);
         GGML_ASSERT(v.k->in_bytes("px") / v.N == k.in_bytes("px") / ks[0].N && "axera q3vl30_vit_full: the vit kernels' patch rows differ");
         for (uint32_t i = 0; i < v.k->info->nInputSize; ++i) {
-            const char * n = v.k->info->pInputs[i].pName;
+            const std::string & n = v.k->info->pInputs[i].pName;
             if (is_weight(n) && v.k->in_bytes(n) != k.in_bytes(n)) {
-                GGML_ABORT("axera q3vl30_vit_full: %s: weight %s differs from %s's\n", v.role.c_str(), n, ks[0].role.c_str());
+                GGML_ABORT("axera q3vl30_vit_full: %s: weight %s differs from %s's\n", v.role.c_str(), n.c_str(), ks[0].role.c_str());
             }
         }
         if (ks.size() > 1) {
@@ -174,10 +174,10 @@ void q3vl30_vit_full::weights(int L, int H) {
             const ggml_tensor * w = names.at("v.blk." + std::to_string(l) + "." + t);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in) / L);
             axera_page_in(w);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + l * (k.in_bytes(in) / L)));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + l * (k.in_bytes(in) / L)));
             axera_drop_mapped(w);  // (an mmproj mapped by mtmd: the copy above is the only one kept)
         });
-        c->flush();
+        c->sync_to_device();
     }
     static const std::pair<const char *, const char *> whole[] = {
         { "b_patch", "v.patch_embd.bias" }, { "post_w", "v.post_ln.weight" }, { "post_b", "v.post_ln.bias" },
@@ -187,8 +187,8 @@ void q3vl30_vit_full::weights(int L, int H) {
         const ggml_tensor * w = names.at(t);
         GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in));
         axera_page_in(w);
-        to_bf16(w, (ggml_bf16_t *) io(in)->vir);
-        io(in)->flush();
+        to_bf16(w, (ggml_bf16_t *) io(in)->map());
+        io(in)->sync_to_device();
         axera_drop_mapped(w);
     }
     // Qwen3-VL adds the merged features of vision layers 8 / 16 / 24 to the
@@ -208,10 +208,10 @@ void q3vl30_vit_full::weights(int L, int H) {
             const ggml_tensor * w = names.at("v.deepstack." + std::to_string(ds_layer[j]) + "." + t);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == per);
             axera_page_in(w);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + j * per));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + j * per));
             axera_drop_mapped(w);
         });
-        c->flush();
+        c->sync_to_device();
     }
     axera_flush_file_pages();
     axera_keep_mapped(names.at("v.position_embd.weight"));  // (tables() reads it per image size)
@@ -243,8 +243,8 @@ void q3vl30_vit_full::patch_weight(int frames) {
         axera_host_pool().run(n, fn);
     }) : pemb.weight_still();
     GGML_ASSERT(w.size() * sizeof(ggml_bf16_t) == k.in_bytes("w_patch"));
-    ggml_fp32_to_bf16_row(w.data(), (ggml_bf16_t *) io("w_patch")->vir, (int64_t) w.size());
-    io("w_patch")->flush();
+    ggml_fp32_to_bf16_row(w.data(), (ggml_bf16_t *) io("w_patch")->map(), (int64_t) w.size());
+    io("w_patch")->sync_to_device();
     w_frames = frames;
     if (frames == 2) {
         GGML_LOG_INFO("axera q3vl30_vit_full: video frame pairs through %d-wide patch rows (basis residual %.1e)\n", pemb.width(),
@@ -270,7 +270,7 @@ void q3vl30_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tensor
     // learned positions [side x side][H] (x fastest), bilinear with align corners to gh x gw
     const int     side = (int) std::lround(std::sqrt((double) pe->ne[1]));
     const float * tab  = (const float *) pe->data;
-    auto *        pos  = (ggml_bf16_t *) io(v, "pos")->vir;
+    auto *        pos  = (ggml_bf16_t *) io(v, "pos")->map();
     GGML_ASSERT(pe->type == GGML_TYPE_F32 && side * side == pe->ne[1]);
     axera_host_pool().run(N, [&](int64_t i) {
         ggml_bf16_t * d = pos + i * H;
@@ -288,13 +288,13 @@ void q3vl30_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tensor
             d[j] = ggml_fp32_to_bf16((1 - fy) * ((1 - fx) * a[j] + fx * b[j]) + fy * ((1 - fx) * c[j] + fx * e[j]));
         }
     });
-    io(v, "pos")->flush();
+    io(v, "pos")->sync_to_device();
     // RoPE: frequency j of HD / 4 for the row, then HD / 4 for the column, 10000^(-4 j / HD)
     std::vector<float> inv(HD / 4);
     for (int q = 0; q < HD / 4; ++q) {
         inv[q] = (float) std::pow(10000.0, -4.0 * q / HD);
     }
-    auto * cs = (ggml_bf16_t *) io(v, "cos")->vir, *sn = (ggml_bf16_t *) io(v, "sin")->vir;
+    auto * cs = (ggml_bf16_t *) io(v, "cos")->map(), *sn = (ggml_bf16_t *) io(v, "sin")->map();
     axera_host_pool().run(N, [&](int64_t i) {
         for (int j = 0; j < HD / 2; ++j) {
             const float a = (float) (j < HD / 4 ? py[i] : px[i]) * inv[j % (HD / 4)];
@@ -302,12 +302,12 @@ void q3vl30_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tensor
             sn[i * (HD / 2) + j] = ggml_fp32_to_bf16(std::sin(a));
         }
     });
-    io(v, "cos")->flush();
-    io(v, "sin")->flush();
+    io(v, "cos")->sync_to_device();
+    io(v, "sin")->sync_to_device();
     // keys: the n patches in nblk blocks, the padding of the last hidden ([N / BC][QB][BC], the key row repeated)
-    *(int32_t *) io(v, "nblk")->vir = (n + BC - 1) / BC;
-    io(v, "nblk")->flush();
-    auto * km = (ggml_bf16_t *) io(v, "kmask")->vir;
+    *(int32_t *) io(v, "nblk")->map() = (n + BC - 1) / BC;
+    io(v, "nblk")->sync_to_device();
+    auto * km = (ggml_bf16_t *) io(v, "kmask")->map();
     axera_host_pool().run(N / BC, [&](int64_t b) {
         std::vector<ggml_bf16_t> row(BC);
         for (int c = 0; c < BC; ++c) {
@@ -317,7 +317,7 @@ void q3vl30_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tensor
             memcpy(km + ((size_t) b * QB + r) * BC, row.data(), BC * sizeof(ggml_bf16_t));
         }
     });
-    io(v, "kmask")->flush();
+    io(v, "kmask")->sync_to_device();
 }
 
 // mtmd opened the model: load the weights now (seconds of file reads and conversion), not inside the first image
@@ -386,7 +386,7 @@ ggml_status q3vl30_vit_full::compute(ggml_cgraph * g) {
         const int64_t W = raw->ne[0], HI = raw->ne[1];
         const int     PW = pemb.width();
         const bool    plain = frames == 1 && PW == CP;  // the pixels are the row
-        auto *        pxb = (ggml_bf16_t *) io(v, "px")->vir;
+        auto *        pxb = (ggml_bf16_t *) io(v, "px")->map();
         axera_host_pool().run(N, [&](int64_t i) {
             ggml_bf16_t * d = pxb + i * PW;
             if (i >= n) {
@@ -414,15 +414,15 @@ ggml_status q3vl30_vit_full::compute(ggml_cgraph * g) {
             pemb.row(p.data(), frames == 2 ? p.data() + CP : nullptr, p.data() + 2 * CP);
             ggml_fp32_to_bf16_row(p.data() + 2 * CP, d, PW);
         });
-        io(v, "px")->flush();
+        io(v, "px")->sync_to_device();
     }
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(kv.info->nInputSize), outs(kv.info->nOutputSize);
+    std::vector<axera_io_buffer> in(kv.info->nInputSize), outs(kv.info->nOutputSize);
     for (uint32_t i = 0; i < kv.info->nInputSize; ++i) {
-        const AX_ENGINE_IOMETA_T & m = kv.info->pInputs[i];
+        const axera_io_meta & m = kv.info->pInputs[i];
         in[i]                        = axera_io(io(v, m.pName), m.nSize);
     }
     for (uint32_t i = 0; i < kv.info->nOutputSize; ++i) {
-        const AX_ENGINE_IOMETA_T & m = kv.info->pOutputs[i];
+        const axera_io_meta & m = kv.info->pOutputs[i];
         outs[i]                      = axera_io(io(v, m.pName, true), m.nSize);
     }
     {
@@ -435,10 +435,10 @@ ggml_status q3vl30_vit_full::compute(ggml_cgraph * g) {
     GGML_ASSERT(OUTD == 4 * OUTM && "q3vl30 ViT kernel must carry the main plane and three deepstack planes");
     const size_t bytes = (size_t) (n / 4) * OUTD * sizeof(float);
     GGML_ASSERT(out->type == GGML_TYPE_F32 && out->ne[0] == OUTD && out->ne[1] == n / 4);
-    o->invalidate(o->vir, bytes);
-    memcpy(out->data, o->vir, bytes);
+    o->sync_from_device(o->map(), bytes);
+    memcpy(out->data, o->map(), bytes);
     if (ggml_backend_buffer_is_axera(out->buffer)) {
-        ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, bytes);
+        ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, bytes);
     }
     if (const char * dir = std::getenv("GGML_AXERA_Q3VL30_VIT_DUMP_DIR"); dir && *dir) {
         auto dump = [&](const char * name, bool output) {
@@ -446,7 +446,7 @@ ggml_status q3vl30_vit_full::compute(ggml_cgraph * g) {
             const size_t size = output ? bytes : kv.in_bytes(name);
             std::ofstream f(std::string(dir) + "/" + name + ".bin", std::ios::binary);
             GGML_ASSERT(f && "axera q3vl30_vit_full: cannot open VIT dump file");
-            f.write((const char *) c->vir, (std::streamsize) size);
+            f.write((const char *) c->map(), (std::streamsize) size);
             GGML_ASSERT(f && "axera q3vl30_vit_full: cannot write VIT dump file");
         };
         for (const char * name : { "px", "pos", "cos", "sin", "kmask", "nblk" }) {

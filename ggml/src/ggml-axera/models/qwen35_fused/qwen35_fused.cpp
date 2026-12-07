@@ -101,7 +101,7 @@ axera_cmm qwen35_fused::bank_fused(const std::map<std::string, ggml_tensor *> & 
     };
     for (int b = 0; b < (shared ? 1 : NB); ++b) {
         const int il  = 4 * b + phase;
-        uint8_t * dst = (uint8_t *) c->vir + (size_t) b * stride;
+        uint8_t * dst = (uint8_t *) c->map() + (size_t) b * stride;
         auto put = [&](const std::vector<float> & v, float mul = 1.0f) {
             if (v.size() * (d.dtype == 3 ? sizeof(float) : sizeof(ggml_bf16_t)) != bb) {
                 GGML_ABORT("axera qwen35_fused: bank %s: %zu values of dtype %d, kernel block wants %zu bytes\n",
@@ -307,7 +307,7 @@ axera_cmm qwen35_fused::bank_fused(const std::map<std::string, ggml_tensor *> & 
             }
         }
     }
-    c->flush();
+    c->sync_to_device();
     for (const ggml_tensor * w : read) {
         axera_drop_mapped(w);
     }
@@ -373,8 +373,8 @@ void qwen35_fused::init(const std::map<std::string, ggml_tensor *> & t, int L_, 
         // A partially filled page is masked by the decode kernel, but a NaN in
         // its untouched slots survives the additive mask (NaN + -3e38).  A
         // fresh CMM pool can hold such patterns, so start it at a finite zero.
-        memset(KVC[c]->vir, 0, KVC[c]->size);
-        KVC[c]->flush();
+        memset(KVC[c]->map(), 0, KVC[c]->size);
+        KVC[c]->sync_to_device();
     }
     KVSC.clear();
     ST = axera_cmm_alloc(st_b * (size_t) NB * 3);
@@ -384,8 +384,8 @@ void qwen35_fused::init(const std::map<std::string, ggml_tensor *> & t, int L_, 
     // A fresh CMM pool is not guaranteed to hold zero, and the recurrent state
     // update reads it before writing.  Start from a finite zero like the KV.
     for (const axera_cmm * p : { &ST, &CQ, &CK, &CV }) {
-        memset((*p)->vir, 0, (*p)->size);
-        (*p)->flush();
+        memset((*p)->map(), 0, (*p)->size);
+        (*p)->sync_to_device();
     }
     state_image_b = ST->size + CQ->size + CK->size + CV->size;
 
@@ -406,9 +406,9 @@ void qwen35_fused::init(const std::map<std::string, ggml_tensor *> & t, int L_, 
     // compiled table is always 256k long, while a smaller -c allocates only
     // the first kv_pages pages.
     for (int i = 0; i < n_indices; ++i) {
-        ((int32_t *) INDICES->vir)[i] = i < kv_pages ? i : 0;
+        ((int32_t *) INDICES->map())[i] = i < kv_pages ? i : 0;
     }
-    INDICES->flush();
+    INDICES->sync_to_device();
 
     A   = axera_cmm_alloc(H * sizeof(ggml_bf16_t));
     A2  = axera_cmm_alloc(H * sizeof(ggml_bf16_t));
@@ -431,7 +431,7 @@ void qwen35_fused::init(const std::map<std::string, ggml_tensor *> & t, int L_, 
         }
     }
 
-    auto state_io = [&](const std::string & n, int ci) -> AX_ENGINE_IO_BUFFER_T {
+    auto state_io = [&](const std::string & n, int ci) -> axera_io_buffer {
         const int ph = n[1] - '0';
         const size_t per = n.find("q_conv_state") != std::string::npos ? cq_b :
                            n.find("k_conv_state") != std::string::npos ? cq_b :
@@ -441,7 +441,7 @@ void qwen35_fused::init(const std::map<std::string, ggml_tensor *> & t, int L_, 
                               n.find("v_conv_state") != std::string::npos ? &CV : &ST;
         GGML_ASSERT(ph >= 0 && ph < 3);
         const size_t off = ((size_t) ph * NB + (size_t) ci * KB) * per;
-        return axera_io(p->get(), (char *) (*p)->vir + off, per * (size_t) KB);
+        return axera_io(p->get(), (char *) (*p)->map() + off, per * (size_t) KB);
     };
     auto bind = [&](const kernel & k, std::vector<call> & calls, bool decode) {
         calls.assign(NC, {});
@@ -482,7 +482,7 @@ void qwen35_fused::init(const std::map<std::string, ggml_tensor *> & t, int L_, 
                     const bool shared = n == "b3_attn_cos_sin_cache";
                     const size_t off  = shared ? 0 : (size_t) ci * d.bytes;
                     GGML_ASSERT(it->second->size >= off + d.bytes);
-                    c.in.push_back(axera_io(it->second.get(), (char *) it->second->vir + off, d.bytes));
+                    c.in.push_back(axera_io(it->second.get(), (char *) it->second->map() + off, d.bytes));
                 }
             }
             for (const auto & d : k.desc->out) {
@@ -529,7 +529,7 @@ void qwen35_fused::init(const std::map<std::string, ggml_tensor *> & t, int L_, 
     for (int k = 0; k < 4; ++k) {
         where[k].assign(ng, {});
         for (int g = 0; g < ng; ++g) {
-            where[k][g] = { pool(k).get(), (char *) pool(k)->vir + g * part(k) };
+            where[k][g] = { pool(k).get(), (char *) pool(k)->map() + g * part(k) };
         }
     }
     cur_set       = -1;
@@ -580,26 +580,26 @@ bool qwen35_fused::seq_run_decode(int64_t c, const uint16_t * x, const int32_t *
     GGML_ASSERT(batch_row == 0);
     // the upstream decode kernel takes the token's three M-RoPE positions, a one-page table and the cell in its
     // page; the recurrent and conv states are updated in place.
-    memcpy(DIN->vir, x, H * sizeof(ggml_bf16_t));
-    DIN->flush(DIN->vir, H * sizeof(ggml_bf16_t));
-    int32_t * pp = (int32_t *) pfs[0].POS->vir;
+    memcpy(DIN->map(), x, H * sizeof(ggml_bf16_t));
+    DIN->sync_to_device(DIN->map(), H * sizeof(ggml_bf16_t));
+    int32_t * pp = (int32_t *) pfs[0].POS->map();
     for (int s = 0; s < 3; ++s) {
         pp[s] = p4 ? p4[s] : s < 2 ? (int32_t) c : 0;
     }
-    pfs[0].POS->flush(pfs[0].POS->vir, 3 * sizeof(int32_t));
+    pfs[0].POS->sync_to_device(pfs[0].POS->map(), 3 * sizeof(int32_t));
     // The upstream metadata kernel: history pages are ceil(c/PG) complete
     // pages and the tail length is the last of them. At c == 0 there is no
     // history page at all, so the decode kernel never touches the pool's
     // untouched rows (masking them is not enough when they hold NaNs).
     const int hp         = (int) ((c + PG - 1) / PG);
     const int tail       = c == 0 ? 0 : (int) (c - (int64_t) (hp - 1) * PG);
-    ((int32_t *) INDPTR->vir)[0] = 0;
-    ((int32_t *) INDPTR->vir)[1] = hp;
-    ((int32_t *) LASTLEN->vir)[0] = tail;
-    ((int32_t *) CLOC->vir)[0]    = (int32_t) (c / PG);
-    ((int32_t *) CLOC->vir)[1]    = (int32_t) (c % PG);
+    ((int32_t *) INDPTR->map())[0] = 0;
+    ((int32_t *) INDPTR->map())[1] = hp;
+    ((int32_t *) LASTLEN->map())[0] = tail;
+    ((int32_t *) CLOC->map())[0]    = (int32_t) (c / PG);
+    ((int32_t *) CLOC->map())[1]    = (int32_t) (c % PG);
     for (const axera_cmm * b : { &INDPTR, &LASTLEN, &CLOC }) {
-        (*b)->flush();
+        (*b)->sync_to_device();
     }
     auto run_dec = [&]() -> const axera_cmm & {
         axera_timer tl("layers (decode)");
@@ -610,8 +610,8 @@ bool qwen35_fused::seq_run_decode(int64_t c, const uint16_t * x, const int32_t *
         return *dec_out;
     };
     const axera_cmm * res = &run_dec();
-    (*res)->invalidate((*res)->vir, H * sizeof(ggml_bf16_t));
-    ggml_bf16_to_fp32_row((const ggml_bf16_t *) (*res)->vir, out_h, H);
+    (*res)->sync_from_device((*res)->map(), H * sizeof(ggml_bf16_t));
+    ggml_bf16_to_fp32_row((const ggml_bf16_t *) (*res)->map(), out_h, H);
     return true;
 }
 

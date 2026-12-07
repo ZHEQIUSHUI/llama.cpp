@@ -243,7 +243,7 @@ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml
                 }
                 const bool kvio = n == "b3_kv" || ki >= 0;
                 GGML_ASSERT((*b)->size >= off + (kvio ? kv_alloc : n == "b3_attn_kv_scale" ? kvs_alloc : d.bytes));
-                c.in.push_back(axera_io(b->get(), (char *) (*b)->vir + off, d.bytes));
+                c.in.push_back(axera_io(b->get(), (char *) (*b)->map() + off, d.bytes));
             }
             c.out.push_back(axera_io(p.OUT[c_i & 1], k.desc->out[0].bytes));
         }
@@ -256,7 +256,7 @@ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml
     bind_prefill(3, "prefill80");
     bind_prefill(4, "prefill64");
 
-    std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> live;
+    std::vector<const std::vector<axera_io_buffer> *> live;
     for (auto & c : dec) {
         live.push_back(&c.in);
     }

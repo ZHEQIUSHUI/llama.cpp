@@ -121,14 +121,14 @@ struct gdn_state {
     // the pools: npool KV pools of kl layers (kv_alloc / kvs_alloc set), the recurrent pools of ng layers (the
     // part sizes set); a decode / verify IO's binding there (name kv<j> / kvs<j> / st / cq / ck / cv<j>, layer il)
     void                  alloc_pools(int npool, int kl_, int ng);
-    AX_ENGINE_IO_BUFFER_T pool_io(const std::string & n, int il) const;
+    axera_io_buffer pool_io(const std::string & n, int il) const;
     // the decode group's one-row inputs (A, COS, SIN, CS, PN, MASK; ROT from its cs) / the prefill pages' shared ones
     void alloc_decode_io(const kernel & dk, int64_t context);
     void alloc_page_inputs(const kernel & pk);
 
     // dec / ver bound (A, CS, PN, MASK allocated, banks filled, the pools and ord set): the groups' packs and banks,
     // their KV / state IO (pool_io(name, layer)), where[] at the pools, the snapshots and the state outputs
-    using gdn_pool_io = std::function<AX_ENGINE_IO_BUFFER_T(const std::string & name, int il)>;
+    using gdn_pool_io = std::function<axera_io_buffer(const std::string & name, int il)>;
     void bind_decode(const char * who, const manifest & man, params & prm, const std::map<std::string, ggml_tensor *> & t,
                      int L, int H, int ng, const std::vector<int> & ord, const gdn_pool_io & pool_io);
     // one row x [H] bf16 at cell c through the decode groups (the rope / mask from the graph's views): its hidden

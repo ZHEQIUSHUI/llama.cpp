@@ -13,14 +13,14 @@ static void ggml_backend_axera_buffer_free_buffer(ggml_backend_buffer_t buffer) 
 }
 
 static void * ggml_backend_axera_buffer_get_base(ggml_backend_buffer_t buffer) {
-    return ((ggml_backend_axera_buffer_context *) buffer->context)->vir;
+    return ((ggml_backend_axera_buffer_context *) buffer->context)->map();
 }
 
 static void ggml_backend_axera_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value,
                                                     size_t offset, size_t size) {
     auto * ctx = (ggml_backend_axera_buffer_context *) buffer->context;
     memset((char *) tensor->data + offset, value, size);
-    ctx->flush((char *) tensor->data + offset, size);
+    ctx->sync_to_device((char *) tensor->data + offset, size);
 }
 
 static void ggml_backend_axera_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
@@ -28,7 +28,7 @@ static void ggml_backend_axera_buffer_set_tensor(ggml_backend_buffer_t buffer, g
     auto * ctx = (ggml_backend_axera_buffer_context *) buffer->context;
     ctx->clean_n = 0;
     memcpy((char *) tensor->data + offset, data, size);
-    ctx->flush((char *) tensor->data + offset, size);
+    ctx->sync_to_device((char *) tensor->data + offset, size);
 }
 
 static void ggml_backend_axera_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
@@ -41,8 +41,12 @@ static void ggml_backend_axera_buffer_get_tensor(ggml_backend_buffer_t buffer, c
     axera_timer tm("get_tensor");
     if (!(ctx->clean_epoch == axera_graph_epoch && p >= (const char *) ctx->clean_p &&
           p + size <= (const char *) ctx->clean_p + ctx->clean_n)) {
-        ctx->flush(p, size);
-        ctx->invalidate(p, size);
+        // Native CMM is shared memory: keep the old write-back-then-drop ordering.  A copy backend's shadow is not
+        // the device state, so an H2D here would put stale host bytes over an NPU result; only D2H applies.
+        if (!axera::rt::copy_backend()) {
+            ctx->sync_to_device(p, size);
+        }
+        ctx->sync_from_device(p, size);
     }
     if (size < (512u << 10)) {
         memcpy(data, p, size);
@@ -61,7 +65,7 @@ static bool ggml_backend_axera_buffer_cpy_tensor(ggml_backend_buffer_t buffer, c
     if (ggml_backend_buffer_is_host(src->buffer)) {
         auto * ctx = (ggml_backend_axera_buffer_context *) buffer->context;
         memcpy(dst->data, src->data, ggml_nbytes(src));
-        ctx->flush(dst->data, ggml_nbytes(src));
+        ctx->sync_to_device(dst->data, ggml_nbytes(src));
         return true;
     }
     return false;
@@ -69,8 +73,8 @@ static bool ggml_backend_axera_buffer_cpy_tensor(ggml_backend_buffer_t buffer, c
 
 static void ggml_backend_axera_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = (ggml_backend_axera_buffer_context *) buffer->context;
-    memset(ctx->vir, value, ctx->size);
-    ctx->flush(ctx->vir, ctx->size);
+    memset(ctx->map(), value, ctx->size);
+    ctx->sync_to_device(ctx->map(), ctx->size);
 }
 
 static const struct ggml_backend_buffer_i ggml_backend_axera_buffer_i = {
@@ -178,13 +182,12 @@ static const char * ggml_backend_axera_buffer_type_get_name(ggml_backend_buffer_
 static ggml_backend_buffer_t ggml_backend_axera_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     auto * ctx = new ggml_backend_axera_buffer_context;
     ctx->size  = std::max<size_t>(size, AXERA_ALIGNMENT);
-    if (AX_SYS_MemAllocCached(&ctx->phy, &ctx->vir, (AX_U32) ctx->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml") != 0) {
-        GGML_LOG_ERROR("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
-        ctx->vir = nullptr;
+    if (!axera::rt::alloc(&ctx->mem, ctx->size, AXERA_ALIGNMENT, true, "ggml")) {
+        GGML_LOG_ERROR("%s: failed to allocate %zu bytes of device memory\n", __func__, size);
         delete ctx;
         return nullptr;
     }
-    axera_mem_trace("alloc", "ggml", ctx->phy, ctx->size);
+    axera_mem_trace("alloc", "ggml", ctx->mem.phy, ctx->size);
     return ggml_backend_buffer_init(buft, ggml_backend_axera_buffer_i, ctx, size);
 }
 

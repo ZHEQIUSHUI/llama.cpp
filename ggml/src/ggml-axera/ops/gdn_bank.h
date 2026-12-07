@@ -30,7 +30,7 @@ struct mx_weight {
     void row(int64_t r, bool scales, uint8_t * dst) const {
         const size_t code = fp8 ? K : K / 2;
         if (q) {
-            memcpy(dst, scales ? (const uint8_t *) s->vir + r * (K / 32) : (const uint8_t *) q->vir + r * code,
+            memcpy(dst, scales ? (const uint8_t *) s->map() + r * (K / 32) : (const uint8_t *) q->map() + r * code,
                    scales ? K / 32 : code);
             return;
         }

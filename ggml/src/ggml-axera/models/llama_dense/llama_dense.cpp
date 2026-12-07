@@ -137,7 +137,7 @@ axera_cmm llama_dense::bank(const std::map<std::string, ggml_tensor *> & t, cons
     for (int b = 0; b < nb; ++b) {
         axera_mapped_drop_guard drop(read, !keep_pages);
         const int il  = b;
-        uint8_t * dst = (uint8_t *) c->vir + (size_t) b * bb;
+        uint8_t * dst = (uint8_t *) c->map() + (size_t) b * bb;
         auto      put = [&](const std::vector<float> & v, float scale = 1.0f) {
             GGML_ASSERT(v.size() * (d.dtype == 3 ? sizeof(float) : sizeof(ggml_bf16_t)) == bb);
             for (size_t i = 0; i < v.size(); ++i) {
@@ -189,7 +189,7 @@ axera_cmm llama_dense::bank(const std::map<std::string, ggml_tensor *> & t, cons
             const int64_t P = d.shape[1], R = d.shape[2];
             GGML_ASSERT(d.dtype == 3 && (size_t) R == rp.inv_freq.size());
             if (b > 0) {  // the same table in every block: block 0's, copied
-                memcpy(dst, c->vir, bb);
+                memcpy(dst, c->map(), bb);
             } else {  // (a 262144-position table is 8 M cos or sin: one row per pool item, not one thread for all)
                 const bool co = n == "cos";
                 GGML_ASSERT((size_t) (P * R) * sizeof(float) == bb);
@@ -236,7 +236,7 @@ axera_cmm llama_dense::bank(const std::map<std::string, ggml_tensor *> & t, cons
             }
         }
     }
-    c->flush();
+    c->sync_to_device();
     if (keep_pages) {
         for (const ggml_tensor * w : read) {
             axera_drop_mapped(w);
@@ -298,9 +298,9 @@ void llama_dense::init(const std::map<std::string, ggml_tensor *> & t, const ggm
     DPOS    = axera_cmm_alloc(sizeof(int32_t));
     GGML_ASSERT(pk.in_bytes("indices") == (size_t) NBLK * sizeof(int32_t));
     for (int i = 0; i < NBLK; ++i) {
-        ((int32_t *) INDICES->vir)[i] = i;
+        ((int32_t *) INDICES->map())[i] = i;
     }
-    INDICES->flush();
+    INDICES->sync_to_device();
 
     const rope rp(rope_node, names.find("inp_pos"), 1);
     GGML_ASSERT(rp.ROT == 128 && rp.inv_freq.size() == 64 && !rp.mrope && rp.freq_scale == 1.0f);
@@ -406,17 +406,17 @@ void llama_dense::prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32_
     for (int r0 = 0; r0 < n; r0 += PG) {
         const int     v    = std::min(PG, n - r0);
         const int64_t cell = c0 + r0;
-        memcpy(PX->vir, x + (size_t) r0 * H, (size_t) v * H * sizeof(ggml_bf16_t));
-        memset((ggml_bf16_t *) PX->vir + (size_t) v * H, 0, (size_t) (PG - v) * H * sizeof(ggml_bf16_t));
-        PX->flush();
-        auto * pp = (int32_t *) POS->vir;
+        memcpy(PX->map(), x + (size_t) r0 * H, (size_t) v * H * sizeof(ggml_bf16_t));
+        memset((ggml_bf16_t *) PX->map() + (size_t) v * H, 0, (size_t) (PG - v) * H * sizeof(ggml_bf16_t));
+        PX->sync_to_device();
+        auto * pp = (int32_t *) POS->map();
         for (int r = 0; r < PG; ++r) {
             pp[r] = r < v ? p4[(size_t) (r0 + r) * 4] : 0;
         }
-        POS->flush();
+        POS->sync_to_device();
         paging(cell, cell);
-        *(int32_t *) VALID->vir = v;
-        VALID->flush();
+        *(int32_t *) VALID->map() = v;
+        VALID->sync_to_device();
         std::vector<std::pair<int, int32_t>> page_rows;
         if (pre_head && logits) {
             for (size_t j = 0; j < rows.size(); ++j) {
@@ -425,14 +425,14 @@ void llama_dense::prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32_
                     page_rows.push_back({ (int) j, (int32_t) (a - r0) });
                 }
             }
-            *(int32_t *) head.mgh->vir = page_rows.empty() ? 0 : 1;
-            *(int32_t *) head.mgt->vir = (int32_t) page_rows.size();
+            *(int32_t *) head.mgh->map() = page_rows.empty() ? 0 : 1;
+            *(int32_t *) head.mgt->map() = (int32_t) page_rows.size();
             for (size_t j = 0; j < page_rows.size(); ++j) {
-                ((int32_t *) head.mpr->vir)[j] = page_rows[j].second;
+                ((int32_t *) head.mpr->map())[j] = page_rows[j].second;
             }
-            head.mgh->flush(head.mgh->vir, sizeof(int32_t));
-            head.mgt->flush(head.mgt->vir, sizeof(int32_t));
-            head.mpr->flush(head.mpr->vir, page_rows.size() * sizeof(int32_t));
+            head.mgh->sync_to_device(head.mgh->map(), sizeof(int32_t));
+            head.mgt->sync_to_device(head.mgt->map(), sizeof(int32_t));
+            head.mpr->sync_to_device(head.mpr->map(), page_rows.size() * sizeof(int32_t));
         }
         {
             axera_timer tl("prefill (page)");
@@ -440,10 +440,10 @@ void llama_dense::prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32_
         }
         if (!page_rows.empty()) {
             const int64_t N = logits->ne[0];
-            head.mvl->invalidate(head.mvl->vir, (size_t) page_rows.size() * N * sizeof(float));
+            head.mvl->sync_from_device(head.mvl->map(), (size_t) page_rows.size() * N * sizeof(float));
             for (size_t j = 0; j < page_rows.size(); ++j) {
                 memcpy((char *) logits->data + (size_t) page_rows[j].first * logits->nb[1],
-                       (const char *) head.mvl->vir + j * N * sizeof(float), (size_t) N * sizeof(float));
+                       (const char *) head.mvl->map() + j * N * sizeof(float), (size_t) N * sizeof(float));
             }
             if (ggml_backend_buffer_is_axera(logits->buffer)) {
                 auto * dctx       = (ggml_backend_axera_buffer_context *) logits->buffer->context;
@@ -452,10 +452,10 @@ void llama_dense::prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32_
                 dctx->clean_epoch = axera_graph_epoch;
             }
         }
-        POUT->invalidate(POUT->vir, (size_t) v * H * sizeof(ggml_bf16_t));
+        POUT->sync_from_device(POUT->map(), (size_t) v * H * sizeof(ggml_bf16_t));
         axera_host_pool().run(v - std::max(0, out0 - r0), [&](int64_t i) {
             const int r = std::max(0, out0 - r0) + (int) i;
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) POUT->vir + (size_t) r * H,
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) POUT->map() + (size_t) r * H,
                                   h.data() + (size_t) (r0 + r - out0) * H, H);
         });
     }
@@ -463,23 +463,23 @@ void llama_dense::prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32_
 
 void llama_dense::decode(int64_t c, int t, const ggml_bf16_t * x, float * h) {
     (void) t;
-        memcpy(DX->vir, x, H * sizeof(ggml_bf16_t));
-    DX->flush(DX->vir, H * sizeof(ggml_bf16_t));
-    *(int32_t *) DPOS->vir = (int32_t) c;
-    DPOS->flush();
+        memcpy(DX->map(), x, H * sizeof(ggml_bf16_t));
+    DX->sync_to_device(DX->map(), H * sizeof(ggml_bf16_t));
+    *(int32_t *) DPOS->map() = (int32_t) c;
+    DPOS->sync_to_device();
     paging(c, c);
     if (dec_head) {
-        *(int32_t *) head.mgh->vir = 1;
-        *(int32_t *) head.mgt->vir = head.merged_topk() ? 1 : 0;
-        head.mgh->flush(head.mgh->vir, sizeof(int32_t));
-        head.mgt->flush(head.mgt->vir, sizeof(int32_t));
+        *(int32_t *) head.mgh->map() = 1;
+        *(int32_t *) head.mgt->map() = head.merged_topk() ? 1 : 0;
+        head.mgh->sync_to_device(head.mgh->map(), sizeof(int32_t));
+        head.mgt->sync_to_device(head.mgt->map(), sizeof(int32_t));
     }
     {
         axera_timer tl("layers (decode)");
         dec.k->run(dec.in, dec.out, "decode");
     }
-    DOUT->invalidate(DOUT->vir, H * sizeof(ggml_bf16_t));
-    ggml_bf16_to_fp32_row((const ggml_bf16_t *) DOUT->vir, h, H);
+    DOUT->sync_from_device(DOUT->map(), H * sizeof(ggml_bf16_t));
+    ggml_bf16_to_fp32_row((const ggml_bf16_t *) DOUT->map(), h, H);
 }
 
 ggml_status llama_dense::compute(ggml_cgraph * g) {

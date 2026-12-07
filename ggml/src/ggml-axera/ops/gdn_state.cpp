@@ -15,7 +15,7 @@ namespace axera {
 char * gdn_state::snap_row(int set, size_t g, int kind, int row) const {
     const int         per = G / 4 * 3;  // delta-net layers per group
     const axera_cmm & sn  = snaps[set][group_of(g)][kind];
-    return (char *) sn->vir + ((size_t) row * per + local_of(g)) * part(kind);
+    return (char *) sn->map() + ((size_t) row * per + local_of(g)) * part(kind);
 }
 
 void gdn_state::bind_state() {
@@ -32,12 +32,12 @@ void gdn_state::state_home() {
     axera_timer tl("state home");
     for (int k = 0; k < 4; ++k) {
         for (size_t g = 0; g < where[k].size(); ++g) {
-            char * dst = (char *) pool(k)->vir + g * part(k);
-            where[k][g].b->invalidate(where[k][g].p, part(k));
+            char * dst = (char *) pool(k)->map() + g * part(k);
+            where[k][g].b->sync_from_device(where[k][g].p, part(k));
             memcpy(dst, where[k][g].p, part(k));
             where[k][g] = { pool(k).get(), dst };
         }
-        pool(k)->flush();
+        pool(k)->sync_to_device();
     }
     cur_set    = -1;
     state_zero = false;
@@ -60,14 +60,14 @@ void gdn_state::state_save(uint8_t * dst) {
     size_t      o = 0;
     if (cur_set < 0) {  // the pools: one contiguous copy per kind
         for (const axera_cmm * p : { &ST, &CQ, &CK, &CV }) {
-            (*p)->invalidate((*p)->vir, (*p)->size);
-            memcpy(dst + o, (*p)->vir, (*p)->size);
+            (*p)->sync_from_device((*p)->map(), (*p)->size);
+            memcpy(dst + o, (*p)->map(), (*p)->size);
             o += (*p)->size;
         }
     } else {  // a verification snapshot: its rows are not contiguous in the pools' order
         for (int k = 0; k < 4; ++k) {
             for (const place & w : where[k]) {
-                w.b->invalidate(w.p, part(k));
+                w.b->sync_from_device(w.p, part(k));
                 memcpy(dst + o, w.p, part(k));
                 o += part(k);
             }
@@ -85,16 +85,16 @@ bool gdn_state::state_load(const uint8_t * src) {
         if (!state_zero || had_snapshot) {
             axera_timer tz("state zero");
             for (const axera_cmm * p : { &ST, &CQ, &CK, &CV }) {
-                memset((*p)->vir, 0, (*p)->size);
-                (*p)->flush();
+                memset((*p)->map(), 0, (*p)->size);
+                (*p)->sync_to_device();
             }
         }
         state_zero = true;
     } else {
         size_t o = 0;
         for (const axera_cmm * p : { &ST, &CQ, &CK, &CV }) {
-            memcpy((*p)->vir, src + o, (*p)->size);
-            (*p)->flush();
+            memcpy((*p)->map(), src + o, (*p)->size);
+            (*p)->sync_to_device();
             o += (*p)->size;
         }
         GGML_ASSERT(o == state_image_b);
@@ -102,7 +102,7 @@ bool gdn_state::state_load(const uint8_t * src) {
     }
     for (int k = 0; k < 4; ++k) {
         for (size_t g = 0; g < where[k].size(); ++g) {
-            where[k][g] = { pool(k).get(), (char *) pool(k)->vir + g * part(k) };
+            where[k][g] = { pool(k).get(), (char *) pool(k)->map() + g * part(k) };
         }
     }
     cur_set = -1;
@@ -122,7 +122,7 @@ void gdn_state::verify_peek(int k, uint8_t * dst) const {
         for (size_t g = 0; g < where[kind].size(); ++g) {
             const axera_cmm & sn = snaps[ver_set][group_of(g)][kind];
             char *            p  = snap_row(ver_set, g, kind, k - 1);
-            sn->invalidate(p, part(kind));
+            sn->sync_from_device(p, part(kind));
             memcpy(dst + o, p, part(kind));
             o += part(kind);
         }
@@ -162,19 +162,19 @@ void gdn_state::alloc_pools(int npool, int kl_, int ng) {
     GGML_ASSERT(state_image_b == st_b * ng + 2 * cq_b * ng + cv_b * ng);
 }
 
-AX_ENGINE_IO_BUFFER_T gdn_state::pool_io(const std::string & n, int il) const {
+axera_io_buffer gdn_state::pool_io(const std::string & n, int il) const {
     if (n.rfind("kvs", 0) == 0) {
         const int a = ord[il];
         GGML_ASSERT(kvs_b);
-        return axera_io(KVSC[a / kl].get(), (char *) KVSC[a / kl]->vir + (size_t) (a % kl) * kvs_b, (uint32_t) kvs_b);
+        return axera_io(KVSC[a / kl].get(), (char *) KVSC[a / kl]->map() + (size_t) (a % kl) * kvs_b, (uint32_t) kvs_b);
     }
     if (n.rfind("kv", 0) == 0) {
         const int a = ord[il];
-        return axera_io(KVC[a / kl].get(), (char *) KVC[a / kl]->vir + (size_t) (a % kl) * kv_b, (uint32_t) kv_b);
+        return axera_io(KVC[a / kl].get(), (char *) KVC[a / kl]->map() + (size_t) (a % kl) * kv_b, (uint32_t) kv_b);
     }
     const axera_cmm & p = n[0] == 's' ? ST : n[1] == 'q' ? CQ : n[1] == 'k' ? CK : CV;
     const size_t      b = n[0] == 's' ? st_b : n[1] == 'v' ? cv_b : cq_b;
-    return axera_io(p.get(), (char *) p->vir + ord[il] * b, (uint32_t) b);
+    return axera_io(p.get(), (char *) p->map() + ord[il] * b, (uint32_t) b);
 }
 
 // decode: x / out A, cs = cos | sin, pn = cell | blocks | the K row of the cell (page * 2 * 256 + offset)
@@ -198,9 +198,9 @@ void gdn_state::alloc_page_inputs(const kernel & pk) {
     VALID   = axera_cmm_alloc(sizeof(int32_t));
     GGML_ASSERT(pk.in_bytes("indices") == (size_t) NBLK * sizeof(int32_t));
     for (int i = 0; i < NBLK; ++i) {
-        ((int32_t *) INDICES->vir)[i] = i;
+        ((int32_t *) INDICES->map())[i] = i;
     }
-    INDICES->flush();
+    INDICES->sync_to_device();
 }
 
 void gdn_state::bind_decode(const char * who, const manifest & man, params & prm,
@@ -208,14 +208,14 @@ void gdn_state::bind_decode(const char * who, const manifest & man, params & prm
                             const std::vector<int> & ord, const gdn_pool_io & pool_io) {
     const kernel & dk  = man.get("decode.group");
     const uint32_t csb = dk.in_bytes("cs");
-    auto bank_io = [&](const kernel & k, const io_desc & d, int gi) -> AX_ENGINE_IO_BUFFER_T {
+    auto bank_io = [&](const kernel & k, const io_desc & d, int gi) -> axera_io_buffer {
         auto it = banks.find(d.name.substr(2));
         if (d.name.rfind("k_", 0) != 0 || it == banks.end()) {
             GGML_ABORT("axera %s: %s: unexpected input %s\n", who, k.desc->role.c_str(), d.name.c_str());
         }
         const size_t bb = it->second->size / (L / 4);  // a block's bytes
         GGML_ASSERT(d.bytes == (size_t) (G / 4) * bb);
-        return axera_io(it->second.get(), (char *) it->second->vir + (size_t) gi * d.bytes, d.bytes);
+        return axera_io(it->second.get(), (char *) it->second->map() + (size_t) gi * d.bytes, d.bytes);
     };
     dec.assign(L / G, {});
     for (int gi = 0; gi < L / G; ++gi) {
@@ -233,7 +233,7 @@ void gdn_state::bind_decode(const char * who, const manifest & man, params & prm
             if (d.name == "head" || d.name == "topk_on" || d.name == "norm_w" || d.name == "w_lm" ||
                 d.name == "s_lm" || d.name == "bias" || d.name == "mul_pos" || d.name == "mul_neg" ||
                 d.name == "temp") {  // a merged head's: bind_head_calls
-                c.in.push_back(AX_ENGINE_IO_BUFFER_T{});
+                c.in.push_back(axera_io_buffer{});
                 continue;
             }
             const axera_cmm * b = d.name == "x" ? &A : d.name == "cs" ? &CS : d.name == "pn" ? &PN : d.name == "mask" ? &MASK : nullptr;
@@ -245,14 +245,14 @@ void gdn_state::bind_decode(const char * who, const manifest & man, params & prm
         for (const auto & d : dk.desc->out) {
             if (d.name == "logits" || d.name == "ids" || d.name == "top_logits" || d.name == "values" ||
                 d.name == "kids" || d.name == "vmax" || d.name == "sumexp") {  // a merged head's: bind_head_calls
-                c.out.push_back(AX_ENGINE_IO_BUFFER_T{});
+                c.out.push_back(axera_io_buffer{});
                 continue;
             }
             c.out.push_back(d.name == "out" ? axera_io(A, d.bytes) : pool_io(d.name, gi * G + atoi(d.name.c_str() + strspn(d.name.c_str(), "abcdefghijklmnopqrstuvwxyz"))));
         }
         // this group's converted parameters, read only through its packs now: freed before the next group's
         // (the load's peak: the packs so far and one group's conversions, not every layer's)
-        std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> live;
+        std::vector<const std::vector<axera_io_buffer> *> live;
         for (int gj = 0; gj <= gi; ++gj) {
             live.push_back(&dec[gj].in);
         }
@@ -261,7 +261,7 @@ void gdn_state::bind_decode(const char * who, const manifest & man, params & prm
     for (int k = 0; k < 4; ++k) {  // the current state: the pools
         where[k].assign(ng, {});
         for (int g = 0; g < ng; ++g) {
-            where[k][g] = { pool(k).get(), (char *) pool(k)->vir + g * part(k) };
+            where[k][g] = { pool(k).get(), (char *) pool(k)->map() + g * part(k) };
         }
     }
     cur_set = -1;
@@ -342,22 +342,22 @@ void gdn_state::bind_decode(const char * who, const manifest & man, params & prm
 }
 
 void gdn_state::decode(int64_t c, const uint16_t * x, float * h, const gdn_each & each) {
-    memcpy(A->vir, x, H * sizeof(ggml_bf16_t));
-    A->flush(A->vir, H * sizeof(ggml_bf16_t));
+    memcpy(A->map(), x, H * sizeof(ggml_bf16_t));
+    A->sync_to_device(A->map(), H * sizeof(ggml_bf16_t));
     batch_rope->rows(0, 1, COS.get(), SIN.get());
-    const int nblk = batch_kv->mask_row(0, (ggml_bf16_t *) MASK->vir);
+    const int nblk = batch_kv->mask_row(0, (ggml_bf16_t *) MASK->map());
     GGML_ASSERT(nblk > 0 && nblk <= NBLK);
-    MASK->flush(MASK->vir, (size_t) nblk * PG * sizeof(ggml_bf16_t));
+    MASK->sync_to_device(MASK->map(), (size_t) nblk * PG * sizeof(ggml_bf16_t));
     const size_t half = (ROT / 2) * sizeof(ggml_bf16_t);
-    memcpy(CS->vir, COS->vir, half);
-    memcpy((char *) CS->vir + half, SIN->vir, half);
-    CS->flush();
-    int32_t * pn = (int32_t *) PN->vir;
+    memcpy(CS->map(), COS->map(), half);
+    memcpy((char *) CS->map() + half, SIN->map(), half);
+    CS->sync_to_device();
+    int32_t * pn = (int32_t *) PN->map();
     pn[0] = (int32_t) c;
     pn[1] = nblk;
     pn[2] = (int32_t) ((c / PG) * 2 * PG + c % PG);
     GGML_ASSERT(pn[2] >= 0 && pn[2] < kv_pages * 2 * PG);
-    PN->flush();
+    PN->sync_to_device();
     {
         axera_timer tl("layers (decode)");
         if (each) {
@@ -374,32 +374,32 @@ void gdn_state::decode(int64_t c, const uint16_t * x, float * h, const gdn_each 
         }
     }
     state_zero = false;
-    A->invalidate(A->vir, H * sizeof(ggml_bf16_t));
-    ggml_bf16_to_fp32_row((const ggml_bf16_t *) A->vir, h, H);
+    A->sync_from_device(A->map(), H * sizeof(ggml_bf16_t));
+    ggml_bf16_to_fp32_row((const ggml_bf16_t *) A->map(), h, H);
 }
 
 ggml_status gdn_state::verify(int64_t c0, int row0, int T, const ggml_bf16_t * xb, float * h, int64_t context) {
     GGML_ASSERT(batch_kv && batch_rope && T >= 1 && T <= ver_rows);
-    memset(VX->vir, 0, VX->size);
-    memcpy(VX->vir, xb, (size_t) T * H * sizeof(ggml_bf16_t));
-    VX->flush();
+    memset(VX->map(), 0, VX->size);
+    memcpy(VX->map(), xb, (size_t) T * H * sizeof(ggml_bf16_t));
+    VX->sync_to_device();
     const size_t half = (ROT / 2) * sizeof(ggml_bf16_t);
-    auto *       cs   = (char *) VCS->vir;
-    auto *       pn   = (int32_t *) VPN->vir;
+    auto *       cs   = (char *) VCS->map();
+    auto *       pn   = (int32_t *) VPN->map();
     for (int r = 0; r < 4; ++r) {
         const int     rr = std::min(r, T - 1);
         const int64_t c  = c0 + r;
         batch_rope->rows(row0 + rr, 1, COS.get(), SIN.get());
-        memcpy(cs + r * 2 * half, COS->vir, half);
-        memcpy(cs + r * 2 * half + half, SIN->vir, half);
-        const int nblk = batch_kv->mask_row(row0 + rr, (ggml_bf16_t *) VMASK->vir + (size_t) r * context);
+        memcpy(cs + r * 2 * half, COS->map(), half);
+        memcpy(cs + r * 2 * half + half, SIN->map(), half);
+        const int nblk = batch_kv->mask_row(row0 + rr, (ggml_bf16_t *) VMASK->map() + (size_t) r * context);
         pn[3 * r]      = (int32_t) c;
         pn[3 * r + 1]  = std::max(nblk, (int) (c / PG + 1));
         pn[3 * r + 2]  = (int32_t) ((c / PG) * 2 * PG + c % PG);
     }
-    *(int32_t *) VNT->vir = T;
+    *(int32_t *) VNT->map() = T;
     for (const axera_cmm * b : { &VCS, &VPN, &VMASK, &VNT }) {
-        (*b)->flush();
+        (*b)->sync_to_device();
     }
     const int set = cur_set == 0 ? 1 : 0;
     static const char * SN[4] = { "ssnap", "cqsnap", "cksnap", "cvsnap" };
@@ -415,9 +415,9 @@ ggml_status gdn_state::verify(int64_t c0, int row0, int T, const ggml_bf16_t * x
         }
         nb.wait();
     }
-    VX->invalidate(VX->vir, (size_t) T * H * sizeof(ggml_bf16_t));
+    VX->sync_from_device(VX->map(), (size_t) T * H * sizeof(ggml_bf16_t));
     for (int r = 0; r < T; ++r) {
-        ggml_bf16_to_fp32_row((const ggml_bf16_t *) VX->vir + (size_t) r * H, h + (size_t) (row0 + r) * H, H);
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *) VX->map() + (size_t) r * H, h + (size_t) (row0 + r) * H, H);
     }
     state_at(set, T - 1);
     ver_set = set;
@@ -482,7 +482,7 @@ ggml_status gdn_state::feed(const graph_names & names, int64_t context, const gg
             }
         });
         if (ggml_backend_buffer_is_axera(hn->buffer)) {
-            ((ggml_backend_axera_buffer_context *) hn->buffer->context)->flush(hn->data, ggml_nbytes(hn));
+            ((ggml_backend_axera_buffer_context *) hn->buffer->context)->sync_to_device(hn->data, ggml_nbytes(hn));
         }
     }
     return GGML_STATUS_SUCCESS;
@@ -507,14 +507,14 @@ void gdn_state::prefill_pages(int64_t c0, int n, const ggml_bf16_t * x, const in
             }
         }
         GGML_ASSERT(P && v <= P->rows);
-        memcpy(P->X->vir, x + (size_t) r0 * H, (size_t) v * H * sizeof(ggml_bf16_t));
-        memset((ggml_bf16_t *) P->X->vir + (size_t) v * H, 0, (size_t) (P->rows - v) * H * sizeof(ggml_bf16_t));
-        P->X->flush();
+        memcpy(P->X->map(), x + (size_t) r0 * H, (size_t) v * H * sizeof(ggml_bf16_t));
+        memset((ggml_bf16_t *) P->X->map() + (size_t) v * H, 0, (size_t) (P->rows - v) * H * sizeof(ggml_bf16_t));
+        P->X->sync_to_device();
         if (o.seed_out0) {
-            memcpy(P->OUT[0]->vir, P->X->vir, P->X->size);
-            P->OUT[0]->flush();
+            memcpy(P->OUT[0]->map(), P->X->map(), P->X->size);
+            P->OUT[0]->sync_to_device();
         }
-        auto * pp = (int32_t *) P->POS->vir;
+        auto * pp = (int32_t *) P->POS->map();
         for (int s = 0; s < 3; ++s) {
             for (int r = 0; r < P->rows; ++r) {
                 pp[s * P->rows + r] = r < v           ? p4[(size_t) (r0 + r) * 4 + s] :
@@ -523,18 +523,18 @@ void gdn_state::prefill_pages(int64_t c0, int n, const ggml_bf16_t * x, const in
                                                        p4[(size_t) (r0 + std::max(0, v - 1)) * 4 + s];
             }
         }
-        P->POS->flush();
-        ((int32_t *) INDPTR->vir)[0] = 0;
-        ((int32_t *) INDPTR->vir)[1] = (int32_t) (cell / PG);
-        *(int32_t *) LASTLEN->vir    = PG;
+        P->POS->sync_to_device();
+        ((int32_t *) INDPTR->map())[0] = 0;
+        ((int32_t *) INDPTR->map())[1] = (int32_t) (cell / PG);
+        *(int32_t *) LASTLEN->map()    = PG;
         if (o.lastlen2) {
-            ((int32_t *) LASTLEN->vir)[1] = PG;
+            ((int32_t *) LASTLEN->map())[1] = PG;
         }
-        ((int32_t *) CLOC->vir)[0] = (int32_t) (cell / PG);
-        ((int32_t *) CLOC->vir)[1] = 0;
-        *(int32_t *) VALID->vir    = v;
+        ((int32_t *) CLOC->map())[0] = (int32_t) (cell / PG);
+        ((int32_t *) CLOC->map())[1] = 0;
+        *(int32_t *) VALID->map()    = v;
         for (const axera_cmm * b : { &INDPTR, &LASTLEN, &CLOC, &VALID }) {
-            (*b)->flush();
+            (*b)->sync_to_device();
         }
         if (o.page_begin) {
             o.page_begin(r0, v);
@@ -560,10 +560,10 @@ void gdn_state::prefill_pages(int64_t c0, int n, const ggml_bf16_t * x, const in
         }
         axera_timer       to("prefill out rows");
         const axera_cmm & po = P->OUT[P->result];
-        po->invalidate(po->vir, (size_t) v * H * sizeof(ggml_bf16_t));
+        po->sync_from_device(po->map(), (size_t) v * H * sizeof(ggml_bf16_t));
         axera_host_pool().run(v - std::max(0, out0 - r0), [&](int64_t i) {
             const int r = std::max(0, out0 - r0) + (int) i;
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) po->vir + (size_t) r * H, h.data() + (size_t) (r0 + r - out0) * H, H);
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) po->map() + (size_t) r * H, h.data() + (size_t) (r0 + r - out0) * H, H);
         });
     }
 }

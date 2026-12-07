@@ -43,11 +43,11 @@ class qwen35_vit final : public model {
     const void *                          wpatch_of = nullptr;
     std::map<const void *, axera_cmm>     bf16;  // bf16 copies of the weights not in CMM as bf16, by their data
 
-    AX_ENGINE_IO_BUFFER_T weight(const ggml_tensor * w);
-    void run(const kernel & k, const std::map<std::string, AX_ENGINE_IO_BUFFER_T> & io, const char * what);
+    axera_io_buffer weight(const ggml_tensor * w);
+    void run(const kernel & k, const std::map<std::string, axera_io_buffer> & io, const char * what);
 };
 
-AX_ENGINE_IO_BUFFER_T qwen35_vit::weight(const ggml_tensor * w) {
+axera_io_buffer qwen35_vit::weight(const ggml_tensor * w) {
     const int64_t ne = ggml_nelements(w);
     if (w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) && ggml_backend_buffer_is_axera(w->buffer)) {
         return axera_io((ggml_backend_axera_buffer_context *) w->buffer->context, w->data, (uint32_t) (ne * 2));
@@ -55,7 +55,7 @@ AX_ENGINE_IO_BUFFER_T qwen35_vit::weight(const ggml_tensor * w) {
     axera_cmm & c = bf16[w->data];
     if (!c) {
         c          = axera_cmm_alloc(ne * sizeof(ggml_bf16_t));
-        auto * dst = (ggml_bf16_t *) c->vir;
+        auto * dst = (ggml_bf16_t *) c->map();
         if (w->type == GGML_TYPE_F32) {
             ggml_fp32_to_bf16_row((const float *) w->data, dst, ne);
         } else if (w->type == GGML_TYPE_BF16) {
@@ -65,24 +65,24 @@ AX_ENGINE_IO_BUFFER_T qwen35_vit::weight(const ggml_tensor * w) {
             ggml_get_type_traits(w->type)->to_float(w->data, f.data(), ne);
             ggml_fp32_to_bf16_row(f.data(), dst, ne);
         }
-        c->flush();
+        c->sync_to_device();
     }
     return axera_io(c, ne * 2);
 }
 
 // a call with its IO by name, each at the kernel's size (the buffers may be larger)
-void qwen35_vit::run(const kernel & k, const std::map<std::string, AX_ENGINE_IO_BUFFER_T> & io, const char * what) {
-    auto bind = [&](const AX_ENGINE_IOMETA_T & m) {
+void qwen35_vit::run(const kernel & k, const std::map<std::string, axera_io_buffer> & io, const char * what) {
+    auto bind = [&](const axera_io_meta & m) {
         auto it = io.find(m.pName);
         if (it == io.end() || it->second.nSize < m.nSize) {
-            GGML_ABORT("axera qwen35_vit: %s: IO %s of %u bytes, %u given\n", what, m.pName, m.nSize,
-                       it == io.end() ? 0u : it->second.nSize);
+            GGML_ABORT("axera qwen35_vit: %s: IO %s of %llu bytes, %llu given\n", what, m.pName.c_str(),
+                       (unsigned long long) m.nSize, (unsigned long long) (it == io.end() ? 0u : it->second.nSize));
         }
-        AX_ENGINE_IO_BUFFER_T b = it->second;
+        axera_io_buffer b = it->second;
         b.nSize                 = m.nSize;
         return b;
     };
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(k.info->nInputSize), out(k.info->nOutputSize);
+    std::vector<axera_io_buffer> in(k.info->nInputSize), out(k.info->nOutputSize);
     for (uint32_t i = 0; i < k.info->nInputSize; ++i) {
         in[i] = bind(k.info->pInputs[i]);
     }
@@ -126,7 +126,7 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
         attn  = &man.get("vit.attn" + sn);
         post  = &man.get("vit.post" + sn);
         merge = &man.get("vit.merge" + sn);
-        const AX_ENGINE_IOMETA_T & km = attn->info->pInputs[attn->input("kmask")];  // [N / BC, QB, BC]
+        const axera_io_meta & km = attn->info->pInputs[attn->input("kmask")];  // [N / BC, QB, BC]
         GGML_ASSERT(km.nShapeSize == 3 && km.pShape[0] * km.pShape[2] == N);
         QB    = km.pShape[1];
         BC    = km.pShape[2];
@@ -144,7 +144,7 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
         KMASK = axera_cmm_alloc(attn->in_bytes("kmask"));
         OUT   = axera_cmm_alloc(merge->out_bytes("out"));
     }
-    const AX_ENGINE_IOMETA_T & cm = pre->info->pInputs[pre->input("cos")];  // [N, HD / 2]
+    const axera_io_meta & cm = pre->info->pInputs[pre->input("cos")];  // [N, HD / 2]
     const int HD = 2 * (int) cm.pShape[1], CP = 3 * PS * PS;
     const int OUTD = (int) (merge->out_bytes("out") / sizeof(float) / (N / 4));
     GGML_ASSERT(embed->in_bytes("px") == (size_t) N * CP * sizeof(ggml_bf16_t));
@@ -154,11 +154,11 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
         GGML_ASSERT(w0->type == GGML_TYPE_F32 && w1->type == GGML_TYPE_F32 && ggml_nelements(w0) == (int64_t) H * CP);
         if (wpatch_of != w0->data) {
             WPATCH = axera_cmm_alloc((size_t) H * CP * sizeof(ggml_bf16_t));
-            auto * d = (ggml_bf16_t *) WPATCH->vir;
+            auto * d = (ggml_bf16_t *) WPATCH->map();
             for (int64_t i = 0; i < (int64_t) H * CP; ++i) {
                 d[i] = ggml_fp32_to_bf16(((const float *) w0->data)[i] + ((const float *) w1->data)[i]);
             }
-            WPATCH->flush();
+            WPATCH->sync_to_device();
             wpatch_of = w0->data;
         }
     }
@@ -176,7 +176,7 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
         axera_timer   tm("vit prepare (cpu)");
         const float * img = (const float *) raw->data;
         const int64_t W = raw->ne[0], HI = raw->ne[1];
-        auto *        pxb = (ggml_bf16_t *) PX->vir;
+        auto *        pxb = (ggml_bf16_t *) PX->map();
         axera_host_pool().run(N, [&](int64_t k) {
             ggml_bf16_t * d = pxb + k * CP;
             if (k >= n) {
@@ -192,11 +192,11 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
                 }
             }
         });
-        PX->flush();
+        PX->sync_to_device();
         // learned positions [side x side][H] (x fastest), bilinear with align corners to gh x gw
         const int     side = (int) std::lround(std::sqrt((double) pe->ne[1]));
         const float * tab  = (const float *) pe->data;
-        auto *        pos  = (ggml_bf16_t *) POS->vir;
+        auto *        pos  = (ggml_bf16_t *) POS->map();
         GGML_ASSERT(pe->type == GGML_TYPE_F32 && side * side == pe->ne[1]);
         axera_host_pool().run(N, [&](int64_t k) {
             ggml_bf16_t * d = pos + k * H;
@@ -214,9 +214,9 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
                 d[i] = ggml_fp32_to_bf16((1 - fy) * ((1 - fx) * a[i] + fx * b[i]) + fy * ((1 - fx) * c[i] + fx * e[i]));
             }
         });
-        POS->flush();
+        POS->sync_to_device();
         // RoPE: frequency j of HD / 4 for the row, then HD / 4 for the column, 10000^(-4 j / HD)
-        auto * cs = (ggml_bf16_t *) COS->vir, *sn = (ggml_bf16_t *) SIN->vir;
+        auto * cs = (ggml_bf16_t *) COS->map(), *sn = (ggml_bf16_t *) SIN->map();
         for (int k = 0; k < N; ++k) {
             for (int j = 0; j < HD / 2; ++j) {
                 const int   q = j % (HD / 4);
@@ -225,12 +225,12 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
                 sn[k * (HD / 2) + j] = ggml_fp32_to_bf16(std::sin(a));
             }
         }
-        COS->flush();
-        SIN->flush();
+        COS->sync_to_device();
+        SIN->sync_to_device();
         // keys: the n patches in nblk blocks, the padding of the last hidden
-        *(int32_t *) NBLK->vir = (n + BC - 1) / BC;
-        NBLK->flush();
-        auto * km = (ggml_bf16_t *) KMASK->vir;
+        *(int32_t *) NBLK->map() = (n + BC - 1) / BC;
+        NBLK->sync_to_device();
+        auto * km = (ggml_bf16_t *) KMASK->map();
         for (int b = 0; b < N / BC; ++b) {
             for (int r = 0; r < QB; ++r) {
                 for (int c = 0; c < BC; ++c) {
@@ -238,7 +238,7 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
                 }
             }
         }
-        KMASK->flush();
+        KMASK->sync_to_device();
     }
     auto io  = [](const axera_cmm & c) { return axera_io(c); };
     auto blk = [&](int il, const char * nm) { return weight(names.at("v.blk." + std::to_string(il) + "." + nm)); };
@@ -262,11 +262,11 @@ ggml_status qwen35_vit::compute(ggml_cgraph * g) {
                   { "ln_b", weight(names.at("v.post_ln.bias")) }, { "w0", weight(names.at("mm.0.weight")) },
                   { "b0", weight(names.at("mm.0.bias")) }, { "w2", weight(names.at("mm.2.weight")) },
                   { "b2", weight(names.at("mm.2.bias")) }, { "out", io(OUT) } }, "vit merge");
-    OUT->invalidate();
+    OUT->sync_from_device();
     const size_t bytes = (size_t) (n / 4) * OUTD * sizeof(float);
-    memcpy(out->data, OUT->vir, bytes);
+    memcpy(out->data, OUT->map(), bytes);
     if (ggml_backend_buffer_is_axera(out->buffer)) {
-        ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, bytes);
+        ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, bytes);
     }
     return GGML_STATUS_SUCCESS;
 }

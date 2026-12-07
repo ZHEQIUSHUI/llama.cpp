@@ -36,7 +36,7 @@ constexpr int64_t kRopeDim = 128;
 struct role {
     kernel *                              k = nullptr;
     std::vector<axera_cmm>                bufs;
-    std::vector<AX_ENGINE_IO_BUFFER_T>    in, out;
+    std::vector<axera_io_buffer>    in, out;
     std::map<std::string, int>            idx;
 
     bool bind(kernel * kk) {
@@ -85,33 +85,33 @@ std::vector<float> flat_f32(const ggml_tensor * t) {
 
 void put_bf16(axera_cmm & b, const float * src, size_t n) {
     GGML_ASSERT(n * 2 <= b->size);
-    auto * dst = (ggml_bf16_t *) b->vir;
+    auto * dst = (ggml_bf16_t *) b->map();
     for (size_t i = 0; i < n; ++i) {
         dst[i] = ggml_fp32_to_bf16(src[i]);
     }
-    b->flush(b->vir, n * 2);
+    b->sync_to_device(b->map(), n * 2);
 }
 
 void put_f16(axera_cmm & b, const float * src, size_t n) {
     GGML_ASSERT(n * 2 <= b->size);
-    auto * dst = (ggml_fp16_t *) b->vir;
+    auto * dst = (ggml_fp16_t *) b->map();
     for (size_t i = 0; i < n; ++i) {
         dst[i] = ggml_fp32_to_fp16(src[i]);
     }
-    b->flush(b->vir, n * 2);
+    b->sync_to_device(b->map(), n * 2);
 }
 
 void put_mxfp8(axera_cmm & q, axera_cmm & s, const float * src, int64_t rows, int64_t cols) {
     GGML_ASSERT(cols % AXERA_MX_GROUP == 0);
     GGML_ASSERT((size_t) rows * cols <= q->size);
     GGML_ASSERT((size_t) rows * (cols / AXERA_MX_GROUP) <= s->size);
-    auto * qd = (uint8_t *) q->vir;
-    auto * sd = (uint8_t *) s->vir;
+    auto * qd = (uint8_t *) q->map();
+    auto * sd = (uint8_t *) s->map();
     for (int64_t r = 0; r < rows; ++r) {
         axera_quantize_row_mxfp8_f32(src + r * cols, qd + r * cols, sd + r * (cols / AXERA_MX_GROUP), cols);
     }
-    q->flush(q->vir, (size_t) rows * cols);
-    s->flush(s->vir, (size_t) rows * (cols / AXERA_MX_GROUP));
+    q->sync_to_device(q->map(), (size_t) rows * cols);
+    s->sync_to_device(s->map(), (size_t) rows * (cols / AXERA_MX_GROUP));
 }
 
 float bf16_to_f32(uint16_t v) { return axera_bf16_to_f32(v); }
@@ -374,9 +374,9 @@ bool acoustic::locenc_weights(const std::map<std::string, ggml_tensor *> & t, co
     }
     if (!bank_vec(t, locenc, "locenc.blk.", "attn", "w_norm_attn", "attn_norm.weight")) return false;
     if (!bank_vec(t, locenc, "locenc.blk.", "mlp", "w_norm", "ffn_norm.weight")) return false;
-    rope_tables(5, factors, (float *) le_cos->vir, (float *) le_sin->vir);
-    le_cos->flush();
-    le_sin->flush();
+    rope_tables(5, factors, (float *) le_cos->map(), (float *) le_sin->map());
+    le_cos->sync_to_device();
+    le_sin->sync_to_device();
     return true;
 }
 
@@ -529,16 +529,16 @@ bool acoustic::res_weights(const std::map<std::string, ggml_tensor *> & t) {
     auto fill_f32 = [&](const std::string & n, float v) {
         const int i = res.find(n);
         if (i < 0) return false;
-        auto * p = (float *) res.bufs[i]->vir;
+        auto * p = (float *) res.bufs[i]->map();
         for (size_t k = 0; k < res.bufs[i]->size / sizeof(float); ++k) p[k] = v;
-        res.bufs[i]->flush();
+        res.bufs[i]->sync_to_device();
         return true;
     };
     auto zero_bytes = [&](const std::string & n) {
         const int i = res.find(n);
         if (i < 0) return false;
-        memset(res.bufs[i]->vir, 0, res.bufs[i]->size);
-        res.bufs[i]->flush();
+        memset(res.bufs[i]->map(), 0, res.bufs[i]->size);
+        res.bufs[i]->sync_to_device();
         return true;
     };
     for (int p = 0; p < 4; ++p) {
@@ -836,11 +836,11 @@ vox_acoustic * vox_acoustic_open(const std::map<std::string, ggml_tensor *> & te
         mk(a->dl_out, kPatch * kFeat * 4);
     }
     {
-        auto * f = (float *) a->dit_inv_freq->vir;
+        auto * f = (float *) a->dit_inv_freq->map();
         for (int i = 0; i < kHidden / 2; ++i) {
             f[i] = std::exp((float) i * (-std::log(10000.0f) / (float) (kHidden / 2 - 1)));
         }
-        a->dit_inv_freq->flush();
+        a->dit_inv_freq->sync_to_device();
     }
     mk(a->le_x, kPatch * kFeat * 2);
     mk(a->le_cos, 5 * (kRopeDim / 2) * 4);
@@ -934,9 +934,9 @@ vox_acoustic * vox_acoustic_open(const std::map<std::string, ggml_tensor *> & te
         if (err) *err = a->err.empty() ? "weight binding failed" : a->err;
         return nullptr;
     }
-    rope_tables(22, factors, (float *) a->dit_cos->vir, (float *) a->dit_sin->vir);
-    a->dit_cos->flush();
-    a->dit_sin->flush();
+    rope_tables(22, factors, (float *) a->dit_cos->map(), (float *) a->dit_sin->map());
+    a->dit_cos->sync_to_device();
+    a->dit_sin->sync_to_device();
     if (a->vae_enc_ok && (!a->vae_encoder_weights(tensors) || !a->vae_encoder_states())) {
         if (err) *err = a->err.empty() ? "VAE encoder weight binding failed" : a->err;
         return nullptr;
@@ -1095,17 +1095,17 @@ bool vox_acoustic_res_step(vox_acoustic * a_, const float * x, float * out) {
     int32_t   last[1]   = { last_len };
     int32_t   ind[32];
     for (int i = 0; i < 32; ++i) ind[i] = i < npages ? i : 0;
-    memcpy(a->res_indptr->vir, indptr, sizeof(indptr));
-    memcpy(a->res_cloc->vir, cloc, sizeof(cloc));
-    memcpy(a->res_lastlen->vir, last, sizeof(last));
-    memcpy(a->res_indices->vir, ind, sizeof(ind));
-    a->res_indptr->flush(a->res_indptr->vir, sizeof(indptr));
-    a->res_cloc->flush(a->res_cloc->vir, sizeof(cloc));
-    a->res_lastlen->flush(a->res_lastlen->vir, sizeof(last));
-    a->res_indices->flush(a->res_indices->vir, sizeof(ind));
+    memcpy(a->res_indptr->map(), indptr, sizeof(indptr));
+    memcpy(a->res_cloc->map(), cloc, sizeof(cloc));
+    memcpy(a->res_lastlen->map(), last, sizeof(last));
+    memcpy(a->res_indices->map(), ind, sizeof(ind));
+    a->res_indptr->sync_to_device(a->res_indptr->map(), sizeof(indptr));
+    a->res_cloc->sync_to_device(a->res_cloc->map(), sizeof(cloc));
+    a->res_lastlen->sync_to_device(a->res_lastlen->map(), sizeof(last));
+    a->res_indices->sync_to_device(a->res_indices->map(), sizeof(ind));
     a->res.k->run(a->res.in, a->res.out, "voxcoustic residual");
-    a->res_out->invalidate(a->res_out->vir, 2048 * 2);
-    const auto * o = (const ggml_bf16_t *) a->res_out->vir;
+    a->res_out->sync_from_device(a->res_out->map(), 2048 * 2);
+    const auto * o = (const ggml_bf16_t *) a->res_out->map();
     for (int i = 0; i < 2048; ++i) out[i] = bf16_to_f32(o[i].bits);
     ++a->res_pos;
     return true;
@@ -1125,16 +1125,16 @@ bool vox_acoustic_res_post_step(vox_acoustic * a_, const float * base, const flo
     put_bf16(a->res_base, base, 2048);
     put_bf16(a->res_feat, feat, 2048);
     put_bf16(a->res_prev, prev_lm, 2048);
-    *(float *) a->res_blend->vir = blend;
-    a->res_blend->flush(a->res_blend->vir, sizeof(float));
+    *(float *) a->res_blend->map() = blend;
+    a->res_blend->sync_to_device(a->res_blend->map(), sizeof(float));
     if (fusion_in) {
         put_bf16(a->res_fusion_in, fusion_in, 2048);
     } else {
-        memset(a->res_fusion_in->vir, 0, 2048 * 2);
-        a->res_fusion_in->flush(a->res_fusion_in->vir, 2048 * 2);
+        memset(a->res_fusion_in->map(), 0, 2048 * 2);
+        a->res_fusion_in->sync_to_device(a->res_fusion_in->map(), 2048 * 2);
     }
-    *(float *) a->res_use_precomputed->vir = fusion_in ? use_precomputed : 0.0f;
-    a->res_use_precomputed->flush(a->res_use_precomputed->vir, sizeof(float));
+    *(float *) a->res_use_precomputed->map() = fusion_in ? use_precomputed : 0.0f;
+    a->res_use_precomputed->sync_to_device(a->res_use_precomputed->map(), sizeof(float));
     const int pos      = a->res_pos;
     const int page     = pos / 256;
     const int slot     = pos % 256;
@@ -1145,28 +1145,28 @@ bool vox_acoustic_res_post_step(vox_acoustic * a_, const float * base, const flo
     int32_t   last[1]   = { last_len };
     int32_t   ind[32];
     for (int i = 0; i < 32; ++i) ind[i] = i < npages ? i : 0;
-    memcpy(a->res_indptr->vir, indptr, sizeof(indptr));
-    memcpy(a->res_cloc->vir, cloc, sizeof(cloc));
-    memcpy(a->res_lastlen->vir, last, sizeof(last));
-    memcpy(a->res_indices->vir, ind, sizeof(ind));
-    a->res_indptr->flush(a->res_indptr->vir, sizeof(indptr));
-    a->res_cloc->flush(a->res_cloc->vir, sizeof(cloc));
-    a->res_lastlen->flush(a->res_lastlen->vir, sizeof(last));
-    a->res_indices->flush(a->res_indices->vir, sizeof(ind));
+    memcpy(a->res_indptr->map(), indptr, sizeof(indptr));
+    memcpy(a->res_cloc->map(), cloc, sizeof(cloc));
+    memcpy(a->res_lastlen->map(), last, sizeof(last));
+    memcpy(a->res_indices->map(), ind, sizeof(ind));
+    a->res_indptr->sync_to_device(a->res_indptr->map(), sizeof(indptr));
+    a->res_cloc->sync_to_device(a->res_cloc->map(), sizeof(cloc));
+    a->res_lastlen->sync_to_device(a->res_lastlen->map(), sizeof(last));
+    a->res_indices->sync_to_device(a->res_indices->map(), sizeof(ind));
     a->res.k->run(a->res.in, a->res.out, "voxcoustic residual+post");
-    a->res_out->invalidate(a->res_out->vir, 2048 * 2);
-    a->res_lm->invalidate(a->res_lm->vir, 2048 * 2);
-    a->res_fusion->invalidate(a->res_fusion->vir, 2048 * 2);
-    a->res_stop->invalidate(a->res_stop->vir, 2 * 4);
-    const auto * lo = (const ggml_bf16_t *) a->res_out->vir;
-    const auto * ll = (const ggml_bf16_t *) a->res_lm->vir;
-    const auto * ff = (const ggml_bf16_t *) a->res_fusion->vir;
+    a->res_out->sync_from_device(a->res_out->map(), 2048 * 2);
+    a->res_lm->sync_from_device(a->res_lm->map(), 2048 * 2);
+    a->res_fusion->sync_from_device(a->res_fusion->map(), 2048 * 2);
+    a->res_stop->sync_from_device(a->res_stop->map(), 2 * 4);
+    const auto * lo = (const ggml_bf16_t *) a->res_out->map();
+    const auto * ll = (const ggml_bf16_t *) a->res_lm->map();
+    const auto * ff = (const ggml_bf16_t *) a->res_fusion->map();
     for (int i = 0; i < 2048; ++i) {
         out[i]    = bf16_to_f32(lo[i].bits);
         lm[i]     = bf16_to_f32(ll[i].bits);
         fusion[i] = bf16_to_f32(ff[i].bits);
     }
-    memcpy(stop, a->res_stop->vir, 2 * sizeof(float));
+    memcpy(stop, a->res_stop->map(), 2 * sizeof(float));
     ++a->res_pos;
     return true;
 }
@@ -1191,13 +1191,13 @@ bool vox_acoustic_dit(vox_acoustic * a_, const float * x, const float * lm, cons
     put(a->dit_res, res, 2048);
     put(a->dit_cond, cond, kPatch * kFeat);
     {
-        auto * tbuf = (float *) a->dit_t->vir;
+        auto * tbuf = (float *) a->dit_t->map();
         tbuf[0] = t;
-        a->dit_t->flush(a->dit_t->vir, 4);
+        a->dit_t->sync_to_device(a->dit_t->map(), 4);
     }
     a->dit.k->run(a->dit.in, a->dit.out, "voxcoustic dit");
-    a->dit_vel->invalidate(a->dit_vel->vir, kPatch * kFeat * 2);
-    const auto * o = (const ggml_bf16_t *) a->dit_vel->vir;
+    a->dit_vel->sync_from_device(a->dit_vel->map(), kPatch * kFeat * 2);
+    const auto * o = (const ggml_bf16_t *) a->dit_vel->map();
     for (int i = 0; i < kPatch * kFeat; ++i) vel[i] = bf16_to_f32(o[i].bits);
     return true;
 }
@@ -1208,24 +1208,24 @@ bool vox_acoustic_dit_loop(vox_acoustic * a_, const float * x0, const float * lm
     auto * a = static_cast<acoustic *>(a_);
     if (!a || !a->dit_loop_ok || k < 1 || k > 10) return false;
     auto put = [](axera_cmm & b, const float * src, size_t n) { put_bf16(b, src, n); };
-    memcpy(a->dl_x->vir, x0, kPatch * kFeat * sizeof(float));
-    a->dl_x->flush(a->dl_x->vir, kPatch * kFeat * sizeof(float));
+    memcpy(a->dl_x->map(), x0, kPatch * kFeat * sizeof(float));
+    a->dl_x->sync_to_device(a->dl_x->map(), kPatch * kFeat * sizeof(float));
     put(a->dl_lm, lm, 2048);
     put(a->dl_res, res, 2048);
     put(a->dl_cond, cond, kPatch * kFeat);
     // The AXModel declares ten schedule slots; zero the tail so a runtime
     // loop that reads one slot past k sees dt = 0, never stale CMM bytes.
-    memset(a->dl_ts->vir, 0, 10 * sizeof(float));
-    memset(a->dl_dts->vir, 0, 10 * sizeof(float));
-    memcpy(a->dl_ts->vir, t_sched, (size_t) k * sizeof(float));
-    memcpy(a->dl_dts->vir, dt_sched, (size_t) k * sizeof(float));
-    a->dl_ts->flush(a->dl_ts->vir, 10 * sizeof(float));
-    a->dl_dts->flush(a->dl_dts->vir, 10 * sizeof(float));
-    *(int32_t *) a->dl_ns->vir = k;
-    a->dl_ns->flush(a->dl_ns->vir, 4);
+    memset(a->dl_ts->map(), 0, 10 * sizeof(float));
+    memset(a->dl_dts->map(), 0, 10 * sizeof(float));
+    memcpy(a->dl_ts->map(), t_sched, (size_t) k * sizeof(float));
+    memcpy(a->dl_dts->map(), dt_sched, (size_t) k * sizeof(float));
+    a->dl_ts->sync_to_device(a->dl_ts->map(), 10 * sizeof(float));
+    a->dl_dts->sync_to_device(a->dl_dts->map(), 10 * sizeof(float));
+    *(int32_t *) a->dl_ns->map() = k;
+    a->dl_ns->sync_to_device(a->dl_ns->map(), 4);
     a->dit_loop.k->run(a->dit_loop.in, a->dit_loop.out, "voxcoustic dit_loop");
-    a->dl_out->invalidate(a->dl_out->vir, kPatch * kFeat * 4);
-    memcpy(patch, a->dl_out->vir, kPatch * kFeat * 4);
+    a->dl_out->sync_from_device(a->dl_out->map(), kPatch * kFeat * 4);
+    memcpy(patch, a->dl_out->map(), kPatch * kFeat * 4);
     return true;
 }
 
@@ -1242,16 +1242,16 @@ bool vox_acoustic_post(vox_acoustic * a_, const float * base, const float * feat
     put_bf16(a->po_feat, feat, 2048);
     put_bf16(a->po_prev, prev_lm, 2048);
     a->post.k->run(a->post.in, a->post.out, "voxcoustic post");
-    a->po_lm->invalidate(a->po_lm->vir, 2048 * 2);
-    a->po_fusion->invalidate(a->po_fusion->vir, 2048 * 2);
-    a->po_stop->invalidate(a->po_stop->vir, 8);
-    const auto * lo = (const ggml_bf16_t *) a->po_lm->vir;
-    const auto * fo = (const ggml_bf16_t *) a->po_fusion->vir;
+    a->po_lm->sync_from_device(a->po_lm->map(), 2048 * 2);
+    a->po_fusion->sync_from_device(a->po_fusion->map(), 2048 * 2);
+    a->po_stop->sync_from_device(a->po_stop->map(), 8);
+    const auto * lo = (const ggml_bf16_t *) a->po_lm->map();
+    const auto * fo = (const ggml_bf16_t *) a->po_fusion->map();
     for (int i = 0; i < 2048; ++i) {
         lm[i]     = bf16_to_f32(lo[i].bits);
         fusion[i] = bf16_to_f32(fo[i].bits);
     }
-    memcpy(stop, a->po_stop->vir, 2 * sizeof(float));
+    memcpy(stop, a->po_stop->map(), 2 * sizeof(float));
     return true;
 }
 
@@ -1264,17 +1264,17 @@ bool vox_acoustic_prefill_tail(vox_acoustic * a_, const float * base, const floa
                                const float * mask, float * lm, float * fusion) {
     auto * a = static_cast<acoustic *>(a_);
     if (!a || !a->prefill_tail_ok) return false;
-    memcpy(a->pf_base->vir, base, 16 * 2048 * sizeof(float));
-    a->pf_base->flush(a->pf_base->vir, 16 * 2048 * sizeof(float));
-    memcpy(a->pf_feat->vir, feat, 16 * 2048 * sizeof(float));
-    a->pf_feat->flush(a->pf_feat->vir, 16 * 2048 * sizeof(float));
-    memcpy(a->pf_mask->vir, mask, 16 * sizeof(float));
-    a->pf_mask->flush(a->pf_mask->vir, 16 * sizeof(float));
+    memcpy(a->pf_base->map(), base, 16 * 2048 * sizeof(float));
+    a->pf_base->sync_to_device(a->pf_base->map(), 16 * 2048 * sizeof(float));
+    memcpy(a->pf_feat->map(), feat, 16 * 2048 * sizeof(float));
+    a->pf_feat->sync_to_device(a->pf_feat->map(), 16 * 2048 * sizeof(float));
+    memcpy(a->pf_mask->map(), mask, 16 * sizeof(float));
+    a->pf_mask->sync_to_device(a->pf_mask->map(), 16 * sizeof(float));
     a->prefill_tail.k->run(a->prefill_tail.in, a->prefill_tail.out, "voxcoustic prefill tail");
-    a->pf_lm->invalidate(a->pf_lm->vir, 16 * 2048 * 2);
-    a->pf_fusion->invalidate(a->pf_fusion->vir, 16 * 2048 * 2);
-    const auto * lo = (const ggml_bf16_t *) a->pf_lm->vir;
-    const auto * fo = (const ggml_bf16_t *) a->pf_fusion->vir;
+    a->pf_lm->sync_from_device(a->pf_lm->map(), 16 * 2048 * 2);
+    a->pf_fusion->sync_from_device(a->pf_fusion->map(), 16 * 2048 * 2);
+    const auto * lo = (const ggml_bf16_t *) a->pf_lm->map();
+    const auto * fo = (const ggml_bf16_t *) a->pf_fusion->map();
     for (int i = 0; i < 16 * 2048; ++i) {
         lm[i]     = bf16_to_f32(lo[i].bits);
         fusion[i] = bf16_to_f32(fo[i].bits);
@@ -1306,8 +1306,8 @@ bool vox_acoustic_vae_batch(vox_acoustic * a_, const float * latents, float * pc
     a->vae_batch_first = false;
     a->vae_batch.k->run(a->vae_batch.in, a->vae_batch.out, "voxcoustic vae_batch");
     const size_t samples = (size_t) frames * 1920;
-    a->vae_batch_out->invalidate(a->vae_batch_out->vir, samples * 4);
-    memcpy(pcm, a->vae_batch_out->vir, samples * 4);
+    a->vae_batch_out->sync_from_device(a->vae_batch_out->map(), samples * 4);
+    memcpy(pcm, a->vae_batch_out->map(), samples * 4);
     return true;
 }
 
@@ -1316,8 +1316,8 @@ void vox_acoustic_vae_batch_reset(vox_acoustic * a_) {
     if (!a || !a->vae_batch_ok) return;
     a->vae_batch_first = true;
     for (size_t i = 0; i < a->vae_batch_state.size(); ++i) {
-        memset(a->vae_batch_state[i].first->vir, 0, a->vae_batch_state[i].first->size);
-        memset(a->vae_batch_state[i].second->vir, 0, a->vae_batch_state[i].second->size);
+        memset(a->vae_batch_state[i].first->map(), 0, a->vae_batch_state[i].first->size);
+        memset(a->vae_batch_state[i].second->map(), 0, a->vae_batch_state[i].second->size);
     }
 }
 
@@ -1326,8 +1326,8 @@ bool vox_acoustic_locenc(vox_acoustic * a_, const float * x, float * hidden) {
     if (!a || !a->locenc.k) return false;
     put_bf16(a->le_x, x, kPatch * kFeat);
     a->locenc.k->run(a->locenc.in, a->locenc.out, "voxcoustic locenc");
-    a->le_out->invalidate(a->le_out->vir, kHidden * 2);
-    const auto * o = (const ggml_bf16_t *) a->le_out->vir;
+    a->le_out->sync_from_device(a->le_out->map(), kHidden * 2);
+    const auto * o = (const ggml_bf16_t *) a->le_out->map();
     for (int i = 0; i < kHidden; ++i) hidden[i] = bf16_to_f32(o[i].bits);
     return true;
 }
@@ -1353,8 +1353,8 @@ bool vox_acoustic_vae(vox_acoustic * a_, const float * patch, float * pcm) {
     }
     a->vae_first = false;
     a->vae.k->run(a->vae.in, a->vae.out, "voxcoustic vae");
-    a->vae_out->invalidate(a->vae_out->vir, kVaeSamples * 4);
-    memcpy(pcm, a->vae_out->vir, kVaeSamples * 4);
+    a->vae_out->sync_from_device(a->vae_out->map(), kVaeSamples * 4);
+    memcpy(pcm, a->vae_out->map(), kVaeSamples * 4);
     return true;
 }
 
@@ -1363,10 +1363,10 @@ void vox_acoustic_vae_reset(vox_acoustic * a_) {
     if (!a) return;
     a->vae_first = true;
     for (size_t i = 0; i < a->vae_state.size(); ++i) {
-        memset(a->vae_state[i].first->vir, 0, a->vae_state[i].first->size);
-        memset(a->vae_state[i].second->vir, 0, a->vae_state[i].second->size);
-        a->vae_state[i].first->flush();
-        a->vae_state[i].second->flush();
+        memset(a->vae_state[i].first->map(), 0, a->vae_state[i].first->size);
+        memset(a->vae_state[i].second->map(), 0, a->vae_state[i].second->size);
+        a->vae_state[i].first->sync_to_device();
+        a->vae_state[i].second->sync_to_device();
         a->vae.in[a->vae.find(a->vae_state_in[i])]  = axera_io(a->vae_state[i].first);
         a->vae.in[a->vae.find(a->vae_state_out[i])] = axera_io(a->vae_state[i].second);
     }
@@ -1389,8 +1389,8 @@ bool vox_acoustic_vae_encode_patch(vox_acoustic * a_, const float * samples, flo
     }
     a->vae_enc_first = false;
     a->vae_enc.k->run(a->vae_enc.in, a->vae_enc.out, "voxcoustic vae encoder");
-    a->vae_enc_out->invalidate(a->vae_enc_out->vir, kPatch * kFeat * 4);
-    memcpy(latent, a->vae_enc_out->vir, kPatch * kFeat * 4);
+    a->vae_enc_out->sync_from_device(a->vae_enc_out->map(), kPatch * kFeat * 4);
+    memcpy(latent, a->vae_enc_out->map(), kPatch * kFeat * 4);
     return true;
 }
 
@@ -1399,10 +1399,10 @@ void vox_acoustic_vae_encode_reset(vox_acoustic * a_) {
     if (!a || !a->vae_enc_ok) return;
     a->vae_enc_first = true;
     for (size_t i = 0; i < a->vae_enc_state.size(); ++i) {
-        memset(a->vae_enc_state[i].first->vir, 0, a->vae_enc_state[i].first->size);
-        memset(a->vae_enc_state[i].second->vir, 0, a->vae_enc_state[i].second->size);
-        a->vae_enc_state[i].first->flush();
-        a->vae_enc_state[i].second->flush();
+        memset(a->vae_enc_state[i].first->map(), 0, a->vae_enc_state[i].first->size);
+        memset(a->vae_enc_state[i].second->map(), 0, a->vae_enc_state[i].second->size);
+        a->vae_enc_state[i].first->sync_to_device();
+        a->vae_enc_state[i].second->sync_to_device();
         a->vae_enc.in[a->vae_enc.find(a->vae_enc_state_in[i])]  = axera_io(a->vae_enc_state[i].first);
         a->vae_enc.in[a->vae_enc.find(a->vae_enc_state_out[i])] = axera_io(a->vae_enc_state[i].second);
     }

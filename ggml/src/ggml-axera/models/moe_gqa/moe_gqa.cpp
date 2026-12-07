@@ -214,7 +214,7 @@ class moe_gqa final : public model, public seq_model {
         if (i == b.end() || s == bank_slot.end()) {
             GGML_ABORT("%s: %s is not a layer bank\n", tag.c_str(), name.c_str());
         }
-        return (uint8_t *) i->second->vir + (size_t) layer * s->second;
+        return (uint8_t *) i->second->map() + (size_t) layer * s->second;
     }
 };
 
@@ -376,7 +376,7 @@ void moe_gqa::init(const std::map<std::string, ggml_tensor *> & t, const ggml_te
         KVL.clear();
         for (int j = 0; j < LAYERS; ++j) {
             KVL.push_back(axera_cmm_alloc_bank((size_t) kv_pages * kv_page_b));
-            KVL.back()->flush(KVL.back()->vir, KVL.back()->size);
+            KVL.back()->sync_to_device(KVL.back()->map(), KVL.back()->size);
         }
         for (const axera_cmm & c : KVL) {
             kv_layer.push_back({ &c, 0 });
@@ -444,7 +444,7 @@ void moe_gqa::fill_bank(const std::map<std::string, ggml_tensor *> & t, const gg
         }
         auto m = pre_bf16.find(n);
         if (m != pre_bf16.end()) {
-            ggml_fp32_to_bf16_row(v.data(), (ggml_bf16_t *) m->second->vir + (size_t) b * v.size(),
+            ggml_fp32_to_bf16_row(v.data(), (ggml_bf16_t *) m->second->map() + (size_t) b * v.size(),
                                   (int64_t) v.size());
         }
     };
@@ -628,11 +628,11 @@ void moe_gqa::fill_bank(const std::map<std::string, ggml_tensor *> & t, const gg
         put_f32(gbank, "sin", 0, s);
     }
 
-    for (auto & [n, c] : gbank) c->flush();
+    for (auto & [n, c] : gbank) c->sync_to_device();
     for (auto & c : chunks) {
-        for (auto & [n, b] : c) b->flush();
+        for (auto & [n, b] : c) b->sync_to_device();
     }
-    for (auto & [n, c] : pre_bf16) c->flush();
+    for (auto & [n, c] : pre_bf16) c->sync_to_device();
     if (std::getenv("GGML_AXERA_BANK_SUM")) {
         axera_bank_sum((std::string(fam->model) + "_head").c_str(), gbank);
         for (size_t gi = 0; gi < chunks.size(); ++gi) {
@@ -680,7 +680,7 @@ void moe_gqa::bind_calls(std::vector<call> & calls, const kernel & k, bool prefi
                 if (const int j = pool_kv(d.name); j >= 0) {
                     const int layer = groups[(size_t) gi].first + j;
                     GGML_ASSERT(layer < LAYERS);
-                    cl.in[i] = axera_io(KVL[(size_t) layer].get(), KVL[(size_t) layer]->vir, d.bytes);
+                    cl.in[i] = axera_io(KVL[(size_t) layer].get(), KVL[(size_t) layer]->map(), d.bytes);
                     continue;
                 }
                 auto m = prefill ? pre_bf16.find(mapped) : pre_bf16.end();
@@ -739,8 +739,8 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
     // The padding rows past `rows` are never seen by a valid query (attention is causal) or read by the head.
     // Cycling real rows through them keeps them out of the all-zero router bucket (every zero row would go
     // to the same eight experts).
-    uint16_t * xb = (uint16_t *) xi->vir;
-    uint16_t * db = dsi != io.end() ? (uint16_t *) dsi->second->vir : nullptr;
+    uint16_t * xb = (uint16_t *) xi->map();
+    uint16_t * db = dsi != io.end() ? (uint16_t *) dsi->second->map() : nullptr;
     axera_host_pool().run(wp, [&](int64_t r) {
         const int64_t s = r < rows ? r : r % rows;
         memcpy(xb + (size_t) r * H, x + (size_t) s * IN, (size_t) H * sizeof(uint16_t));
@@ -752,7 +752,7 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
 
     // Padded rows continue the position sequence so their K/V land past the valid tail (masked for valid
     // queries and beyond last_page_len for the later decode), not over slot 0.
-    int32_t * pos = (int32_t *) io.at("position_ids")->vir;
+    int32_t * pos = (int32_t *) io.at("position_ids")->map();
     if (rope_table) {
         for (int r = 0; r < wp; ++r) pos[r] = r < rows ? p4[(size_t) r * 4] : (int32_t) (cell + r);
     } else {
@@ -760,38 +760,38 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
         std::vector<int32_t> pp((size_t) wp * 4, 0);
         memcpy(pp.data(), p4, (size_t) rows * 4 * sizeof(int32_t));
         for (int r = rows; r < wp; ++r) pp[(size_t) r * 4] = (int32_t) (cell + r);
-        float * cs = (float *) io.at("cos")->vir;
-        float * sn = (float *) io.at("sin")->vir;
+        float * cs = (float *) io.at("cos")->map();
+        float * sn = (float *) io.at("sin")->map();
         axera_host_pool().run(wp, [&](int64_t r) {
             mrope_cache(cs + (size_t) r * (HD / 2), sn + (size_t) r * (HD / 2), pp.data() + (size_t) r * 4);
         });
-        io.at("cos")->flush();
-        io.at("sin")->flush();
+        io.at("cos")->sync_to_device();
+        io.at("sin")->sync_to_device();
     }
     // the attention takes indptr as the history page range; the page being written is cache_location
     const int page = (int) (cell / PG);
-    int32_t * ind = (int32_t *) io.at("indptr")->vir;
+    int32_t * ind = (int32_t *) io.at("indptr")->map();
     ind[0] = 0;
     ind[1] = page;
     axera_cmm & idx = io.at("indices");
     GGML_ASSERT((size_t) (page + wp / PG) * sizeof(int32_t) <= idx->size);
-    int32_t * ix = (int32_t *) idx->vir;
+    int32_t * ix = (int32_t *) idx->map();
     for (int i = 0; i <= page + wp / PG; ++i) ix[i] = i;
-    *(int32_t *) io.at("last_page_len")->vir = 0;  // the prefill graph does not read it
-    int32_t * cl = (int32_t *) io.at("cache_location")->vir;
+    *(int32_t *) io.at("last_page_len")->map() = 0;  // the prefill graph does not read it
+    int32_t * cl = (int32_t *) io.at("cache_location")->map();
     cl[0] = page;
     cl[1] = 0;
-    *(int32_t *) io.at("valid_tokens")->vir = rows;
+    *(int32_t *) io.at("valid_tokens")->map() = rows;
     if (auto dsr = io.find("ds_run"); dsr != io.end()) {
-        *(uint16_t *) dsr->second->vir = 0x3f80;  // bf16 1.0
-        dsr->second->flush();
+        *(uint16_t *) dsr->second->map() = 0x3f80;  // bf16 1.0
+        dsr->second->sync_to_device();
     }
     for (const char * n : { "x", "position_ids", "indptr", "indices", "last_page_len", "cache_location",
                             "valid_tokens" }) {
-        io.at(n)->flush();
+        io.at(n)->sync_to_device();
     }
     if (db) {
-        dsi->second->flush();
+        dsi->second->sync_to_device();
     }
 
     // batch_cell0 is the cell of the caller's batch row 0.  A replayed page prefix is part of the kernel's
@@ -802,32 +802,32 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
     const int take = std::min(head_rows_n, want);
     const int hr0  = rows - take;
     axera_cmm & hx = io.at("head_x");
-    memset(hx->vir, 0, hx->size);
-    int32_t * hrb = (int32_t *) io.at("head_rows")->vir;
+    memset(hx->map(), 0, hx->size);
+    int32_t * hrb = (int32_t *) io.at("head_rows")->map();
     for (int r = 0; r < head_rows_n; ++r) hrb[r] = r < take ? hr0 + r : hr0;
-    io.at("head_rows")->flush();
+    io.at("head_rows")->sync_to_device();
 
     auto head_run = io.find("head_run"), layer0_run = io.find("layer0_run"), body_run = io.find("body_run");
     for (int ci = 0; ci < (int) pre.size(); ++ci) {
         // Hy-MT2's graph runs layer 0 on the first call only, and its 12-layer body runs the last group's
         // 11 layers
         if (layer0_run != io.end()) {
-            *(int32_t *) layer0_run->second->vir = ci == 0 ? 1 : 0;
-            layer0_run->second->flush();
+            *(int32_t *) layer0_run->second->map() = ci == 0 ? 1 : 0;
+            layer0_run->second->sync_to_device();
         }
         if (body_run != io.end()) {
-            *(int32_t *) body_run->second->vir = groups[(size_t) (body0 + ci)].layers;
-            body_run->second->flush();
+            *(int32_t *) body_run->second->map() = groups[(size_t) (body0 + ci)].layers;
+            body_run->second->sync_to_device();
         }
         if (head_run != io.end()) {
-            *(int32_t *) head_run->second->vir = need_head && ci + 1 == (int) pre.size() ? 1 : 0;
-            head_run->second->flush();
+            *(int32_t *) head_run->second->map() = need_head && ci + 1 == (int) pre.size() ? 1 : 0;
+            head_run->second->sync_to_device();
         }
         pre[ci].k->run(pre[ci].in, pre[ci].out, "prefill");
         // the deepstack planes belong to the first call's layers 1..3 only
         if (ci == 0 && db && pre.size() > 1) {
-            memset(dsi->second->vir, 0, dsi->second->size);
-            dsi->second->flush();
+            memset(dsi->second->map(), 0, dsi->second->size);
+            dsi->second->sync_to_device();
         }
     }
 
@@ -835,15 +835,15 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
     head_n     = take;
     small_head = false;
     axera_cmm & hl = io.at("head_logits");
-    hl->invalidate(hl->vir, (size_t) head_rows_n * VOCAB * sizeof(float));
+    hl->sync_from_device(hl->map(), (size_t) head_rows_n * VOCAB * sizeof(float));
 }
 
 void moe_gqa::run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p4) {
     // the IO buffers are sized for a prefill page; a decode row writes a few bytes of each and cleans only those
     auto put = [&](const char * n, const void * v, size_t bytes) {
         axera_cmm & c = io.at(n);
-        memcpy(c->vir, v, bytes);
-        c->flush(c->vir, bytes);
+        memcpy(c->map(), v, bytes);
+        c->sync_to_device(c->map(), bytes);
     };
     put("x", x, H * sizeof(uint16_t));
     const int32_t p = rope_table ? p4[0] : 0;
@@ -863,14 +863,14 @@ void moe_gqa::run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p
     const int32_t loc[2] = { page, off };
     axera_cmm & idx = io.at("indices");
     GGML_ASSERT((size_t) (page + 1) * sizeof(int32_t) <= idx->size);
-    int32_t * ix = (int32_t *) idx->vir;
+    int32_t * ix = (int32_t *) idx->map();
     for (int i = 0; i <= page; ++i) ix[i] = i;
-    idx->flush(idx->vir, (size_t) (page + 1) * sizeof(int32_t));
+    idx->sync_to_device(idx->map(), (size_t) (page + 1) * sizeof(int32_t));
     put("indptr", ind, sizeof(ind));
     put("last_page_len", &hist_last, sizeof(hist_last));
     put("cache_location", loc, sizeof(loc));
     axera_cmm & hx = io.at("head_x");
-    memset(hx->vir, 0, hx->size);
+    memset(hx->map(), 0, hx->size);
     const int32_t zero = 0, one = 1;
     put("head_rows", &zero, sizeof(zero));
     put("head_run", &one, sizeof(one));
@@ -882,7 +882,7 @@ void moe_gqa::run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p
     GGML_ASSERT(dec.size() == 1);
     dec[0].k->run(dec[0].in, dec[0].out, "decode");
     axera_cmm & hl = io.at("head_logits");
-    hl->invalidate(hl->vir, VOCAB * sizeof(float));
+    hl->sync_from_device(hl->map(), VOCAB * sizeof(float));
     head_first = 0;  // the decode batch is one row: its logits row is batch row 0
     head_n     = 1;
     small_head = false;
@@ -908,7 +908,7 @@ bool moe_gqa::seq_run_pages(int64_t c0, int n, const uint16_t * x, const int32_t
         for (int i = 0; i < n; ++i) {
             run_decode_row(c0 + i, xr + (size_t) i * IN, p4 + (size_t) i * 4);
             if (i >= b0) {
-                memcpy(small_logits.data() + (size_t) (i - b0) * VOCAB, io.at("head_logits")->vir,
+                memcpy(small_logits.data() + (size_t) (i - b0) * VOCAB, io.at("head_logits")->map(),
                        (size_t) VOCAB * sizeof(float));
             }
         }
@@ -966,7 +966,7 @@ void moe_gqa::publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T) {
     if (n_out < T && !out_ids) {
         GGML_ABORT("%s: %d of %d output rows without row indices\n", tag.c_str(), n_out, T);
     }
-    const float * head_src = small_head ? small_logits.data() : (const float *) io.at("head_logits")->vir;
+    const float * head_src = small_head ? small_logits.data() : (const float *) io.at("head_logits")->map();
     // The scheduler may place result_output in the lazy host buffer instead of CMM; host memory needs no
     // cache maintenance, only a CMM output does.
     auto * dctx = ggml_backend_buffer_is_axera(logits->buffer)
@@ -980,7 +980,7 @@ void moe_gqa::publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T) {
         float * o = (float *) ((char *) logits->data + (size_t) r * logits->nb[1]);
         memcpy(o, head_src + (size_t) (row - head_first) * VOCAB, VOCAB * sizeof(float));
         if (dctx) {
-            dctx->flush(o, VOCAB * sizeof(float));
+            dctx->sync_to_device(o, VOCAB * sizeof(float));
             dctx->clean_p     = o;
             dctx->clean_n     = VOCAB * sizeof(float);
             dctx->clean_epoch = axera_graph_epoch;

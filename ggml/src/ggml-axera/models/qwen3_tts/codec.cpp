@@ -50,7 +50,7 @@ struct codec_packer {
     const ggml_tensor * T(const std::string & n) const { return names.at("a.gen.wav." + n); }
     ggml_bf16_t *       grow(size_t n) {
         GGML_ASSERT(used + n <= bank->size / sizeof(ggml_bf16_t));
-        ggml_bf16_t * p = (ggml_bf16_t *) bank->vir + used;
+        ggml_bf16_t * p = (ggml_bf16_t *) bank->map() + used;
         used += n;
         return p;
     }
@@ -191,7 +191,7 @@ void tts_codec::pack(const graph_names & names) {
         for (auto [c, n] : std::initializer_list<std::pair<axera_cmm *, const char *>>{ { &QW, "quant_w" }, { &UW, "up_w" }, { &DW, "dac_w" } }) {
             FILE * f = fopen((std::string(d) + "/" + n + ".bin").c_str(), "wb");
             if (f) {
-                fwrite((*c)->vir, 1, k.in_bytes(n), f);
+                fwrite((*c)->map(), 1, k.in_bytes(n), f);
                 fclose(f);
             }
         }
@@ -206,13 +206,13 @@ void tts_codec::bank(axera_cmm & c, const char * name, size_t n) {
     if (n * sizeof(ggml_bf16_t) != k.in_bytes(name)) {
         GGML_ABORT("axera qwen3_tts codec: %s: %zu bf16 packed, the kernel takes %zu bytes\n", name, n, k.in_bytes(name));
     }
-    c->flush();
+    c->sync_to_device();
 }
 
 void tts_codec::reset() {
     for (auto & [n, s] : cur) {
-        memset(s->vir, 0, s->size);
-        s->flush();
+        memset(s->map(), 0, s->size);
+        s->sync_to_device();
     }
 }
 
@@ -259,7 +259,7 @@ void tts_codec::run(const graph_names & names) {
     // the batch window by window (more frames than a window: e.g. ICL's reference codes as the decoder's context)
     for (int64_t t0 = 0; t0 < n;) {
         const int64_t P = P0 + t0, a = P % WIN, m = std::min<int64_t>(n - t0, WIN - a), b = a + m;
-        auto *        cb = (int32_t *) CODES_B->vir;
+        auto *        cb = (int32_t *) CODES_B->map();
         if (a == 0) {
             memset(cb, 0, WIN * CODES * sizeof(int32_t));
         }
@@ -268,10 +268,10 @@ void tts_codec::run(const graph_names & names) {
                 cb[(a + t) * CODES + g] = ((const int32_t *) codes->data)[g * n + t0 + t];
             }
         }
-        CODES_B->flush();
-        *(int32_t *) POS->vir = (int32_t) (P - a);
-        POS->flush();
-        std::vector<AX_ENGINE_IO_BUFFER_T> in(k.info->nInputSize), outs(k.info->nOutputSize);
+        CODES_B->sync_to_device();
+        *(int32_t *) POS->map() = (int32_t) (P - a);
+        POS->sync_to_device();
+        std::vector<axera_io_buffer> in(k.info->nInputSize), outs(k.info->nOutputSize);
         for (int i = 0; i < (int) k.info->nInputSize; ++i) {
             const std::string n_ = k.info->pInputs[i].pName;
             const axera_cmm * c  = n_ == "codes" ? &CODES_B : n_ == "pos" ? &POS : n_ == "quant_w" ? &QW : n_ == "up_w" ? &UW :
@@ -286,8 +286,8 @@ void tts_codec::run(const graph_names & names) {
             axera_timer tm("codec window (npu)");
             k.run(in, outs, "codec");
         }
-        WAV->invalidate(WAV->vir, (size_t) b * HOP * sizeof(float));
-        memcpy((float *) out->data + t0 * HOP, (const float *) WAV->vir + a * HOP, (size_t) m * HOP * sizeof(float));
+        WAV->sync_from_device(WAV->map(), (size_t) b * HOP * sizeof(float));
+        memcpy((float *) out->data + t0 * HOP, (const float *) WAV->map() + a * HOP, (size_t) m * HOP * sizeof(float));
         if (b == WIN) {  // a complete window: its end state is the next window's start
             for (auto & [s_, nn] : pair) {
                 std::swap(cur.at(s_), nxt.at(nn));
@@ -296,12 +296,12 @@ void tts_codec::run(const graph_names & names) {
         t0 += m;
     }
     if (ggml_backend_buffer_is_axera(out->buffer)) {
-        ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, ggml_nbytes(out));
+        ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, ggml_nbytes(out));
     }
     if (ggml_tensor * po = names.find("state_out_tfm_pos")) {
         *(float *) po->data = (float) (P0 + n);
         if (ggml_backend_buffer_is_axera(po->buffer)) {
-            ((ggml_backend_axera_buffer_context *) po->buffer->context)->flush(po->data, ggml_nbytes(po));
+            ((ggml_backend_axera_buffer_context *) po->buffer->context)->sync_to_device(po->data, ggml_nbytes(po));
         }
     }
 }

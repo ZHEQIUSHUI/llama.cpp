@@ -454,8 +454,8 @@ rope::rope(const ggml_tensor * rope_node, const ggml_tensor * inp_pos, int T) : 
 }
 
 void rope::rows(int t0, int n, ggml_backend_axera_buffer_context * cb, ggml_backend_axera_buffer_context * sb) const {
-    auto * c = (ggml_bf16_t *) cb->vir;
-    auto * s = (ggml_bf16_t *) sb->vir;
+    auto * c = (ggml_bf16_t *) cb->map();
+    auto * s = (ggml_bf16_t *) sb->map();
     for (int r = 0; r < n; ++r) {
         for (int i = 0; i < ROT / 2; ++i) {
             const int32_t p      = pos[(mrope ? sect[i] * T : 0) + t0 + r];
@@ -464,8 +464,8 @@ void rope::rows(int t0, int n, ggml_backend_axera_buffer_context * cb, ggml_back
             s[r * (ROT / 2) + i] = ggml_fp32_to_bf16(std::sin(a));
         }
     }
-    cb->flush(cb->vir, cb->size);
-    sb->flush(sb->vir, sb->size);
+    cb->sync_to_device(cb->map(), cb->size);
+    sb->sync_to_device(sb->map(), sb->size);
 }
 
 //
@@ -531,7 +531,7 @@ void output_norm(const graph_names & names, const std::vector<float> & h, int T)
         }
     });
     if (ggml_backend_buffer_is_axera(rn->buffer)) {
-        ((ggml_backend_axera_buffer_context *) rn->buffer->context)->flush(rn->data, ggml_nbytes(rn));
+        ((ggml_backend_axera_buffer_context *) rn->buffer->context)->sync_to_device(rn->data, ggml_nbytes(rn));
     }
 }
 
@@ -588,11 +588,14 @@ void output_head::bind_topk(const kernel & lm) {
     tbias = axera_cmm_alloc_nc(vp * sizeof(float));
     tmulp = axera_cmm_alloc_nc(vp * sizeof(float));
     tmuln = axera_cmm_alloc_nc(vp * sizeof(float));
-    std::fill((float *) tbias->vir, (float *) tbias->vir + vp, 0.0f);
-    std::fill((float *) tmulp->vir, (float *) tmulp->vir + vp, 1.0f);
-    std::fill((float *) tmuln->vir, (float *) tmuln->vir + vp, 1.0f);
+    std::fill((float *) tbias->map(), (float *) tbias->map() + vp, 0.0f);
+    std::fill((float *) tmulp->map(), (float *) tmulp->map() + vp, 1.0f);
+    std::fill((float *) tmuln->map(), (float *) tmuln->map() + vp, 1.0f);
     ttemp = axera_cmm_alloc_nc(sizeof(float));
-    *(float *) ttemp->vir = 1.0f;
+    *(float *) ttemp->map() = 1.0f;
+    for (const axera_cmm * b : { &tbias, &tmulp, &tmuln, &ttemp }) {
+        (*b)->sync_to_device();  // an AXCL shadow needs the H2D; native non-cacheable CMM sees the write already
+    }
     tval  = axera_cmm_alloc((size_t) tR * tK * sizeof(float));
     tids  = axera_cmm_alloc((size_t) tR * tK * sizeof(int32_t));
     tmax  = axera_cmm_alloc((size_t) tR * sizeof(float));
@@ -624,8 +627,8 @@ bool output_head::bind_fused(const kernel & lm, const ggml_tensor * output_weigh
     if (!fkw) {
         fkw = axera_cmm_alloc((size_t) K * sizeof(float));
     }
-    fin.assign(fk->info->nInputSize, AX_ENGINE_IO_BUFFER_T{});
-    fout.assign(fk->info->nOutputSize, AX_ENGINE_IO_BUFFER_T{});
+    fin.assign(fk->info->nInputSize, axera_io_buffer{});
+    fout.assign(fk->info->nOutputSize, axera_io_buffer{});
     fin[fk->input("norm_weight")] = axera_io(fkw, (size_t) K * sizeof(float));
     fin[fk->input("b_t")]         = axera_io(q, mx4 ? (size_t) N * K / 2 : (size_t) N * K);
     fin[fk->input("b_scale")]     = axera_io(s, (size_t) N * K / AXERA_MX_GROUP);
@@ -670,15 +673,15 @@ bool output_head::bind_norm_gemm(const kernel & lm, const ggml_tensor * output_w
     nbs2  = axera_cmm_alloc(sizeof(float));
     nout  = axera_cmm_alloc(8 * (size_t) N * sizeof(float));
     if (output_weight->type == GGML_TYPE_NVFP4) {
-        axera_copy_nvfp4_slice(output_weight, 0, N, (uint8_t *) nbt->vir, K / 2, (uint8_t *) nbs->vir, K / 16);
+        axera_copy_nvfp4_slice(output_weight, 0, N, (uint8_t *) nbt->map(), K / 2, (uint8_t *) nbs->map(), K / 16);
     } else {
-        ns2 = axera_quantize_nvfp4_slice(output_weight, 0, N, (uint8_t *) nbt->vir, K / 2, (uint8_t *) nbs->vir,
+        ns2 = axera_quantize_nvfp4_slice(output_weight, 0, N, (uint8_t *) nbt->map(), K / 2, (uint8_t *) nbs->map(),
                                          K / 16);
     }
-    *(float *) nbs2->vir = ns2;
-    nbs2->flush();
-    nbt->flush();
-    nbs->flush();
+    *(float *) nbs2->map() = ns2;
+    nbs2->sync_to_device();
+    nbt->sync_to_device();
+    nbs->sync_to_device();
     ngw = nullptr;
     axera_drop_mapped(output_weight, true);
     return true;
@@ -717,8 +720,8 @@ bool output_head::bind_combined(const kernel & lm, const ggml_tensor * output_we
     if (cVP > N) {
         cpad = axera_cmm_alloc((size_t) cVP * sizeof(float));
     }
-    cin.assign(ck->info->nInputSize, AX_ENGINE_IO_BUFFER_T{});
-    cout.assign(ck->info->nOutputSize, AX_ENGINE_IO_BUFFER_T{});
+    cin.assign(ck->info->nInputSize, axera_io_buffer{});
+    cout.assign(ck->info->nOutputSize, axera_io_buffer{});
     cin[ck->input("norm_w")] = axera_io(cnorm, (size_t) K * sizeof(float));
     cin[ck->input("w")]      = axera_io(q, mx4 ? (size_t) cVP * K / 2 : (size_t) cVP * K);
     cin[ck->input("s")]      = axera_io(s, (size_t) cVP * K / AXERA_MX_GROUP);
@@ -795,8 +798,8 @@ bool output_head::bind_combined4(const kernel & lm, const ggml_tensor * output_w
     c4m    = axera_cmm_alloc(sizeof(int32_t));
     c4ids  = axera_cmm_alloc(4 * sizeof(int32_t));
     c4top  = axera_cmm_alloc(4 * sizeof(float));
-    c4in.assign(c4k->info->nInputSize, AX_ENGINE_IO_BUFFER_T{});
-    c4out.assign(c4k->info->nOutputSize, AX_ENGINE_IO_BUFFER_T{});
+    c4in.assign(c4k->info->nInputSize, axera_io_buffer{});
+    c4out.assign(c4k->info->nOutputSize, axera_io_buffer{});
     c4in[c4k->input("norm_w")] = axera_io(c4norm, (size_t) K * sizeof(float));
     c4in[c4k->input("w")]      = axera_io(q, mx4 ? (size_t) N * K / 2 : (size_t) N * K);
     c4in[c4k->input("s")]      = axera_io(s, (size_t) N * K / AXERA_MX_GROUP);
@@ -861,10 +864,13 @@ bool output_head::bind_merged(const kernel & g, const ggml_tensor * output_weigh
         tbias = axera_cmm_alloc_nc((size_t) vp * sizeof(float));
         tmulp = axera_cmm_alloc_nc((size_t) vp * sizeof(float));
         tmuln = axera_cmm_alloc_nc((size_t) vp * sizeof(float));
-        std::fill((float *) tmulp->vir, (float *) tmulp->vir + vp, 1.0f);
-        std::fill((float *) tmuln->vir, (float *) tmuln->vir + vp, 1.0f);
+        std::fill((float *) tmulp->map(), (float *) tmulp->map() + vp, 1.0f);
+        std::fill((float *) tmuln->map(), (float *) tmuln->map() + vp, 1.0f);
         ttemp = axera_cmm_alloc_nc(sizeof(float));
-        *(float *) ttemp->vir = 1.0f;
+        *(float *) ttemp->map() = 1.0f;
+        for (const axera_cmm * b : { &tmulp, &tmuln, &ttemp }) {
+            (*b)->sync_to_device();
+        }
         tval = axera_cmm_alloc((size_t) tK * sizeof(float));
         tids = axera_cmm_alloc((size_t) tK * sizeof(int32_t));
         tmax = axera_cmm_alloc(sizeof(float));
@@ -942,18 +948,21 @@ void output_head::prepare_merged_topk() {
     int64_t                      gen = 0;
     npu_take_updates(upd, &gen);
     if (gen != tgen) {
-        std::fill((float *) tbias->vir, (float *) tbias->vir + tbias->size / sizeof(float), 0.0f);
-        std::fill((float *) tmulp->vir, (float *) tmulp->vir + tmulp->size / sizeof(float), 1.0f);
-        std::fill((float *) tmuln->vir, (float *) tmuln->vir + tmuln->size / sizeof(float), 1.0f);
+        std::fill((float *) tbias->map(), (float *) tbias->map() + tbias->size / sizeof(float), 0.0f);
+        std::fill((float *) tmulp->map(), (float *) tmulp->map() + tmulp->size / sizeof(float), 1.0f);
+        std::fill((float *) tmuln->map(), (float *) tmuln->map() + tmuln->size / sizeof(float), 1.0f);
         tgen = gen;
     }
     for (const auto & r : upd) {
         GGML_ASSERT(r.token >= 0 && r.token < N);
-        memcpy((float *) tbias->vir + r.token, &r.bias, sizeof(float));
-        memcpy((float *) tmulp->vir + r.token, &r.mul_pos, sizeof(float));
-        memcpy((float *) tmuln->vir + r.token, &r.mul_neg, sizeof(float));
+        memcpy((float *) tbias->map() + r.token, &r.bias, sizeof(float));
+        memcpy((float *) tmulp->map() + r.token, &r.mul_pos, sizeof(float));
+        memcpy((float *) tmuln->map() + r.token, &r.mul_neg, sizeof(float));
     }
-    *(float *) ttemp->vir = npu_get_options().temp;
+    *(float *) ttemp->map() = npu_get_options().temp;
+    for (const axera_cmm * b : { &tbias, &tmulp, &tmuln, &ttemp }) {
+        (*b)->sync_to_device();
+    }
 }
 
 void output_head::set_merged_norm(const float * w, int64_t K) {
@@ -963,8 +972,8 @@ void output_head::set_merged_norm(const float * w, int64_t K) {
     if (mgnorm == w) {
         return;
     }
-    memcpy(cnorm->vir, w, (size_t) K * sizeof(float));
-    cnorm->flush(cnorm->vir, (size_t) K * sizeof(float));
+    memcpy(cnorm->map(), w, (size_t) K * sizeof(float));
+    cnorm->sync_to_device(cnorm->map(), (size_t) K * sizeof(float));
     mgnorm = w;
 }
 
@@ -984,9 +993,9 @@ void output_head::finish_merged_decode(ggml_cgraph * g, const graph_names & name
         if (!mgl || mdirect) {
             return;
         }
-        mgl->invalidate(mgl->vir, (size_t) vp * sizeof(float));
+        mgl->sync_from_device(mgl->map(), (size_t) vp * sizeof(float));
         for (int r = 0; r < n_out; ++r) {
-            memcpy((char *) logits->data + (size_t) r * logits->nb[1], (const char *) mgl->vir,
+            memcpy((char *) logits->data + (size_t) r * logits->nb[1], (const char *) mgl->map(),
                    (size_t) N * sizeof(float));
         }
         dctx->clean_p     = logits->data;
@@ -995,21 +1004,21 @@ void output_head::finish_merged_decode(ggml_cgraph * g, const graph_names & name
     };
     const npu_opts opts = npu_get_options();
     if (opts.enabled && opts.K == tK) {
-        tval->invalidate(tval->vir, (size_t) tK * sizeof(float));
-        tids->invalidate(tids->vir, (size_t) tK * sizeof(int32_t));
-        tmax->invalidate(tmax->vir, sizeof(float));
-        tsum->invalidate(tsum->vir, sizeof(float));
-        memcpy(tv.data(), tval->vir, (size_t) tK * sizeof(float));
-        memcpy(ti.data(), tids->vir, (size_t) tK * sizeof(int32_t));
+        tval->sync_from_device(tval->map(), (size_t) tK * sizeof(float));
+        tids->sync_from_device(tids->map(), (size_t) tK * sizeof(int32_t));
+        tmax->sync_from_device(tmax->map(), sizeof(float));
+        tsum->sync_from_device(tsum->map(), sizeof(float));
+        memcpy(tv.data(), tval->map(), (size_t) tK * sizeof(float));
+        memcpy(ti.data(), tids->map(), (size_t) tK * sizeof(int32_t));
         std::vector<uint8_t> usable(1, 0);
         bool fits = true;
         if (opts.top_k == 0) {
-            const float vm = ((const float *) tmax->vir)[0];
+            const float vm = ((const float *) tmax->map())[0];
             if (opts.min_p > 0.0f && tv[(size_t) tK - 1] >= vm + opts.temp_minp * logf(opts.min_p)) {
                 fits = false;
             }
             if (fits && opts.top_p < 1.0f) {
-                const double thr = (double) opts.top_p * (double) ((const float *) tsum->vir)[0];
+                const double thr = (double) opts.top_p * (double) ((const float *) tsum->map())[0];
                 double       cum = 0.0;
                 int          last = -1;
                 for (int i = 0; i < tK; ++i) {
@@ -1025,7 +1034,7 @@ void output_head::finish_merged_decode(ggml_cgraph * g, const graph_names & name
             }
         }
         usable[0] = fits;
-        npu_publish(tv.data(), ti.data(), tK, 1, (const float *) tmax->vir, (const float *) tsum->vir, usable.data());
+        npu_publish(tv.data(), ti.data(), tK, 1, (const float *) tmax->map(), (const float *) tsum->map(), usable.data());
         if (!fits) {  // the sampler may need the full row, and the candidate list cannot serve it
             copy_logits();
         }
@@ -1046,10 +1055,10 @@ void output_head::finish_merged_decode(ggml_cgraph * g, const graph_names & name
     GGML_ASSERT(n_out == T);
     std::vector<int32_t> pids((size_t) n_out);
     std::vector<float>   pvals((size_t) n_out);
-    cids->invalidate(cids->vir, (size_t) n_out * sizeof(int32_t));
-    ctop->invalidate(ctop->vir, (size_t) n_out * sizeof(float));
-    memcpy(pids.data(), cids->vir, (size_t) n_out * sizeof(int32_t));
-    memcpy(pvals.data(), ctop->vir, (size_t) n_out * sizeof(float));
+    cids->sync_from_device(cids->map(), (size_t) n_out * sizeof(int32_t));
+    ctop->sync_from_device(ctop->map(), (size_t) n_out * sizeof(float));
+    memcpy(pids.data(), cids->map(), (size_t) n_out * sizeof(int32_t));
+    memcpy(pvals.data(), ctop->map(), (size_t) n_out * sizeof(float));
     const bool published = axera::argmax_publish(pids.data(), pvals.data(), n_out, logits->data,
                                                  (size_t) logits->nb[1]);
     // The sampler's fused-row take checks the published value against the host-visible logits row. When the head
@@ -1060,7 +1069,7 @@ void output_head::finish_merged_decode(ggml_cgraph * g, const graph_names & name
         copy_logits();
     } else {
         for (int r = 0; r < n_out; ++r) {
-            dctx->invalidate((char *) logits->data + (size_t) r * logits->nb[1], (size_t) N * sizeof(float));
+            dctx->sync_from_device((char *) logits->data + (size_t) r * logits->nb[1], (size_t) N * sizeof(float));
         }
     }
     if (!published) {
@@ -1096,8 +1105,8 @@ void output_head::run_combined(ggml_cgraph * g, const graph_names & names, const
     const float * gw = final_norm(hn, (int) K, &eps);
     GGML_ASSERT(gw && (eps == 1e-6f || eps == 1e-5f));
     if (gw != cgw) {
-        memcpy(cnorm->vir, gw, (size_t) K * sizeof(float));
-        cnorm->flush(cnorm->vir, (size_t) K * sizeof(float));
+        memcpy(cnorm->map(), gw, (size_t) K * sizeof(float));
+        cnorm->sync_to_device(cnorm->map(), (size_t) K * sizeof(float));
         cgw = gw;
     }
     ggml_tensor * out_ids = n_out < T ? names.find("out_ids") : nullptr;
@@ -1124,8 +1133,8 @@ void output_head::run_combined(ggml_cgraph * g, const graph_names & names, const
         if (single) {
             cin[ck->input("x")] = axera_io(*xb, (size_t) K * sizeof(ggml_bf16_t));
         } else {
-            ggml_fp32_to_bf16_row(xr, (ggml_bf16_t *) cx->vir, K);
-            cx->flush(cx->vir, (size_t) K * sizeof(ggml_bf16_t));
+            ggml_fp32_to_bf16_row(xr, (ggml_bf16_t *) cx->map(), K);
+            cx->sync_to_device(cx->map(), (size_t) K * sizeof(ggml_bf16_t));
             cin[ck->input("x")] = axera_io(cx, (size_t) K * sizeof(ggml_bf16_t));
         }
         float * o = (float *) ((char *) logits->data + (size_t) r * logits->nb[1]);
@@ -1135,20 +1144,20 @@ void output_head::run_combined(ggml_cgraph * g, const graph_names & names, const
             axera_timer tk("lm_head (combined)");
             ck->run(cin, cout, "output head (combined)");
             tk.stop();
-            cpad->invalidate(cpad->vir, (size_t) cVP * sizeof(float));
-            memcpy(o, cpad->vir, (size_t) N * sizeof(float));
+            cpad->sync_from_device(cpad->map(), (size_t) cVP * sizeof(float));
+            memcpy(o, cpad->map(), (size_t) N * sizeof(float));
         } else {
             // the output row is host-visible: flush a previous graph's CPU-dirty lines before the NPU writes it
-            dctx->flush(o, (size_t) N * sizeof(float));
+            dctx->sync_to_device(o, (size_t) N * sizeof(float));
             cout[ck->output("out")] = axera_io(dctx, o, (size_t) N * sizeof(float));
             axera_timer tk("lm_head (combined)");
             ck->run(cin, cout, "output head (combined)");
             tk.stop();
         }
-        cids->invalidate(cids->vir, sizeof(int32_t));
-        ctop->invalidate(ctop->vir, sizeof(float));
-        memcpy(&pids[(size_t) r], cids->vir, sizeof(int32_t));
-        memcpy(&pvals[(size_t) r], ctop->vir, sizeof(float));
+        cids->sync_from_device(cids->map(), sizeof(int32_t));
+        ctop->sync_from_device(ctop->map(), sizeof(float));
+        memcpy(&pids[(size_t) r], cids->map(), sizeof(int32_t));
+        memcpy(&pvals[(size_t) r], ctop->map(), sizeof(float));
     }
     const bool published = publish_argmax && axera::argmax_publish(pids.data(), pvals.data(), n_out, logits->data,
                                                                    (size_t) logits->nb[1]);
@@ -1157,7 +1166,7 @@ void output_head::run_combined(ggml_cgraph * g, const graph_names & names, const
     for (int r = 0; r < n_out; ++r) {
         float * o = (float *) ((char *) logits->data + (size_t) r * logits->nb[1]);
         if (cVP == N) {
-            dctx->invalidate(o, (size_t) N * sizeof(float));
+            dctx->sync_from_device(o, (size_t) N * sizeof(float));
         }
     }
     if (!published) {
@@ -1182,14 +1191,14 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     const float * gw = final_norm(hn, (int) K, &eps);
     GGML_ASSERT(gw && eps == 1e-6f && h.size() >= (size_t) 4 * K);
     if (gw != c4gw) {
-        memcpy(c4norm->vir, gw, (size_t) K * sizeof(float));
-        c4norm->flush(c4norm->vir, (size_t) K * sizeof(float));
+        memcpy(c4norm->map(), gw, (size_t) K * sizeof(float));
+        c4norm->sync_to_device(c4norm->map(), (size_t) K * sizeof(float));
         c4gw = gw;
     }
-    ggml_fp32_to_bf16_row(h.data(), (ggml_bf16_t *) c4x->vir, (int) (4 * K));
-    c4x->flush(c4x->vir, (size_t) 4 * K * sizeof(ggml_bf16_t));
-    *(int32_t *) c4m->vir = 4;
-    c4m->flush(c4m->vir, sizeof(int32_t));
+    ggml_fp32_to_bf16_row(h.data(), (ggml_bf16_t *) c4x->map(), (int) (4 * K));
+    c4x->sync_to_device(c4x->map(), (size_t) 4 * K * sizeof(ggml_bf16_t));
+    *(int32_t *) c4m->map() = 4;
+    c4m->sync_to_device(c4m->map(), sizeof(int32_t));
     c4in[c4k->input("x")] = axera_io(c4x, (size_t) 4 * K * sizeof(ggml_bf16_t));
     GGML_ASSERT(logits->nb[1] == N * sizeof(float));
     auto * dctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
@@ -1201,13 +1210,13 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     }
     // the host samples the verification rows from these full logits, so invalidate them whether or not the fused
     // rows were also published (a published run skips the copy, not the host's read)
-    dctx->invalidate(logits->data, (size_t) 4 * N * sizeof(float));
-    c4ids->invalidate(c4ids->vir, 4 * sizeof(int32_t));
-    c4top->invalidate(c4top->vir, 4 * sizeof(float));
+    dctx->sync_from_device(logits->data, (size_t) 4 * N * sizeof(float));
+    c4ids->sync_from_device(c4ids->map(), 4 * sizeof(int32_t));
+    c4top->sync_from_device(c4top->map(), 4 * sizeof(float));
     std::vector<int32_t> pids(4);
     std::vector<float>   pvals(4);
-    memcpy(pids.data(), c4ids->vir, 4 * sizeof(int32_t));
-    memcpy(pvals.data(), c4top->vir, 4 * sizeof(float));
+    memcpy(pids.data(), c4ids->map(), 4 * sizeof(int32_t));
+    memcpy(pvals.data(), c4top->map(), 4 * sizeof(float));
     if (!publish_argmax || !axera::argmax_publish(pids.data(), pvals.data(), 4, logits->data,
                                                   (size_t) logits->nb[1])) {
         dctx->clean_p     = (float *) logits->data;
@@ -1248,8 +1257,8 @@ void output_head::run_fused(ggml_cgraph * g, const graph_names & names, const ax
     float         eps;
     const float * gw = final_norm(hn, (int) K, &eps);
     if (gw != fgw) {
-        memcpy(fkw->vir, gw, (size_t) K * sizeof(float));
-        fkw->flush();
+        memcpy(fkw->map(), gw, (size_t) K * sizeof(float));
+        fkw->sync_to_device();
         fgw = gw;
     }
     auto * dctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
@@ -1261,7 +1270,7 @@ void output_head::run_fused(ggml_cgraph * g, const graph_names & names, const ax
     fk->run(fin, fout, "output head (fused)");
     tl.stop();
     axera_timer ti("lm_head (fused): invalidate");
-    dctx->invalidate(o, (size_t) N * sizeof(float));
+    dctx->sync_from_device(o, (size_t) N * sizeof(float));
     ti.stop();
     dctx->clean_p     = o;
     dctx->clean_n     = (size_t) N * sizeof(float);
@@ -1305,11 +1314,11 @@ void output_head::bind_draft(const kernel & dlm, const std::vector<int32_t> & id
     axera_host_pool().run(NS, [&](int64_t i) {
         const int64_t r = ids[i];
         GGML_ASSERT(r >= 0 && r < N && (i == 0 || ids[i - 1] < r));
-        memcpy((uint8_t *) dq->vir + i * rowb, (const uint8_t *) q->vir + r * rowb, rowb);
-        memcpy((uint8_t *) ds->vir + i * (K / AXERA_MX_GROUP), (const uint8_t *) s->vir + r * (K / AXERA_MX_GROUP), K / AXERA_MX_GROUP);
+        memcpy((uint8_t *) dq->map() + i * rowb, (const uint8_t *) q->map() + r * rowb, rowb);
+        memcpy((uint8_t *) ds->map() + i * (K / AXERA_MX_GROUP), (const uint8_t *) s->map() + r * (K / AXERA_MX_GROUP), K / AXERA_MX_GROUP);
     });
-    dq->flush();
-    ds->flush();
+    dq->sync_to_device();
+    ds->sync_to_device();
 }
 
 void output_head::bind_verify(const kernel & lm) {
@@ -1331,9 +1340,9 @@ void output_head::bind_verify(const kernel & lm) {
 int32_t output_head::draft_argmax_row(const ggml_bf16_t * row, float * logit) {
     GGML_ASSERT(dk && dargmax && did && dtop);
     const size_t K = (size_t) w->ne[0];
-    memcpy(x->vir, row, K * sizeof(ggml_bf16_t));
-    x->flush(x->vir, K * sizeof(ggml_bf16_t));
-    std::vector<AX_ENGINE_IO_BUFFER_T> din(dk->info->nInputSize), dout(dk->info->nOutputSize);
+    memcpy(x->map(), row, K * sizeof(ggml_bf16_t));
+    x->sync_to_device(x->map(), K * sizeof(ggml_bf16_t));
+    std::vector<axera_io_buffer> din(dk->info->nInputSize), dout(dk->info->nOutputSize);
     din[dk->input("x")]            = axera_io(x, K * sizeof(ggml_bf16_t));
     din[dk->input("w")]            = axera_io(dq);
     din[dk->input("s")]            = axera_io(ds);
@@ -1341,11 +1350,11 @@ int32_t output_head::draft_argmax_row(const ggml_bf16_t * row, float * logit) {
     dout[dk->output("top_logits")] = axera_io(dtop, sizeof(float));
     axera_timer tl("lm_head (draft chain)");
     dk->run(din, dout, "draft head (argmax)");
-    did->invalidate(did->vir, sizeof(int32_t));
-    dtop->invalidate(dtop->vir, sizeof(float));
+    did->sync_from_device(did->map(), sizeof(int32_t));
+    dtop->sync_from_device(dtop->map(), sizeof(float));
     int32_t lid = 0;
-    memcpy(&lid, did->vir, sizeof(int32_t));
-    memcpy(logit, dtop->vir, sizeof(float));
+    memcpy(&lid, did->map(), sizeof(int32_t));
+    memcpy(logit, dtop->map(), sizeof(float));
     GGML_ASSERT(lid >= 0 && lid < (int32_t) dids.size());
     return dids[(size_t) lid];
 }
@@ -1395,8 +1404,8 @@ int output_head::full_row(int32_t idx, float * out, int32_t n) {
     if (mg) {  // the merged group kernel already wrote every full logits row
         if (mgl && !mdirect) {  // not copied to the graph row: read the padded row from the head's buffer
             const int64_t vp = (int64_t) (mgl->size / sizeof(float));
-            mgl->invalidate(mgl->vir, (size_t) vp * sizeof(float));
-            memcpy(out, (const char *) mgl->vir + (size_t) r * (size_t) vp * sizeof(float), (size_t) N * sizeof(float));
+            mgl->sync_from_device(mgl->map(), (size_t) vp * sizeof(float));
+            memcpy(out, (const char *) mgl->map() + (size_t) r * (size_t) vp * sizeof(float), (size_t) N * sizeof(float));
             return 1;
         }
         if (!flogits || r >= fn_out) {
@@ -1404,47 +1413,47 @@ int output_head::full_row(int32_t idx, float * out, int32_t n) {
         }
         const char * src = (const char *) flogits->data + (size_t) r * fstride;
         if (fdctx) {
-            ((ggml_backend_axera_buffer_context *) fdctx)->invalidate((void *) src, (size_t) N * sizeof(float));
+            ((ggml_backend_axera_buffer_context *) fdctx)->sync_from_device((void *) src, (size_t) N * sizeof(float));
         }
         memcpy(out, src, (size_t) N * sizeof(float));
         return 1;
     }
     if (ck) {  // the top-k path kept the pre-norm row, and the combined kernel writes the full fallback row
         const float * xr = fy.data() + (size_t) r * K;
-        ggml_fp32_to_bf16_row(xr, (ggml_bf16_t *) cx->vir, K);
-        cx->flush(cx->vir, K * sizeof(ggml_bf16_t));
+        ggml_fp32_to_bf16_row(xr, (ggml_bf16_t *) cx->map(), K);
+        cx->sync_to_device(cx->map(), K * sizeof(ggml_bf16_t));
         if (!ffull) {
             ffull = axera_cmm_alloc((size_t) (cVP > N ? cVP : N) * sizeof(float));
         }
         cin[ck->input("x")] = axera_io(cx, (size_t) K * sizeof(ggml_bf16_t));
         cout[ck->output("out")] = axera_io(ffull, (size_t) (cVP > N ? cVP : N) * sizeof(float));
         ck->run(cin, cout, "output head (combined fallback row)");
-        ffull->invalidate(ffull->vir, (size_t) (cVP > N ? cVP : N) * sizeof(float));
-        memcpy(out, (const float *) ffull->vir, (size_t) N * sizeof(float));
+        ffull->sync_from_device(ffull->map(), (size_t) (cVP > N ? cVP : N) * sizeof(float));
+        memcpy(out, (const float *) ffull->map(), (size_t) N * sizeof(float));
         return 1;
     }
-    ggml_fp32_to_bf16_row(fy.data() + (size_t) r * K, (ggml_bf16_t *) x->vir, K);
-    x->flush(x->vir, K * sizeof(ggml_bf16_t));
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(k->info->nInputSize), out_io(k->info->nOutputSize);
+    ggml_fp32_to_bf16_row(fy.data() + (size_t) r * K, (ggml_bf16_t *) x->map(), K);
+    x->sync_to_device(x->map(), K * sizeof(ggml_bf16_t));
+    std::vector<axera_io_buffer> in(k->info->nInputSize), out_io(k->info->nOutputSize);
     in[k->input("x")] = axera_io(x);
     in[k->input("w")] = axera_io(q, N * K / 2);
     in[k->input("s")] = axera_io(s, N * K / AXERA_MX_GROUP);
     if (R > 1) {
-        *(int32_t *) mk->vir = 1;
-        mk->flush();
+        *(int32_t *) mk->map() = 1;
+        mk->sync_to_device();
         in[k->input("m")] = axera_io(mk);
         out_io[k->output("out")] = axera_io(yk);
         k->run(in, out_io, "output head (fallback row)");
-        yk->invalidate(yk->vir, N * sizeof(float));
-        memcpy(out, (const float *) yk->vir, N * sizeof(float));
+        yk->sync_from_device(yk->map(), N * sizeof(float));
+        memcpy(out, (const float *) yk->map(), N * sizeof(float));
     } else {
         if (!ffull) {
             ffull = axera_cmm_alloc(N * sizeof(float));
         }
         out_io[k->output("out")] = axera_io(ffull);
         k->run(in, out_io, "output head (fallback row)");
-        ffull->invalidate(ffull->vir, N * sizeof(float));
-        memcpy(out, (const float *) ffull->vir, N * sizeof(float));
+        ffull->sync_from_device(ffull->map(), N * sizeof(float));
+        memcpy(out, (const float *) ffull->map(), N * sizeof(float));
     }
     return 1;
 }
@@ -1487,8 +1496,8 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
     const float * gw    = final_norm(hn, (int) K, &eps);
     const int     n_out = (int) logits->ne[1];
     if (ck && gw != cgw) {
-        memcpy(cnorm->vir, gw, (size_t) K * sizeof(float));
-        cnorm->flush(cnorm->vir, (size_t) K * sizeof(float));
+        memcpy(cnorm->map(), gw, (size_t) K * sizeof(float));
+        cnorm->sync_to_device(cnorm->map(), (size_t) K * sizeof(float));
         cgw = gw;
     }
     // the output rows: the GET_ROWS index that crops the last layer or the final norm to the outputs
@@ -1544,16 +1553,16 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
     }
     thn.stop();
     if (rn && ggml_backend_buffer_is_axera(rn->buffer)) {
-        ((ggml_backend_axera_buffer_context *) rn->buffer->context)->flush(rn->data, ggml_nbytes(rn));
+        ((ggml_backend_axera_buffer_context *) rn->buffer->context)->sync_to_device(rn->data, ggml_nbytes(rn));
     }
     if (nk) {  // the upstream rmsnorm_gemm head: it normalizes the [8,K] bf16 tile itself
         axera_timer tm("lm_head (rmsnorm_gemm)");
         if (gw != ngw) {
-            memcpy(nnorm->vir, gw, (size_t) K * sizeof(float));
-            nnorm->flush(nnorm->vir, (size_t) K * sizeof(float));
+            memcpy(nnorm->map(), gw, (size_t) K * sizeof(float));
+            nnorm->sync_to_device(nnorm->map(), (size_t) K * sizeof(float));
             ngw = gw;
         }
-        std::vector<AX_ENGINE_IO_BUFFER_T> in(nk->info->nInputSize), out(nk->info->nOutputSize);
+        std::vector<axera_io_buffer> in(nk->info->nInputSize), out(nk->info->nOutputSize);
         in[nk->input("a")]           = axera_io(na, 8 * (size_t) K * sizeof(ggml_bf16_t));
         in[nk->input("norm_weight")] = axera_io(nnorm, (size_t) K * sizeof(float));
         in[nk->input("b_t")]         = axera_io(nbt, (size_t) N * K / 2);
@@ -1565,15 +1574,15 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
         for (int r = 0; r < n_out; ++r) {
             const int row = out_ids ? ((const int32_t *) out_ids->data)[r] : row_base + r;
             GGML_ASSERT(row >= 0 && row < T);
-            memset(na->vir, 0, 8 * (size_t) K * sizeof(ggml_bf16_t));
-            ggml_fp32_to_bf16_row(h.data() + (size_t) row * K, (ggml_bf16_t *) na->vir, K);
-            na->flush(na->vir, 8 * (size_t) K * sizeof(ggml_bf16_t));
+            memset(na->map(), 0, 8 * (size_t) K * sizeof(ggml_bf16_t));
+            ggml_fp32_to_bf16_row(h.data() + (size_t) row * K, (ggml_bf16_t *) na->map(), K);
+            na->sync_to_device(na->map(), 8 * (size_t) K * sizeof(ggml_bf16_t));
             nk->run(in, out, "lm_head (rmsnorm_gemm)");
-            nout->invalidate(nout->vir, (size_t) N * sizeof(float));
+            nout->sync_from_device(nout->map(), (size_t) N * sizeof(float));
             float * o = (float *) ((char *) dst->data + r * dst->nb[1]);
-            memcpy(o, nout->vir, (size_t) N * sizeof(float));
+            memcpy(o, nout->map(), (size_t) N * sizeof(float));
             if (dctx2) {
-                dctx2->flush(o, (size_t) N * sizeof(float));
+                dctx2->sync_to_device(o, (size_t) N * sizeof(float));
                 dctx2->clean_p     = o;
                 dctx2->clean_n     = (size_t) N * sizeof(float);
                 dctx2->clean_epoch = axera_graph_epoch;
@@ -1596,33 +1605,36 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
         if (opts.enabled && opts.K == tK) {
             for (int r = 0; r < tR; ++r) {
                 if (r < n_out) {
-                    ggml_fp32_to_bf16_row(y.data() + (size_t) r * K, (ggml_bf16_t *) tx->vir + (size_t) r * K, K);
+                    ggml_fp32_to_bf16_row(y.data() + (size_t) r * K, (ggml_bf16_t *) tx->map() + (size_t) r * K, K);
                 } else {
-                    memset((ggml_bf16_t *) tx->vir + (size_t) r * K, 0, K * sizeof(ggml_bf16_t));
+                    memset((ggml_bf16_t *) tx->map() + (size_t) r * K, 0, K * sizeof(ggml_bf16_t));
                 }
             }
-            tx->flush(tx->vir, (size_t) tR * K * sizeof(ggml_bf16_t));
+            tx->sync_to_device(tx->map(), (size_t) tR * K * sizeof(ggml_bf16_t));
             std::vector<npu_penalty_row> upd;
             int64_t                      gen = 0;
             npu_take_updates(upd, &gen);
             if (gen != tgen) {  // a new request (or a reset): the neutral state
-                std::fill((float *) tbias->vir, (float *) tbias->vir + vp, 0.0f);
-                std::fill((float *) tmulp->vir, (float *) tmulp->vir + vp, 1.0f);
-                std::fill((float *) tmuln->vir, (float *) tmuln->vir + vp, 1.0f);
+                std::fill((float *) tbias->map(), (float *) tbias->map() + vp, 0.0f);
+                std::fill((float *) tmulp->map(), (float *) tmulp->map() + vp, 1.0f);
+                std::fill((float *) tmuln->map(), (float *) tmuln->map() + vp, 1.0f);
                 tgen = gen;
             }
             for (const auto & r : upd) {
                 GGML_ASSERT(r.token >= 0 && r.token < N);
-                memcpy((float *) tbias->vir + r.token, &r.bias,    sizeof(float));
-                memcpy((float *) tmulp->vir + r.token, &r.mul_pos, sizeof(float));
-                memcpy((float *) tmuln->vir + r.token, &r.mul_neg, sizeof(float));
+                memcpy((float *) tbias->map() + r.token, &r.bias,    sizeof(float));
+                memcpy((float *) tmulp->map() + r.token, &r.mul_pos, sizeof(float));
+                memcpy((float *) tmuln->map() + r.token, &r.mul_neg, sizeof(float));
             }
-            *(float *) ttemp->vir = opts.temp;
+            *(float *) ttemp->map() = opts.temp;
+            for (const axera_cmm * b : { &tbias, &tmulp, &tmuln, &ttemp }) {
+                (*b)->sync_to_device();
+            }
             if (tR > 1) {
-                *(int32_t *) tkm->vir = n_out;
-                tkm->flush();
+                *(int32_t *) tkm->map() = n_out;
+                tkm->sync_to_device();
             }
-            std::vector<AX_ENGINE_IO_BUFFER_T> tin(tk->info->nInputSize), tout(tk->info->nOutputSize);
+            std::vector<axera_io_buffer> tin(tk->info->nInputSize), tout(tk->info->nOutputSize);
             tin[tk->input("x")]       = axera_io(tx, (size_t) tR * K * sizeof(ggml_bf16_t));
             tin[tk->input("w")]       = axera_io(q, mx4 ? (size_t) vp * K / 2 : (size_t) vp * K);
             tin[tk->input("s")]       = axera_io(s, vp * K / AXERA_MX_GROUP);
@@ -1641,17 +1653,17 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
                 axera_timer ttk("lm_head.topk");
                 tk->run(tin, tout, "lm_head.topk");
             }
-            tval->invalidate(tval->vir, (size_t) tR * tK * sizeof(float));
-            tids->invalidate(tids->vir, (size_t) tR * tK * sizeof(int32_t));
-            tmax->invalidate(tmax->vir, (size_t) tR * sizeof(float));
-            tsum->invalidate(tsum->vir, (size_t) tR * sizeof(float));
-            memcpy(tv.data(), tval->vir, (size_t) tR * tK * sizeof(float));
-            memcpy(ti.data(), tids->vir, (size_t) tR * tK * sizeof(int32_t));
+            tval->sync_from_device(tval->map(), (size_t) tR * tK * sizeof(float));
+            tids->sync_from_device(tids->map(), (size_t) tR * tK * sizeof(int32_t));
+            tmax->sync_from_device(tmax->map(), (size_t) tR * sizeof(float));
+            tsum->sync_from_device(tsum->map(), (size_t) tR * sizeof(float));
+            memcpy(tv.data(), tval->map(), (size_t) tR * tK * sizeof(float));
+            memcpy(ti.data(), tids->map(), (size_t) tR * tK * sizeof(int32_t));
             std::vector<uint8_t> usable(tR, 0);
             for (int r = 0; r < n_out; ++r) {
                 const float * vr = tv.data() + (size_t) r * tK;
-                const float   vm = ((const float *) tmax->vir)[r];
-                const float   zs = ((const float *) tsum->vir)[r];
+                const float   vm = ((const float *) tmax->map())[r];
+                const float   zs = ((const float *) tsum->map())[r];
                 // with no top-k the chain's top-p normalises over the whole vocabulary: the K candidates are enough only
                 // when the nucleus (and the min-p set) ends inside them. Otherwise this row needs its full logits.
                 bool fits = true;
@@ -1679,7 +1691,7 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
                 }
                 usable[r] = fits;
             }
-            npu_publish(tv.data(), ti.data(), tK, n_out, (const float *) tmax->vir, (const float *) tsum->vir,
+            npu_publish(tv.data(), ti.data(), tK, n_out, (const float *) tmax->map(), (const float *) tsum->map(),
                         usable.data());
             // the sampler's per-row fallback: the rows of this run, their normed inputs and the graph's logits
             flogits = logits;
@@ -1700,9 +1712,9 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
     if (draft && dk && n_out == 1 && !(last && rows[0] == T - 1)) {  // the draft head
         draft = false;
         axera_timer tl("lm_head (draft)");
-        ggml_fp32_to_bf16_row(y.data(), (ggml_bf16_t *) x->vir, K);
-        x->flush(x->vir, K * sizeof(ggml_bf16_t));
-        std::vector<AX_ENGINE_IO_BUFFER_T> din(dk->info->nInputSize), dout(dk->info->nOutputSize);
+        ggml_fp32_to_bf16_row(y.data(), (ggml_bf16_t *) x->map(), K);
+        x->sync_to_device(x->map(), K * sizeof(ggml_bf16_t));
+        std::vector<axera_io_buffer> din(dk->info->nInputSize), dout(dk->info->nOutputSize);
         din[dk->input("x")]   = axera_io(x, K * sizeof(ggml_bf16_t));
         din[dk->input("w")]   = axera_io(dq);
         din[dk->input("s")]   = axera_io(ds);
@@ -1710,13 +1722,13 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
             dout[dk->output("ids")]        = axera_io(did, sizeof(int32_t));
             dout[dk->output("top_logits")] = axera_io(dtop, sizeof(float));
             dk->run(din, dout, "draft head (argmax)");
-            did->invalidate(did->vir, sizeof(int32_t));
-            dtop->invalidate(dtop->vir, sizeof(float));
+            did->sync_from_device(did->map(), sizeof(int32_t));
+            dtop->sync_from_device(dtop->map(), sizeof(float));
             tl.stop();
             int32_t lid = 0;
             float   lv  = 0.0f;
-            memcpy(&lid, did->vir, sizeof(int32_t));
-            memcpy(&lv, dtop->vir, sizeof(float));
+            memcpy(&lid, did->map(), sizeof(int32_t));
+            memcpy(&lv, dtop->map(), sizeof(float));
             GGML_ASSERT(lid >= 0 && lid < (int32_t) dids.size());
             const int32_t gid = dids[(size_t) lid];
             float *       o   = (float *) dst->data;
@@ -1726,7 +1738,7 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
             if (!axera::argmax_wanted()) {  // no fused sampler (A/B): the full-row greedy scan needs the whole row
                 std::fill(o, o + N, -INFINITY);
                 o[gid] = lv;
-                if (dctx) dctx->flush(o, N * sizeof(float));
+                if (dctx) dctx->sync_to_device(o, N * sizeof(float));
             }
             dargmax_id  = gid;
             dargmax_pub = true;
@@ -1741,11 +1753,11 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
         }
         dout[dk->output("out")] = axera_io(dy);
         dk->run(din, dout, "draft head");
-        dy->invalidate();
+        dy->sync_from_device();
         tl.stop();
         axera_timer   tf("lm_head (draft): logits");
         float *       o  = (float *) dst->data;
-        const float * yv = (const float *) dy->vir;
+        const float * yv = (const float *) dy->map();
         bool          tk = false;
         for (int i = 0; i < g->n_nodes && !tk; i++) {
             tk = g->nodes[i]->op == GGML_OP_TOP_K && g->nodes[i]->ne[0] <= 64;
@@ -1772,7 +1784,7 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
     const kernel * kk = kv && n_out > 1 ? kv : k;
     const int      Rk = kk && kk->find_input("m") >= 0 ? (int) (kk->in_bytes("x") / (K * sizeof(ggml_bf16_t))) : 1;
     axera_timer tl(kk ? "lm_head" : "lm_head (cpu)");
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(kk ? kk->info->nInputSize : 0), out(kk ? kk->info->nOutputSize : 0);
+    std::vector<axera_io_buffer> in(kk ? kk->info->nInputSize : 0), out(kk ? kk->info->nOutputSize : 0);
     if (kk) {
         in[kk->input("x")] = axera_io(x);
         in[kk->input("w")] = axera_io(q, mx4 ? N * K / 2 : N * K);
@@ -1796,19 +1808,19 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
                     o[n] = a;
                 });
             }
-            if (dctx) dctx->flush(o, N * sizeof(float));
+            if (dctx) dctx->sync_to_device(o, N * sizeof(float));
             continue;
         }
         if (Rk > 1) {  // (R rows per call, below)
             kr.push_back(r);
             continue;
         }
-        ggml_fp32_to_bf16_row(y.data() + (size_t) r * K, (ggml_bf16_t *) x->vir, K);
-        x->flush(x->vir, K * sizeof(ggml_bf16_t));
-        dctx->flush(o, N * sizeof(float));
+        ggml_fp32_to_bf16_row(y.data() + (size_t) r * K, (ggml_bf16_t *) x->map(), K);
+        x->sync_to_device(x->map(), K * sizeof(ggml_bf16_t));
+        dctx->sync_to_device(o, N * sizeof(float));
         out[kk->output("out")] = axera_io(dctx, o, (uint32_t) (N * sizeof(float)));
         kk->run(in, out, "output head");
-        dctx->invalidate(o, N * sizeof(float));
+        dctx->sync_from_device(o, N * sizeof(float));
         dctx->clean_p     = o;  // the host reads these logits back without more cache maintenance this graph
         dctx->clean_n     = N * sizeof(float);
         dctx->clean_epoch = axera_graph_epoch;
@@ -1816,20 +1828,20 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
     for (size_t i0 = 0; i0 < kr.size(); i0 += Rk) {  // the kernel's rows R at a time, the weights read once per call
         const int nr = (int) std::min<size_t>(Rk, kr.size() - i0);
         for (int j = 0; j < nr; ++j) {
-            ggml_fp32_to_bf16_row(y.data() + (size_t) kr[i0 + j] * K, (ggml_bf16_t *) x->vir + (size_t) j * K, K);
+            ggml_fp32_to_bf16_row(y.data() + (size_t) kr[i0 + j] * K, (ggml_bf16_t *) x->map() + (size_t) j * K, K);
         }
-        x->flush();
-        *(int32_t *) mk->vir = nr;
-        mk->flush();
+        x->sync_to_device();
+        *(int32_t *) mk->map() = nr;
+        mk->sync_to_device();
         in[kk->input("m")] = axera_io(mk);
         // R consecutive logits rows: the kernel writes them in place (a verification batch), else through y
         const bool direct = nr == Rk && kr[i0 + Rk - 1] == kr[i0] + Rk - 1 && dst->nb[1] == N * sizeof(float);
         if (direct) {
             float * o = (float *) ((char *) dst->data + kr[i0] * dst->nb[1]);
-            dctx->flush(o, (size_t) Rk * N * sizeof(float));
+            dctx->sync_to_device(o, (size_t) Rk * N * sizeof(float));
             out[kk->output("out")] = axera_io(dctx, o, (uint32_t) (Rk * N * sizeof(float)));
             kk->run(in, out, "output head");
-            dctx->invalidate(o, (size_t) Rk * N * sizeof(float));
+            dctx->sync_from_device(o, (size_t) Rk * N * sizeof(float));
             dctx->clean_p     = o;
             dctx->clean_n     = (size_t) Rk * N * sizeof(float);
             dctx->clean_epoch = axera_graph_epoch;
@@ -1837,11 +1849,11 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
         }
         out[kk->output("out")] = axera_io(yk);
         kk->run(in, out, "output head");
-        yk->invalidate(yk->vir, (size_t) nr * N * sizeof(float));
+        yk->sync_from_device(yk->map(), (size_t) nr * N * sizeof(float));
         for (int j = 0; j < nr; ++j) {
             float * o = (float *) ((char *) dst->data + kr[i0 + j] * dst->nb[1]);
-            memcpy(o, (const float *) yk->vir + (size_t) j * N, N * sizeof(float));
-            if (dctx) dctx->flush(o, N * sizeof(float));
+            memcpy(o, (const float *) yk->map() + (size_t) j * N, N * sizeof(float));
+            if (dctx) dctx->sync_to_device(o, N * sizeof(float));
         }
     }
     tl.stop();
@@ -1884,7 +1896,7 @@ void output_head::after(ggml_cgraph * g, const graph_names & names) {
             int32_t * o = (int32_t *) n->data;
             std::fill(o, o + n->ne[0], dargmax_id);
             if (ggml_backend_buffer_is_axera(n->buffer)) {
-                ((ggml_backend_axera_buffer_context *) n->buffer->context)->flush(n->data, ggml_nbytes(n));
+                ((ggml_backend_axera_buffer_context *) n->buffer->context)->sync_to_device(n->data, ggml_nbytes(n));
             }
             i0 = i + 1;
             continue;
@@ -1923,7 +1935,7 @@ bool pad_rows(ggml_tensor * n) {
         }
     }
     if (ggml_backend_buffer_is_axera(n->buffer) && !top_k_draft) {  // (a draft head's: only the host reads it)
-        ((ggml_backend_axera_buffer_context *) n->buffer->context)->flush(n->data, ggml_nbytes(n));
+        ((ggml_backend_axera_buffer_context *) n->buffer->context)->sync_to_device(n->data, ggml_nbytes(n));
     }
     return true;
 }
@@ -1940,7 +1952,7 @@ void top_k_rows(ggml_tensor * n) {
         // the draft head's row: its vocabulary's logits (in dy, ids ascending); the rest are -inf (and padding)
         // one pass per worker keeping its K best (sorted, ties: the lower index first), then the workers' merged
         const auto &  ids = top_k_draft->dids;
-        const float * y   = (const float *) top_k_draft->dy->vir;
+        const float * y   = (const float *) top_k_draft->dy->map();
         const int64_t NS  = (int64_t) ids.size();
         const int     P   = (int) std::min<int64_t>(8, std::max<int64_t>(1, NS / 8192));
         auto better = [y](int32_t a, int32_t b) { return y[a] > y[b] || (y[a] == y[b] && a < b); };
@@ -1980,7 +1992,7 @@ void top_k_rows(ggml_tensor * n) {
             std::swap(o[0], o[1]);
         }
         if (ggml_backend_buffer_is_axera(n->buffer)) {
-            ((ggml_backend_axera_buffer_context *) n->buffer->context)->flush(n->data, ggml_nbytes(n));
+            ((ggml_backend_axera_buffer_context *) n->buffer->context)->sync_to_device(n->data, ggml_nbytes(n));
         }
         return;
     }
@@ -2011,7 +2023,7 @@ void top_k_rows(ggml_tensor * n) {
         }
     }
     if (ggml_backend_buffer_is_axera(n->buffer)) {
-        ((ggml_backend_axera_buffer_context *) n->buffer->context)->flush(n->data, ggml_nbytes(n));
+        ((ggml_backend_axera_buffer_context *) n->buffer->context)->sync_to_device(n->data, ggml_nbytes(n));
     }
 }
 

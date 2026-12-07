@@ -561,7 +561,7 @@ class qwen3_tts final : public model {
         const kernel *                     k = nullptr;
         const ggml_tensor *                bound = nullptr;
         int                                top_k = 0;
-        std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+        std::vector<axera_io_buffer> in, out;
         std::vector<axera_cmm>             own;
         axera_cmm                          E0, E1, RND, CS, PN, MASK, TOPK;
         ggml_backend_axera_buffer_context * codes = nullptr;  // (one of own)
@@ -598,30 +598,30 @@ std::pair<const ggml_backend_axera_buffer_context *, void *> qwen3_tts::bf16(con
         auto & c = w[{ (const char *) root->data + a->ne[0], ggml_nbytes(a) }];
         if (!c) {
             c = axera_cmm_alloc(bytes);
-            if (!cont_bf16(a, rows, (ggml_bf16_t *) c->vir)) {
-                to_bf16(a, rows, (ggml_bf16_t *) c->vir);
+            if (!cont_bf16(a, rows, (ggml_bf16_t *) c->map())) {
+                to_bf16(a, rows, (ggml_bf16_t *) c->map());
             }
-            c->flush(c->vir, bytes);
+            c->sync_to_device(c->map(), bytes);
             axera_drop_mapped(root);
         }
-        return { c.get(), c->vir };
+        return { c.get(), c->map() };
     }
     if (is_weight(a)) {
         auto & c = w[{ a->data, ggml_nbytes(a) }];
         if (!c) {
             c = axera_cmm_alloc(bytes);
-            to_bf16(a, rows, (ggml_bf16_t *) c->vir);
-            c->flush(c->vir, bytes);
+            to_bf16(a, rows, (ggml_bf16_t *) c->map());
+            c->sync_to_device(c->map(), bytes);
             axera_drop_mapped(a);
         }
-        return { c.get(), c->vir };
+        return { c.get(), c->map() };
     }
     if (!t || t->size < bytes) {
         t = axera_cmm_alloc_nc(bytes);  // written by the host only: no cache to clean before the NPU reads it
     }
-    to_bf16(a, rows, (ggml_bf16_t *) t->vir);
-    t->flush(t->vir, bytes);
-    return { t.get(), t->vir };
+    to_bf16(a, rows, (ggml_bf16_t *) t->map());
+    t->sync_to_device(t->map(), bytes);
+    return { t.get(), t->map() };
 }
 
 // a 1-D IM2COL (ggml's rows [OW][IC][KW] of a convolution's input) written as bf16 rows into t, on the host workers:
@@ -635,7 +635,7 @@ std::pair<const ggml_backend_axera_buffer_context *, void *> qwen3_tts::im2col_b
     if (!t || t->size < bytes) {
         t = axera_cmm_alloc_nc(bytes);
     }
-    auto *        dst = (ggml_bf16_t *) t->vir;
+    auto *        dst = (ggml_bf16_t *) t->map();
     const int64_t RB  = 64;  // output rows per task, built in cached memory and copied out whole (t is uncached)
     axera_host_pool().run((OW + RB - 1) / RB, [&](int64_t b) {
         std::vector<float>       f(K);
@@ -652,8 +652,8 @@ std::pair<const ggml_backend_axera_buffer_context *, void *> qwen3_tts::im2col_b
             memcpy(dst + ow * K, h.data(), K * sizeof(ggml_bf16_t));
         }
     });
-    t->flush(t->vir, bytes);
-    return { t.get(), t->vir };
+    t->sync_to_device(t->map(), bytes);
+    return { t.get(), t->map() };
 }
 
 // the MUL_MAT n after a 1-D IM2COL ic as one conv1d kernel call: the input converted to bf16, the kernel's taps
@@ -673,7 +673,7 @@ void qwen3_tts::conv(ggml_tensor * n, const ggml_tensor * ic, std::string name, 
     if (!wk) {
         GGML_ASSERT(ggml_is_contiguous(wt) && wt->ne[1] == IC && wt->ne[2] == OC);
         wk          = axera_cmm_alloc((size_t) KW * OC * IC * sizeof(ggml_bf16_t));
-        auto *     d  = (ggml_bf16_t *) wk->vir;
+        auto *     d  = (ggml_bf16_t *) wk->map();
         const auto tr = ggml_get_type_traits(wt->type);
         axera_host_pool().run(OC, [&](int64_t o) {  // row o: [IC][K] of any type
             std::vector<float> f(IC * KW);
@@ -689,7 +689,7 @@ void qwen3_tts::conv(ggml_tensor * n, const ggml_tensor * ic, std::string name, 
                 }
             }
         });
-        wk->flush(wk->vir, wk->size);
+        wk->sync_to_device(wk->map(), wk->size);
         axera_drop_mapped(wt);
     }
     const size_t xb = (size_t) IC * L * sizeof(ggml_bf16_t);
@@ -698,7 +698,7 @@ void qwen3_tts::conv(ggml_tensor * n, const ggml_tensor * ic, std::string name, 
     }
     if (prebf16 != x) {
         axera_timer tx("gen conv: x (host)");
-        to_bf16(x, IC, (ggml_bf16_t *) tmp[1]->vir);
+        to_bf16(x, IC, (ggml_bf16_t *) tmp[1]->map());
     }
     prebf16              = nullptr;
     const kernel & k     = man.get("gen." + name);
@@ -706,9 +706,9 @@ void qwen3_tts::conv(ggml_tensor * n, const ggml_tensor * ic, std::string name, 
     const int      ib = k.find_input("b"), ir = k.find_input("res");
     const uint32_t n_in = 2 + (br || bo) + br;
     GGML_ASSERT(k.info->nInputSize == n_in && k.info->nOutputSize == 1 && (ib >= 0) == (br || bo) && (ir >= 0) == br);
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(n_in), out(1);
-    in[ix]  = axera_io(tmp[1].get(), tmp[1]->vir, (uint32_t) xb);
-    in[iw]  = axera_io(wk.get(), wk->vir, (uint32_t) wk->size);
+    std::vector<axera_io_buffer> in(n_in), out(1);
+    in[ix]  = axera_io(tmp[1].get(), tmp[1]->map(), (uint32_t) xb);
+    in[iw]  = axera_io(wk.get(), wk->map(), (uint32_t) wk->size);
     out[io] = axera_io(dctx, dst->data, (uint32_t) ggml_nbytes(dst));
     if (ib >= 0) {  // the bias, f32 (a CMM copy unless it is in CMM already)
         const ggml_tensor * b  = e->bias;
@@ -719,23 +719,23 @@ void qwen3_tts::conv(ggml_tensor * n, const ggml_tensor * ic, std::string name, 
             auto & c = w[{ b->data, bs + 2 }];  // (+2: not a bf16 copy of the same data)
             if (!c) {
                 c = axera_cmm_alloc(bs);
-                memcpy(c->vir, b->data, bs);
-                c->flush(c->vir, bs);
+                memcpy(c->map(), b->data, bs);
+                c->sync_to_device(c->map(), bs);
             }
-            in[ib] = axera_io(c.get(), c->vir, (uint32_t) bs);
+            in[ib] = axera_io(c.get(), c->map(), (uint32_t) bs);
         }
     }
     if (ir >= 0) {  // the residual, the host's f32 written back to DRAM first
         auto * rctx = (const ggml_backend_axera_buffer_context *) e->res->buffer->context;
-        rctx->flush(e->res->data, ggml_nbytes(e->res));
+        rctx->sync_to_device(e->res->data, ggml_nbytes(e->res));
         in[ir] = axera_io(rctx, e->res->data, (uint32_t) ggml_nbytes(e->res));
     }
-    dctx->invalidate(dst->data, ggml_nbytes(dst));  // no dirty line of the output left to be written back over the NPU's
+    dctx->sync_from_device(dst->data, ggml_nbytes(dst));  // no dirty line of the output left to be written back over the NPU's
     {
         axera_timer tr("gen conv: run (npu)");
         k.run(in, out, name.c_str());
     }
-    dctx->invalidate(dst->data, ggml_nbytes(dst));
+    dctx->sync_from_device(dst->data, ggml_nbytes(dst));
     if (e && e->cont) {
         done.insert(e->cont);
     }
@@ -820,7 +820,7 @@ template <typename F> bool qwen3_tts::snake_fused(ggml_cgraph * cgraph, int i, c
     if (!tmp[1] || tmp[1]->size < xb) {
         tmp[1] = axera_cmm_alloc_nc(xb);
     }
-    auto *        dst = (ggml_bf16_t *) tmp[1]->vir;
+    auto *        dst = (ggml_bf16_t *) tmp[1]->map();
     const int64_t TB = 4096, nt = (L + TB - 1) / TB;
     axera_timer   tm("gen snake + conv input (host)");
     axera_host_pool().run(C * nt, [&](int64_t job) {
@@ -885,13 +885,13 @@ template <typename F> bool qwen3_tts::mm(ggml_tensor * n, F before) {
     axera_timer    tr("gen mm: run (npu)");
     const kernel & k = man.get("gen." + name);
     GGML_ASSERT(k.info->nInputSize == 2 && k.info->nOutputSize == 1);
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(2), out(1);
+    std::vector<axera_io_buffer> in(2), out(1);
     in[k.input("x")]   = axera_io(x.first, x.second, (uint32_t) (M * K * sizeof(ggml_bf16_t)));
     in[k.input("w")]   = axera_io(wb.first, wb.second, (uint32_t) (N * K * sizeof(ggml_bf16_t)));
     out[k.output("out")] = axera_io(dctx, n->data, (uint32_t) ggml_nbytes(n));
-    dctx->invalidate(n->data, ggml_nbytes(n));  // no dirty line of the output left to be written back over the NPU's
+    dctx->sync_from_device(n->data, ggml_nbytes(n));  // no dirty line of the output left to be written back over the NPU's
     k.run(in, out, name.c_str());
-    dctx->invalidate(n->data, ggml_nbytes(n));
+    dctx->sync_from_device(n->data, ggml_nbytes(n));
     return true;
 }
 
@@ -913,7 +913,7 @@ void qwen3_tts::frame_bind(ggml_cgraph * cgraph, const frame_io & fr) {
                 k.in_bytes("embd") == (size_t) ggml_nelements(fr.embd_w) * sizeof(ggml_bf16_t) &&
                 k.in_bytes("rnd") == (size_t) (NP - 1) * sizeof(float) && k.in_bytes("pn16") == (size_t) NP * 2 * sizeof(int32_t) &&
                 k.out_bytes("lgs") == (size_t) (NP - 1) * V * sizeof(float) && k.out_bytes("codes") % (NP * sizeof(int32_t)) == 0);
-    const AX_ENGINE_IOMETA_T & mk = k.info->pInputs[k.input("mask16")];  // [NP * LMAX / BC, BC] bf16
+    const axera_io_meta & mk = k.info->pInputs[k.input("mask16")];  // [NP * LMAX / BC, BC] bf16
     GGML_ASSERT(mk.nShapeSize == 2 && mk.pShape[0] % NP == 0);
     const int    bc       = (int) mk.pShape[1];
     const size_t cs_bytes = k.in_bytes("cs16"), mask_bytes = k.in_bytes("mask16");
@@ -933,9 +933,9 @@ void qwen3_tts::frame_bind(ggml_cgraph * cgraph, const frame_io & fr) {
     fk.PN   = axera_cmm_alloc(NP * 2 * sizeof(int32_t));
     fk.MASK = axera_cmm_alloc(mask_bytes);
     fk.TOPK = rt ? axera_cmm_alloc(sizeof(int32_t)) : nullptr;
-    auto *        cs    = (ggml_bf16_t *) fk.CS->vir;
-    auto *        pn    = (int32_t *) fk.PN->vir;
-    auto *        mask  = (ggml_bf16_t *) fk.MASK->vir;
+    auto *        cs    = (ggml_bf16_t *) fk.CS->map();
+    auto *        pn    = (int32_t *) fk.PN->map();
+    auto *        mask  = (ggml_bf16_t *) fk.MASK->map();
     const int64_t cells = (int64_t) (mask_bytes / NP / sizeof(ggml_bf16_t));
     for (int64_t p = 0; p < NP; ++p) {
         for (int i = 0; i < rot / 2; ++i) {
@@ -949,9 +949,9 @@ void qwen3_tts::frame_bind(ggml_cgraph * cgraph, const frame_io & fr) {
             mask[p * cells + c] = ggml_fp32_to_bf16(c <= p ? 0.0f : -3e38f);
         }
     }
-    fk.CS->flush();
-    fk.PN->flush();
-    fk.MASK->flush();
+    fk.CS->sync_to_device();
+    fk.PN->sync_to_device();
+    fk.MASK->sync_to_device();
     const auto heads = bf16(fr.head_w, ggml_nrows(fr.head_w), tmp[0]);
     const auto embd  = bf16(fr.embd_w, ggml_nrows(fr.embd_w), tmp[0]);
     fk.in.assign(k.info->nInputSize, {});
@@ -1000,7 +1000,7 @@ void qwen3_tts::frame_bind(ggml_cgraph * cgraph, const frame_io & fr) {
             fk.codes = fk.own.back().get();
         }
     }
-    std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> live = { &fk.in };
+    std::vector<const std::vector<axera_io_buffer> *> live = { &fk.in };
     prm.release(live);
     fk.k     = &k;
     fk.bound = w0;
@@ -1021,27 +1021,27 @@ void qwen3_tts::frame_run(const frame_io & fr) {
     } else {
         tro->to_float(r0, e1.data(), HT);
     }
-    ggml_fp32_to_bf16_row((const float *) fr.h->data, (ggml_bf16_t *) fk.E0->vir, HT);
-    ggml_fp32_to_bf16_row(e1.data(), (ggml_bf16_t *) fk.E1->vir, HT);
+    ggml_fp32_to_bf16_row((const float *) fr.h->data, (ggml_bf16_t *) fk.E0->map(), HT);
+    ggml_fp32_to_bf16_row(e1.data(), (ggml_bf16_t *) fk.E1->map(), HT);
     for (int64_t p = 0; p < NP - 1; ++p) {
-        ((float *) fk.RND->vir)[p] = *(const float *) fr.rnd[p]->data;
+        ((float *) fk.RND->map())[p] = *(const float *) fr.rnd[p]->data;
     }
-    fk.E0->flush();
-    fk.E1->flush();
-    fk.RND->flush();
+    fk.E0->sync_to_device();
+    fk.E1->sync_to_device();
+    fk.RND->sync_to_device();
     if (fk.TOPK) {
         if (fr.top_k > 50) {
             GGML_ABORT("axera qwen3_tts: the code predictor's top-k %d; the frame kernel samples top-k <= 50\n", fr.top_k);
         }
-        *(int32_t *) fk.TOPK->vir = fr.top_k;
-        fk.TOPK->flush();
+        *(int32_t *) fk.TOPK->map() = fr.top_k;
+        fk.TOPK->sync_to_device();
     }
     {
         axera_timer tm("gen code predictor frame (npu)");
         fk.k->run(fk.in, fk.out, "code predictor frame");
     }
-    fk.codes->invalidate();
-    const auto * cr    = (const int32_t *) fk.codes->vir;
+    fk.codes->sync_from_device();
+    const auto * cr    = (const int32_t *) fk.codes->map();
     const size_t cores = fk.codes->size / (NP * sizeof(int32_t));
     for (size_t c = 1; c < cores; ++c) {  // every core sampled the same codes
         if (memcmp(cr, cr + c * NP, NP * sizeof(int32_t)) != 0) {
@@ -1074,7 +1074,7 @@ void qwen3_tts::frame_run(const frame_io & fr) {
     memcpy(fr.out_embd->data, sum.data(), HT * sizeof(float));
     for (const ggml_tensor * o : { (const ggml_tensor *) fr.out_codes, (const ggml_tensor *) fr.out_embd }) {
         if (ggml_backend_buffer_is_axera(o->buffer)) {
-            ((ggml_backend_axera_buffer_context *) o->buffer->context)->flush(o->data, ggml_nbytes(o));
+            ((ggml_backend_axera_buffer_context *) o->buffer->context)->sync_to_device(o->data, ggml_nbytes(o));
         }
     }
 }

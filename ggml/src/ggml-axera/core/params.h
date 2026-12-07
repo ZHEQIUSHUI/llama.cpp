@@ -18,7 +18,7 @@ class params {
 
     // the kernel IO of parameter `name` of kind `kind` (manifest params) of layer il (GGUF blk.<il>), converted once
     // from the graph's tensors `t` and kept until release()
-    AX_ENGINE_IO_BUFFER_T get(const std::map<std::string, ggml_tensor *> & t, int il, const std::string & kind,
+    axera_io_buffer get(const std::map<std::string, ggml_tensor *> & t, int il, const std::string & kind,
                               const std::string & name);
 
     // pack `pack` of kernel kd for the layers il0 .. (members of layer j: il0 + j) in a new buffer; packs of the same
@@ -34,7 +34,7 @@ class params {
 
     // the converted parameters no IO in `live` points into, freed (the packs and the experts stay): once every
     // kernel is bound, those read only through packs
-    void release(const std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> & live, bool log = true);
+    void release(const std::vector<const std::vector<axera_io_buffer> *> & live, bool log = true);
 
   private:
     const manifest & m;
@@ -56,7 +56,7 @@ class params {
     std::vector<axera_cmm> exp_own;  // gate-up experts whose gate and up are not back to back
 
     const experts & experts_of(const std::map<std::string, ggml_tensor *> & t, int il);
-    AX_ENGINE_IO_BUFFER_T convert(const std::map<std::string, ggml_tensor *> & t, int il, const std::string & kind,
+    axera_io_buffer convert(const std::map<std::string, ggml_tensor *> & t, int il, const std::string & kind,
                                   const std::string & name, const param_desc & p);
 };
 

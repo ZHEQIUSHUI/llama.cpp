@@ -31,7 +31,7 @@ struct gdn_mtp_env {
     bool             paged = false;  // the MTP cache holds kv_pages pages (else the kernel's whole context)
     bool             async = false;  // a catch-up batch nothing reads runs on its own thread
     // the adapter's kernel inputs that may point into converted parameters (kept by prm.release)
-    std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> live;
+    std::vector<const std::vector<axera_io_buffer> *> live;
 };
 
 class gdn_mtp final : public kv_tail {

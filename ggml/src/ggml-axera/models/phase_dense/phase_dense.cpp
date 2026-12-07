@@ -142,8 +142,8 @@ axera_cmm phase_dense::bank(const std::map<std::string, ggml_tensor *> & t, cons
         GGML_ASSERT(v.size() * sizeof(ggml_bf16_t) <= d.bytes);
         std::vector<ggml_bf16_t> host(d.bytes / sizeof(ggml_bf16_t));
         ggml_fp32_to_bf16_row(v.data(), host.data(), (int64_t) v.size());
-        memcpy(c->vir, host.data(), d.bytes);
-        c->flush();
+        memcpy(c->map(), host.data(), d.bytes);
+        c->sync_to_device();
         return c;
     };
     if (d.name == "final_norm") {
@@ -320,8 +320,8 @@ axera_cmm phase_dense::bank(const std::map<std::string, ggml_tensor *> & t, cons
             }
         }
     }
-    memcpy(c->vir, host.data(), host.size());
-    c->flush();
+    memcpy(c->map(), host.data(), host.size());
+    c->sync_to_device();
     if (keep_pages) {
         for (const ggml_tensor * w : read) {
             axera_drop_mapped(w);
@@ -385,9 +385,9 @@ void phase_dense::init(const std::map<std::string, ggml_tensor *> & t, const ggm
     LASTLEN = axera_cmm_alloc(sizeof(int32_t));
     CLOC    = axera_cmm_alloc(2 * sizeof(int32_t));
     for (int i = 0; i < NBLK; ++i) {
-        ((int32_t *) INDICES->vir)[i] = i;
+        ((int32_t *) INDICES->map())[i] = i;
     }
-    INDICES->flush();
+    INDICES->sync_to_device();
 
     std::unique_ptr<rope> rp;
     rope_factors.clear();
@@ -449,25 +449,25 @@ void phase_dense::init(const std::map<std::string, ggml_tensor *> & t, const ggm
 // one call of a prefill stage: v rows of x from cell (a page's first), the hidden rows from batch row batch0 on to out_h
 void phase_dense::run_page(stage & s, int64_t cell, int v, const ggml_bf16_t * x, const int32_t * p4, int row0,
                            int batch0, const char * what) {
-    memcpy(s.x->vir, x, (size_t) v * H * sizeof(ggml_bf16_t));
-    memset((ggml_bf16_t *) s.x->vir + (size_t) v * H, 0, (size_t) (s.rows - v) * H * sizeof(ggml_bf16_t));
-    s.x->flush();
-    int32_t * pp = (int32_t *) s.pos->vir;
+    memcpy(s.x->map(), x, (size_t) v * H * sizeof(ggml_bf16_t));
+    memset((ggml_bf16_t *) s.x->map() + (size_t) v * H, 0, (size_t) (s.rows - v) * H * sizeof(ggml_bf16_t));
+    s.x->sync_to_device();
+    int32_t * pp = (int32_t *) s.pos->map();
     for (int r = 0; r < s.rows; ++r) {
         pp[r] = r < v ? p4[(size_t) r * 4] : 0;
     }
-    s.pos->flush();
+    s.pos->sync_to_device();
     llm_paging(INDPTR, LASTLEN, CLOC, cell, cell, PG);
-    *(int32_t *) s.valid->vir = v;
-    s.valid->flush();
+    *(int32_t *) s.valid->map() = v;
+    s.valid->sync_to_device();
     {
         axera_timer tl(what);
         s.c.k->run(s.c.in, s.c.out, s.c.k->desc->role.c_str());
     }
-    s.out->invalidate(s.out->vir, (size_t) v * H * sizeof(ggml_bf16_t));
+    s.out->sync_from_device(s.out->map(), (size_t) v * H * sizeof(ggml_bf16_t));
     for (axera_cmm * b : { &s.logits, &s.topk_v, &s.topk_i }) {
         if (*b) {
-            (*b)->invalidate((*b)->vir, (*b)->size);
+            (*b)->sync_from_device((*b)->map(), (*b)->size);
         }
     }
     if (s.logits) {
@@ -476,33 +476,33 @@ void phase_dense::run_page(stage & s, int64_t cell, int v, const ggml_bf16_t * x
     for (int r = 0; r < v; ++r) {
         const int global = row0 + r;
         if (global >= batch0 && out_h) {
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) s.out->vir + (size_t) r * H, out_h + (size_t) (global - batch0) * H,
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) s.out->map() + (size_t) r * H, out_h + (size_t) (global - batch0) * H,
                                   H);
         }
     }
 }
 
 void phase_dense::decode(int64_t c, const ggml_bf16_t * x, const int32_t * p4, int batch_row) {
-    memcpy(dec.x->vir, x, (size_t) H * sizeof(ggml_bf16_t));
-    dec.x->flush();
-    *(int32_t *) pre.pos->vir = p4[0];
-    pre.pos->flush();
+    memcpy(dec.x->map(), x, (size_t) H * sizeof(ggml_bf16_t));
+    dec.x->sync_to_device();
+    *(int32_t *) pre.pos->map() = p4[0];
+    pre.pos->sync_to_device();
     llm_paging(INDPTR, LASTLEN, CLOC, c, c, PG);
     {
         axera_timer tl("decode");
         dec.c.k->run(dec.c.in, dec.c.out, "decode");
     }
-    dec.out->invalidate(dec.out->vir, (size_t) H * sizeof(ggml_bf16_t));
+    dec.out->sync_from_device(dec.out->map(), (size_t) H * sizeof(ggml_bf16_t));
     for (axera_cmm * b : { &dec.logits, &dec.topk_v, &dec.topk_i }) {
         if (*b) {
-            (*b)->invalidate((*b)->vir, (*b)->size);
+            (*b)->sync_from_device((*b)->map(), (*b)->size);
         }
     }
     if (dec.logits) {
         last_logits = &dec.logits;
     }
     if (out_h) {
-        ggml_bf16_to_fp32_row((const ggml_bf16_t *) dec.out->vir, out_h + (size_t) batch_row * H, H);
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *) dec.out->map(), out_h + (size_t) batch_row * H, H);
     }
 }
 
@@ -582,7 +582,7 @@ ggml_status phase_dense::compute(ggml_cgraph * g) {
                    (size_t) H * sizeof(float));
         }
         if (ggml_backend_buffer_is_axera(result->buffer)) {
-            ((ggml_backend_axera_buffer_context *) result->buffer->context)->flush(result->data, ggml_nbytes(result));
+            ((ggml_backend_axera_buffer_context *) result->buffer->context)->sync_to_device(result->data, ggml_nbytes(result));
         }
     }
     if (logits && logits->ne[1] > 0 && !fam->speech_vocab) {
@@ -594,7 +594,7 @@ ggml_status phase_dense::compute(ggml_cgraph * g) {
         bool text_tail = false;
         if (n_out == 1) {
             // the kernel computed the head of the last valid row (prefill reduces it inside the graph)
-            memcpy(logits->data, (*last_logits)->vir, (size_t) n * sizeof(float));
+            memcpy(logits->data, (*last_logits)->map(), (size_t) n * sizeof(float));
         } else {
             ggml_tensor * out_ids = names.find("out_ids");
             if (!out_ids) {
@@ -617,7 +617,7 @@ ggml_status phase_dense::compute(ggml_cgraph * g) {
                 if (!last_row_only) {
                     host_speech_logits(logits->src[0], h_buf.data() + (size_t) row * H, dst, n);
                 } else if (r + 1 == n_out) {
-                    memcpy(dst, (*last_logits)->vir, (size_t) n * sizeof(float));
+                    memcpy(dst, (*last_logits)->map(), (size_t) n * sizeof(float));
                 } else {
                     memset(dst, 0, (size_t) n * sizeof(float));
                 }
@@ -630,7 +630,7 @@ ggml_status phase_dense::compute(ggml_cgraph * g) {
             std::fill(o + n, o + logits->ne[0], -INFINITY);
         }
         if (ggml_backend_buffer_is_axera(logits->buffer)) {
-            ((ggml_backend_axera_buffer_context *) logits->buffer->context)->flush(logits->data, ggml_nbytes(logits));
+            ((ggml_backend_axera_buffer_context *) logits->buffer->context)->sync_to_device(logits->data, ggml_nbytes(logits));
         }
     }
     return GGML_STATUS_SUCCESS;
@@ -649,8 +649,8 @@ seq_caps phase_dense::seq_get_caps() const {
 
 void phase_dense::seq_state_save(uint8_t * dst) {
     axera_timer tl("state save");
-    KV->invalidate(KV->vir, KV->size);
-    memcpy(dst, KV->vir, KV->size);
+    KV->sync_from_device(KV->map(), KV->size);
+    memcpy(dst, KV->map(), KV->size);
 }
 
 void phase_dense::seq_state_load(const uint8_t * src) {
@@ -658,8 +658,8 @@ void phase_dense::seq_state_load(const uint8_t * src) {
     // A new sequence (src == nullptr) starts at cell 0: the kernels read only cells they have written, so clearing
     // the image would only flush cold cache lines.
     if (src) {
-        memcpy(KV->vir, src, KV->size);
-        KV->flush();
+        memcpy(KV->map(), src, KV->size);
+        KV->sync_to_device();
     }
 }
 
@@ -676,8 +676,8 @@ bool phase_dense::seq_run_pages(int64_t c0, int n, const uint16_t * x, const int
     for (int r0 = 0; r0 < n; r0 += PG) {
         const int64_t cell = c0 + r0;
         if (snap && snap->cell == cell) {
-            KV->invalidate(KV->vir, KV->size);
-            memcpy(snap->dst, KV->vir, KV->size);
+            KV->sync_from_device(KV->map(), KV->size);
+            memcpy(snap->dst, KV->map(), KV->size);
             snap->deferred = false;
         }
         run_page(short_prompt ? pre16 : pre, cell, std::min(PG, n - r0), xb + (size_t) r0 * H, p4 + (size_t) r0 * 4, r0,

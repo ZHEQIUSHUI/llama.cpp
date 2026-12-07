@@ -262,6 +262,10 @@ set   (GGML_SYCL_DEVICE_ARCH "" CACHE STRING
 option(GGML_OPENVINO                        "ggml: use OPENVINO"                              OFF)
 option(GGML_AXERA                           "ggml: use Axera NPU"                             OFF)
 set   (GGML_AXERA_BSP_DIR "" CACHE PATH       "ggml: Axera BSP directory (include/ and lib/)")
+set   (GGML_AXERA_RT "native" CACHE STRING    "ggml: Axera runtime backend (native or axcl)")
+set   (GGML_AXERA_AXCL_INCLUDE_DIR "" CACHE PATH "ggml: AXCL SDK include directory (axcl_rt.h)")
+set   (GGML_AXERA_AXCL_LIB_DIR "" CACHE PATH "ggml: AXCL SDK library directory (optional)")
+option(GGML_AXERA_AXCL_STUBS "ggml: link AXCL entry points to x86 stubs" ON)
 option(GGML_ET                              "ggml: use ET backend"                            OFF)
 option(GGML_ET_SYSEMU                       "ggml: use ET backend via sysemu"                 OFF)
 

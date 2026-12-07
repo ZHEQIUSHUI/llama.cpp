@@ -199,8 +199,8 @@ axera_cmm qwen3::bank(const std::map<std::string, ggml_tensor *> & t, const io_d
             }
         }
     }
-    memcpy(c->vir, staging.data(), staging.size());
-    c->flush();
+    memcpy(c->map(), staging.data(), staging.size());
+    c->sync_to_device();
     if (keep_pages) {
         for (const ggml_tensor * w : read) {
             axera_drop_mapped(w);
@@ -250,9 +250,9 @@ void qwen3::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tens
     LASTLEN = axera_cmm_alloc(sizeof(int32_t));
     CLOC    = axera_cmm_alloc(2 * sizeof(int32_t));
     for (int i = 0; i < NBLK; ++i) {
-        ((int32_t *) INDICES->vir)[i] = i;
+        ((int32_t *) INDICES->map())[i] = i;
     }
-    INDICES->flush();
+    INDICES->sync_to_device();
     page_cell = -1;
     page_x.clear();
     page_p.clear();
@@ -266,14 +266,14 @@ void qwen3::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tens
         const std::vector<float> fw = f32_of(final_weight);
         GGML_ASSERT(fw.size() * sizeof(ggml_bf16_t) == pk.in_bytes("final_norm") && fw.size() == (size_t) H);
         for (size_t i = 0; i < fw.size(); ++i) {
-            ((ggml_bf16_t *) banks["final_norm"]->vir)[i] = ggml_fp32_to_bf16(fw[i]);
+            ((ggml_bf16_t *) banks["final_norm"]->map())[i] = ggml_fp32_to_bf16(fw[i]);
         }
     } else {
         for (size_t i = 0; i < pk.in_bytes("final_norm") / sizeof(ggml_bf16_t); ++i) {
-            ((ggml_bf16_t *) banks["final_norm"]->vir)[i] = ggml_fp32_to_bf16(1.0f);
+            ((ggml_bf16_t *) banks["final_norm"]->map())[i] = ggml_fp32_to_bf16(1.0f);
         }
     }
-    banks["final_norm"]->flush();
+    banks["final_norm"]->sync_to_device();
     // prefill: the weight banks, the KV cache, one page's rows
     pre   = {};
     pre.k = &pk;
@@ -314,7 +314,7 @@ void qwen3::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tens
         pre.out.push_back(axera_io(POUT2, pk.desc->out[1].bytes));
     }
     // a decode group's k_<bank> input reads the prefill bank of that name, at this group's block offset
-    auto bank_io = [&](const io_desc & d, int gi) -> AX_ENGINE_IO_BUFFER_T {
+    auto bank_io = [&](const io_desc & d, int gi) -> axera_io_buffer {
         auto it = banks.find(d.name.substr(2));
         if (d.name.rfind("k_", 0) != 0 || it == banks.end()) {
             GGML_ABORT("axera qwen3: decode: unexpected input %s\n", d.name.c_str());
@@ -324,7 +324,7 @@ void qwen3::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tens
         const size_t bb = it->second->size / nb;
         const size_t off = (size_t) gi * d.bytes;
         GGML_ASSERT(d.bytes % bb == 0 && off + d.bytes <= it->second->size);
-        return axera_io(it->second.get(), (char *) it->second->vir + off, d.bytes);
+        return axera_io(it->second.get(), (char *) it->second->map() + off, d.bytes);
     };
     // decode: the group's packs from the GGUF, the same KV cache; cs = cos | sin, pn = cell | blocks | the K row of the
     // cell, the final norm the model's when the head is inside.  The row-split weights are the prefill banks.
@@ -349,8 +349,8 @@ void qwen3::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tens
         GGML_ASSERT(dk->in_bytes("pn") == 3 * sizeof(int32_t) && dk->in_bytes("mask") == (size_t) man.context * sizeof(ggml_bf16_t) &&
                     dk->in_bytes("fnorm") == (size_t) H * sizeof(ggml_bf16_t) && csb / sizeof(ggml_bf16_t) == 2 * rp.inv_freq.size());
         const std::vector<float> fn = head_in ? f32_of(t.at("output_norm.weight")) : std::vector<float>(H, 1.0f);
-        ggml_fp32_to_bf16_row(fn.data(), (ggml_bf16_t *) FNORM->vir, H);
-        FNORM->flush();
+        ggml_fp32_to_bf16_row(fn.data(), (ggml_bf16_t *) FNORM->map(), H);
+        FNORM->sync_to_device();
         std::vector<std::string> packs;
         for (const auto & d : dk->desc->in) {
             if (dk->desc->packs.count(d.name)) {
@@ -408,38 +408,38 @@ void qwen3::prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32_t * p4
     for (int r0 = 0; r0 < n; r0 += PG) {
         const int     v    = std::min(PG, n - r0);
         const int64_t cell = c0 + r0;
-        memcpy(PX->vir, x + (size_t) r0 * H, (size_t) v * H * sizeof(ggml_bf16_t));
-        memset((ggml_bf16_t *) PX->vir + (size_t) v * H, 0, (size_t) (PG - v) * H * sizeof(ggml_bf16_t));
-        PX->flush();
-        auto * pp = (int32_t *) POS->vir;
+        memcpy(PX->map(), x + (size_t) r0 * H, (size_t) v * H * sizeof(ggml_bf16_t));
+        memset((ggml_bf16_t *) PX->map() + (size_t) v * H, 0, (size_t) (PG - v) * H * sizeof(ggml_bf16_t));
+        PX->sync_to_device();
+        auto * pp = (int32_t *) POS->map();
         for (int s = 0; s < AX; ++s) {
             for (int r = 0; r < PG; ++r) {
                 pp[s * PG + r] = r < v ? p4[(size_t) (r0 + r) * 4 + s] : 0;
             }
         }
-        POS->flush();
+        POS->sync_to_device();
         paging(cell, cell);
-        *(int32_t *) VALID->vir = v;
-        VALID->flush();
+        *(int32_t *) VALID->map() = v;
+        VALID->sync_to_device();
         {
             axera_timer tl("prefill (page)");
             pre.k->run(pre.in, pre.out, "prefill");
         }
-        POUT->invalidate(POUT->vir, (size_t) v * H * sizeof(ggml_bf16_t));
+        POUT->sync_from_device(POUT->map(), (size_t) v * H * sizeof(ggml_bf16_t));
         if (cls) {
             GGML_ASSERT(NC > 0 && POUT2);
-            POUT2->invalidate(POUT2->vir, (size_t) v * NCL * sizeof(float));
+            POUT2->sync_from_device(POUT2->map(), (size_t) v * NCL * sizeof(float));
             const int first = std::max(0, out0 - r0);
             for (int r = first; r < v; ++r) {
                 const int64_t bt = token0 + (r0 + r - out0);
                 GGML_ASSERT(bt >= 0 && (size_t) (bt + 1) * NC <= cls->size());
                 memcpy(cls->data() + (size_t) bt * NC,
-                       (const float *) POUT2->vir + (size_t) r * NCL, (size_t) NC * sizeof(float));
+                       (const float *) POUT2->map() + (size_t) r * NCL, (size_t) NC * sizeof(float));
             }
         }
         axera_host_pool().run(v - std::max(0, out0 - r0), [&](int64_t i) {
             const int r = std::max(0, out0 - r0) + (int) i;
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) POUT->vir + (size_t) r * H, h.data() + (size_t) (r0 + r - out0) * H, H);
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) POUT->map() + (size_t) r * H, h.data() + (size_t) (r0 + r - out0) * H, H);
         });
         // the inputs of a partial last page: a later batch restarts the page with them
         page_cell = v < PG ? cell : cell + PG;
@@ -450,30 +450,30 @@ void qwen3::prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32_t * p4
 
 // one token at cell c > 0 (the batch's token t), its history the c cells before it
 void qwen3::decode(int64_t c, int t, const ggml_bf16_t * x, const int32_t * p4, const rope & rp, float * h) {
-    memcpy(DX->vir, x, H * sizeof(ggml_bf16_t));
-    DX->flush();
+    memcpy(DX->map(), x, H * sizeof(ggml_bf16_t));
+    DX->sync_to_device();
     rp.rows(t, 1, COS.get(), SIN.get());
     const size_t half = CS->size / 2;
-    memcpy(CS->vir, COS->vir, half);
-    memcpy((char *) CS->vir + half, SIN->vir, half);
-    CS->flush();
-    ((int32_t *) PN->vir)[0] = (int32_t) c;
-    ((int32_t *) PN->vir)[1] = (int32_t) (c / PG + 1);
-    ((int32_t *) PN->vir)[2] = (int32_t) ((c / PG) * 2 * PG + c % PG);
-    PN->flush();
-    auto *         m    = (ggml_bf16_t *) MASK->vir;  // causal over the flat cells of the populated pages
+    memcpy(CS->map(), COS->map(), half);
+    memcpy((char *) CS->map() + half, SIN->map(), half);
+    CS->sync_to_device();
+    ((int32_t *) PN->map())[0] = (int32_t) c;
+    ((int32_t *) PN->map())[1] = (int32_t) (c / PG + 1);
+    ((int32_t *) PN->map())[2] = (int32_t) ((c / PG) * 2 * PG + c % PG);
+    PN->sync_to_device();
+    auto *         m    = (ggml_bf16_t *) MASK->map();  // causal over the flat cells of the populated pages
     const int64_t  w    = (c / PG + 1) * PG;
     const uint16_t ninf = ggml_fp32_to_bf16(-3e38f).bits;
     for (int64_t i = 0; i < w; ++i) {
         m[i].bits = i <= c ? 0 : ninf;
     }
-    MASK->flush(MASK->vir, (size_t) w * sizeof(ggml_bf16_t));
+    MASK->sync_to_device(MASK->map(), (size_t) w * sizeof(ggml_bf16_t));
     {
         axera_timer tl("layers (decode)");
         dec.k->run(dec.in, dec.out, "decode");
     }
-    DOUT->invalidate(DOUT->vir, H * sizeof(ggml_bf16_t));
-    ggml_bf16_to_fp32_row((const ggml_bf16_t *) DOUT->vir, h, H);
+    DOUT->sync_from_device(DOUT->map(), H * sizeof(ggml_bf16_t));
+    ggml_bf16_to_fp32_row((const ggml_bf16_t *) DOUT->map(), h, H);
     if (c % PG == 0) {
         page_cell = c;
         page_x.clear();
@@ -617,7 +617,7 @@ ggml_status qwen3::compute(ggml_cgraph * g) {
             float * out = (float *) ((char *) out_t->data + (size_t) r * out_t->nb[1]);
             std::fill(out, out + pad, -INFINITY);
             memcpy(out + pad, cls.data() + (size_t) row * NC, (size_t) NC * sizeof(float));
-            dctx->flush(out, (size_t) width * sizeof(float));
+            dctx->sync_to_device(out, (size_t) width * sizeof(float));
         }
         output_head::after(g, names);
         return GGML_STATUS_SUCCESS;
@@ -632,8 +632,8 @@ ggml_status qwen3::compute(ggml_cgraph * g) {
         } else {
             head.bind_cpu(logits->src[0]);
         }
-        LOGITS->invalidate();
-        head.run(g, names, h, T, &normed, normed[T - 1] ? (const float *) LOGITS->vir : nullptr);
+        LOGITS->sync_from_device();
+        head.run(g, names, h, T, &normed, normed[T - 1] ? (const float *) LOGITS->map() : nullptr);
     } else {
         if (man.kernels.count("lm_head")) {
             head.bind(man.get("lm_head"), logits->src[0]);  // output.weight, or the tied token_embd.weight

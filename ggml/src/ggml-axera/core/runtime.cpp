@@ -95,24 +95,15 @@ void axera_thermal_guard() {
     last = std::chrono::steady_clock::now();
 }
 
-// AX_SYS / AX_ENGINE are process-wide; initialized once, never torn down while tensors may still live in CMM
+// AX_SYS / AX_ENGINE (or AXCL) are process-wide; initialized once, never torn down while tensors may still live
 bool axera_runtime_init() {
     static std::once_flag once;
     static bool           ok = false;
     std::call_once(once, [] {
-        if (AX_SYS_Init() != 0) {
-            GGML_LOG_WARN("%s: AX_SYS_Init failed, Axera NPU unavailable\n", __func__);
-            return;
+        ok = axera::rt::init();
+        if (!ok) {
+            GGML_LOG_WARN("%s: Axera runtime unavailable (%s)\n", __func__, axera::rt::backend_name());
         }
-        AX_ENGINE_NPU_ATTR_T attr;
-        memset(&attr, 0, sizeof(attr));
-        attr.eHardMode = AX_ENGINE_VIRTUAL_NPU_DISABLE;
-        const int ret  = AX_ENGINE_Init(&attr);
-        if (ret != 0) {
-            GGML_LOG_WARN("%s: AX_ENGINE_Init failed (0x%x), Axera NPU unavailable\n", __func__, ret);
-            return;
-        }
-        ok = true;
     });
     return ok;
 }
@@ -156,7 +147,7 @@ void axera_npu_check_cores(const char * role, const char * file) {
     }
 }
 
-void axera_npu_set_affinity(AX_ENGINE_HANDLE handle, const char * role, const char * file) {
+void axera_npu_set_affinity(axera_kernel_handle handle, const char * role, const char * file) {
     const auto & sel = axera_npu_cores();
     if (!sel.enabled) {
         return;
@@ -168,15 +159,12 @@ void axera_npu_set_affinity(AX_ENGINE_HANDLE handle, const char * role, const ch
     if (!error.empty()) {
         GGML_ABORT("axera: GGML_AXERA_NPU_CORES: %s (kernel %s, %s)\n", error.c_str(), role, file);
     }
-    int ret = AX_ENGINE_SetAffinity(handle, mask);
-    if (ret != 0) {
-        GGML_ABORT("axera: AX_ENGINE_SetAffinity(0x%x) failed for kernel %s (%s): 0x%x\n", mask, role, file, ret);
+    if (!axera::rt::set_affinity(handle, mask)) {
+        GGML_ABORT("axera: SetAffinity(0x%x) failed for kernel %s (%s)\n", mask, role, file);
     }
-    AX_ENGINE_NPU_SET_T got = 0;
-    ret = AX_ENGINE_GetAffinity(handle, &got);
-    if (ret != 0 || got != mask) {
-        GGML_ABORT("axera: AX_ENGINE_GetAffinity readback for kernel %s (%s) is 0x%x, expected 0x%x (ret 0x%x)\n", role,
-                   file, got, mask, ret);
+    uint32_t got = 0;
+    if (!axera::rt::get_affinity(handle, &got) || got != mask) {
+        GGML_ABORT("axera: GetAffinity readback for kernel %s (%s) is 0x%x, expected 0x%x\n", role, file, got, mask);
     }
     GGML_LOG_INFO("axera: kernel %s (%s) affinity 0x%x\n", role, file, got);
 }
@@ -504,35 +492,39 @@ void axera_mem_trace(const char * ev, const char * tag, uint64_t phy, size_t siz
 axera_cmm axera_cmm_alloc(size_t size) {
     auto b  = std::make_unique<ggml_backend_axera_buffer_context>();
     b->size = GGML_PAD(std::max<size_t>(size, 1), AXERA_ALIGNMENT);
-    if (AX_SYS_MemAllocCached(&b->phy, &b->vir, (AX_U64) b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera") != 0) {
-        GGML_ABORT("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
+    if (!axera::rt::alloc(&b->mem, b->size, AXERA_ALIGNMENT, true, "ggml-axera")) {
+        GGML_ABORT("%s: failed to allocate %zu bytes of device memory\n", __func__, size);
     }
-    memset(b->vir, 0, b->size);
-    b->flush(b->vir, b->size);
-    axera_mem_trace("alloc", "alloc", b->phy, b->size);
+    memset(b->map(), 0, b->size);
+    b->sync_to_device();
+    axera_mem_trace("alloc", "alloc", b->mem.phy, b->size);
     return b;
 }
 
 axera_cmm axera_cmm_alloc_raw(size_t size) {
     auto b  = std::make_unique<ggml_backend_axera_buffer_context>();
     b->size = GGML_PAD(std::max<size_t>(size, 1), AXERA_ALIGNMENT);
-    if (AX_SYS_MemAllocCached(&b->phy, &b->vir, (AX_U64) b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera") != 0) {
-        GGML_ABORT("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
+    if (!axera::rt::alloc(&b->mem, b->size, AXERA_ALIGNMENT, true, "ggml-axera")) {
+        GGML_ABORT("%s: failed to allocate %zu bytes of device memory\n", __func__, size);
     }
-    axera_mem_trace("alloc", "raw", b->phy, b->size);
+    axera_mem_trace("alloc", "raw", b->mem.phy, b->size);
     return b;
 }
 
 // a weight bank: zeroed on the host pool and not flushed, for a caller that fills it and flushes it once. (alloc's
 // memset and cache flush of a 1 GiB bank are a second each on one thread, and the load makes a hundred banks.)
+// A shadow backend still has to place the zeroes on the device before the caller's later H2D.
 axera_cmm axera_cmm_alloc_bank(size_t size) {
     axera_cmm     b   = axera_cmm_alloc_raw(size);
     const size_t  blk = (size_t) 8 << 20;
     const int64_t nb  = (int64_t) ((b->size + blk - 1) / blk);
     axera_host_pool().run(nb, [&](int64_t i) {
         const size_t o = (size_t) i * blk;
-        memset((char *) b->vir + o, 0, std::min(blk, b->size - o));
+        memset((char *) b->map() + o, 0, std::min(blk, b->size - o));
     });
+    if (axera::rt::copy_backend()) {
+        b->sync_to_device();
+    }
     return b;
 }
 
@@ -540,32 +532,39 @@ axera_cmm axera_cmm_alloc_nc(size_t size) {
     auto b  = std::make_unique<ggml_backend_axera_buffer_context>();
     b->size = GGML_PAD(std::max<size_t>(size, 1), AXERA_ALIGNMENT);
     b->nc   = true;
-    if (AX_SYS_MemAlloc(&b->phy, &b->vir, (AX_U64) b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera-nc") != 0) {
-        GGML_ABORT("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
+    if (!axera::rt::alloc(&b->mem, b->size, AXERA_ALIGNMENT, false, "ggml-axera-nc")) {
+        GGML_ABORT("%s: failed to allocate %zu bytes of device memory\n", __func__, size);
     }
-    axera_mem_trace("alloc", "nc", b->phy, b->size);
+    axera_mem_trace("alloc", "nc", b->mem.phy, b->size);
     return b;
 }
 
 axera_cmm axera_cmm_view(const ggml_backend_axera_buffer_context * b, size_t off, size_t size) {
     GGML_ASSERT(off + size <= b->size);
     auto v  = std::make_unique<ggml_backend_axera_buffer_context>();
-    v->phy  = b->phy + off;
-    v->vir  = (char *) b->vir + off;
+    v->mem  = b->mem;
+    v->mem.host = (char *) b->mem.host + off;
+    v->mem.dev  = (char *) b->mem.dev + off;
+    v->mem.phy  = b->mem.phy + off;
+    v->mem.size = size;
+    v->mem.owned = false;
     v->size = size;
     v->nc   = b->nc;
     v->view = true;
     return v;
 }
 
-AX_ENGINE_IO_BUFFER_T axera_io(const ggml_backend_axera_buffer_context * ctx, void * p, uint64_t size) {
-    AX_ENGINE_IO_BUFFER_T b;
-    memset(&b, 0, sizeof(b));
+axera_io_buffer axera_io(const ggml_backend_axera_buffer_context * ctx, void * p, uint64_t size) {
+    axera_io_buffer b;
     b.phyAddr  = ctx->phy_of(p);
     b.pVirAddr = p;
-    // SDK 0.6.0 keeps a 32-bit nSize in AX_ENGINE_IO_BUFFER_T (the kernel allocator is 64-bit).
+    b.bytes    = size;
+    b.pDevAddr = ctx->dev_of(p);
+    b.owner    = &ctx->mem;
+    b.offset   = ctx->off_of(p);
+    // SDK 0.6.0 keeps a 32-bit nSize in axera_io_buffer (the kernel allocator is 64-bit).
     // A single IO above 4 GiB cannot be spelled there; 0 asks the engine to use the model's IO size.
-    b.nSize    = size > UINT32_MAX ? 0u : (AX_U32) size;
+    b.nSize    = size > UINT32_MAX ? 0u : (uint32_t) size;
     return b;
 }
 
@@ -579,7 +578,7 @@ void axera_bank_sum(const char * what, const std::map<std::string, axera_cmm> & 
     }
     std::vector<uint64_t> sum(bv.size());
     axera_host_pool().run((int64_t) bv.size(), [&](int64_t i) {
-        const uint64_t * w = (const uint64_t *) (*bv[i])->vir;
+        const uint64_t * w = (const uint64_t *) (*bv[i])->map();
         uint64_t         h = 1469598103934665603ull;
         for (size_t k = 0; k < (*bv[i])->size / 8; ++k) {
             h = (h ^ w[k]) * 1099511628211ull + (h >> 29);

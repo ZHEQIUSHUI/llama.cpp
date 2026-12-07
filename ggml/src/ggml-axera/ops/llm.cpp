@@ -107,13 +107,13 @@ int llm_kv_pages(int max_pages, int pg, bool sizable) {
 void llm_paging(const axera_cmm & indptr, const axera_cmm & last_len, const axera_cmm & cloc, int64_t hist,
                 int64_t write_cell, int pg) {
     const int64_t pages           = (hist + pg - 1) / pg;
-    ((int32_t *) indptr->vir)[0]  = 0;
-    ((int32_t *) indptr->vir)[1]  = (int32_t) pages;
-    *(int32_t *) last_len->vir    = (int32_t) (pages ? hist - (pages - 1) * pg : 0);
-    ((int32_t *) cloc->vir)[0]    = (int32_t) (write_cell / pg);
-    ((int32_t *) cloc->vir)[1]    = (int32_t) (write_cell % pg);
+    ((int32_t *) indptr->map())[0]  = 0;
+    ((int32_t *) indptr->map())[1]  = (int32_t) pages;
+    *(int32_t *) last_len->map()    = (int32_t) (pages ? hist - (pages - 1) * pg : 0);
+    ((int32_t *) cloc->map())[0]    = (int32_t) (write_cell / pg);
+    ((int32_t *) cloc->map())[1]    = (int32_t) (write_cell % pg);
     for (const axera_cmm * b : { &indptr, &last_len, &cloc }) {
-        (*b)->flush();
+        (*b)->sync_to_device();
     }
 }
 

@@ -55,7 +55,7 @@ void gdn_mtp::init(const gdn_mtp_env & e, const std::map<std::string, ggml_tenso
             if (!*b) {
                 *b = axera_cmm_alloc(d.bytes);
             }
-            c.out.push_back(d.name == std::string("kv") ? axera_io(b->get(), (*b)->vir, (uint32_t) d.bytes) : axera_io(*b, d.bytes));
+            c.out.push_back(d.name == std::string("kv") ? axera_io(b->get(), (*b)->map(), (uint32_t) d.bytes) : axera_io(*b, d.bytes));
         }
     };
     bind(mtp1, k1, { { "e", &ME }, { "h", &MH }, { "cs", &MCS }, { "pn", &MPN }, { "mask", &MMASK }, { "hnext", &MOUT },
@@ -64,7 +64,7 @@ void gdn_mtp::init(const gdn_mtp_env & e, const std::map<std::string, ggml_tenso
                      { "hnext", &POUT2 }, { "hraw", &PRAW } });
     GGML_ASSERT(MCS->size == (size_t) ROT * sizeof(ggml_bf16_t) && MMASK->size == (size_t) man.context * sizeof(ggml_bf16_t) &&
                 PE->size % ((size_t) H * sizeof(ggml_bf16_t)) == 0);
-    std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> live = { &mtp1.in, &mtpp.in };
+    std::vector<const std::vector<axera_io_buffer> *> live = { &mtp1.in, &mtpp.in };
     if (man.has("mtp.promptkv")) {  // the K/V-only prompt pass (the last row uses mtp1's full block)
         const kernel & kpk = man.get("mtp.promptkv");
         // its compact pack has only the eh_proj / K / V weights; its K/V rows are copied into MKV by the host
@@ -159,17 +159,17 @@ ggml_status gdn_mtp::compute(const gdn_mtp_env & e, ggml_cgraph * g) {
     const int R8 = mtp8.k ? (int) (M8E->size / (H * sizeof(ggml_bf16_t))) : 0;
     if (T >= 2 && T <= R8) {  // a verification's accepted rows in one call (each row sees the rows before it)
         const size_t mrow = MMASK->size;
-        auto *       pn   = (int32_t *) M8PN->vir;
+        auto *       pn   = (int32_t *) M8PN->map();
         for (int r = 0; r < R8; ++r) {
             const int rr = std::min(r, T - 1);  // rows from T on: the last row's (the kernel leaves their KV alone)
             if (r < T) {
-                row_bf16(embd, r, (ggml_bf16_t *) M8E->vir + (size_t) r * H);
-                row_bf16(hin, r, (ggml_bf16_t *) M8H->vir + (size_t) r * H);
+                row_bf16(embd, r, (ggml_bf16_t *) M8E->map() + (size_t) r * H);
+                row_bf16(hin, r, (ggml_bf16_t *) M8H->map() + (size_t) r * H);
             }
             rp.rows(rr, 1, COS.get(), SIN.get());
-            memcpy((char *) M8CS->vir + r * 2 * half, COS->vir, half);
-            memcpy((char *) M8CS->vir + r * 2 * half + half, SIN->vir, half);
-            auto * mk = (ggml_bf16_t *) ((char *) M8MASK->vir + r * mrow);
+            memcpy((char *) M8CS->map() + r * 2 * half, COS->map(), half);
+            memcpy((char *) M8CS->map() + r * 2 * half + half, SIN->map(), half);
+            auto * mk = (ggml_bf16_t *) ((char *) M8MASK->map() + r * mrow);
             std::fill(mk, mk + man.context, ggml_fp32_to_bf16(-3e38f));
             const int64_t c    = kv.cell_of(rr);
             const int     nblk = kv.mask_row(rr, mk);
@@ -180,9 +180,9 @@ ggml_status gdn_mtp::compute(const gdn_mtp_env & e, ggml_cgraph * g) {
         for (int r = 0; r < 3 * R8; ++r) {  // (an index out of the kernel's range hangs the NPU: stop here instead)
             GGML_ASSERT(pn[r] >= 0 && pn[r] < 2 * man.context);
         }
-        *(int32_t *) M8NT->vir = T;
+        *(int32_t *) M8NT->map() = T;
         for (const axera_cmm * b : { &M8E, &M8H, &M8CS, &M8PN, &M8MASK, &M8NT }) {
-            (*b)->flush();
+            (*b)->sync_to_device();
         }
         // (GGML_AXERA_MTP_SYNC=1: in line) asynchronous when this graph has no output rows: neither its logits nor
         // its h_nextn rows are read
@@ -197,33 +197,33 @@ ggml_status gdn_mtp::compute(const gdn_mtp_env & e, ggml_cgraph * g) {
             return GGML_STATUS_SUCCESS;
         }
         mtp8.k->run(mtp8.in, mtp8.out, "mtp m8");
-        M8OUT->invalidate();
-        M8RAW->invalidate();
+        M8OUT->sync_from_device();
+        M8RAW->sync_from_device();
         for (int r = 0; r < T; ++r) {
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) M8OUT->vir + (size_t) r * H, h.data() + (size_t) r * H, H);
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) M8RAW->vir + (size_t) r * H, hr.data() + (size_t) r * H, H);
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) M8OUT->map() + (size_t) r * H, h.data() + (size_t) r * H, H);
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) M8RAW->map() + (size_t) r * H, hr.data() + (size_t) r * H, H);
         }
     } else if (T <= 8) {  // a draft step, or a verification's accepted rows: row by row
         for (int r = 0; r < T; ++r) {
-            row_bf16(embd, r, (ggml_bf16_t *) ME->vir);
-            row_bf16(hin, r, (ggml_bf16_t *) MH->vir);
+            row_bf16(embd, r, (ggml_bf16_t *) ME->map());
+            row_bf16(hin, r, (ggml_bf16_t *) MH->map());
             rp.rows(r, 1, COS.get(), SIN.get());
-            memcpy(MCS->vir, COS->vir, half);
-            memcpy((char *) MCS->vir + half, SIN->vir, half);
+            memcpy(MCS->map(), COS->map(), half);
+            memcpy((char *) MCS->map() + half, SIN->map(), half);
             const int64_t c    = kv.cell_of(r);
-            const int     nblk = kv.mask_row(r, (ggml_bf16_t *) MMASK->vir);
-            auto *        pn   = (int32_t *) MPN->vir;
+            const int     nblk = kv.mask_row(r, (ggml_bf16_t *) MMASK->map());
+            auto *        pn   = (int32_t *) MPN->map();
             pn[0]              = (int32_t) c;
             pn[1]              = std::max(nblk, (int) (c / PG + 1));
             pn[2]              = (int32_t) ((c / PG) * 2 * PG + c % PG);
             for (const axera_cmm * b : { &ME, &MH, &MCS, &MPN, &MMASK }) {
-                (*b)->flush();
+                (*b)->sync_to_device();
             }
             mtp1.k->run(mtp1.in, mtp1.out, "mtp t1");
-            MOUT->invalidate();
-            MRAW->invalidate();
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) MOUT->vir, h.data() + (size_t) r * H, H);
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) MRAW->vir, hr.data() + (size_t) r * H, H);
+            MOUT->sync_from_device();
+            MRAW->sync_from_device();
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) MOUT->map(), h.data() + (size_t) r * H, H);
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) MRAW->map(), hr.data() + (size_t) r * H, H);
         }
     } else {
         const bool kvonly = mtppkv.k != nullptr;  // all but the last row need only their K/V
@@ -234,29 +234,29 @@ ggml_status gdn_mtp::compute(const gdn_mtp_env & e, ggml_cgraph * g) {
         const int  P      = (int) (pv_e->size / (H * e_row));  // rows per call
         const int  n_rows = kvonly ? T - 1 : T;
         auto run_t1 = [&](int r) {
-            row_bf16(embd, r, (ggml_bf16_t *) ME->vir);
-            row_bf16(hin, r, (ggml_bf16_t *) MH->vir);
+            row_bf16(embd, r, (ggml_bf16_t *) ME->map());
+            row_bf16(hin, r, (ggml_bf16_t *) MH->map());
             rp.rows(r, 1, COS.get(), SIN.get());
-            memcpy(MCS->vir, COS->vir, half);
-            memcpy((char *) MCS->vir + half, SIN->vir, half);
+            memcpy(MCS->map(), COS->map(), half);
+            memcpy((char *) MCS->map() + half, SIN->map(), half);
             const int64_t c    = kv.cell_of(r);
-            const int     nblk = kv.mask_row(r, (ggml_bf16_t *) MMASK->vir);
-            auto *        pn   = (int32_t *) MPN->vir;
+            const int     nblk = kv.mask_row(r, (ggml_bf16_t *) MMASK->map());
+            auto *        pn   = (int32_t *) MPN->map();
             pn[0]              = (int32_t) c;
             pn[1]              = std::max(nblk, (int) (c / PG + 1));
             pn[2]              = (int32_t) ((c / PG) * 2 * PG + c % PG);
             for (const axera_cmm * b : { &ME, &MH, &MCS, &MPN, &MMASK }) {
-                (*b)->flush();
+                (*b)->sync_to_device();
             }
             mtp1.k->run(mtp1.in, mtp1.out, "mtp t1");
-            MOUT->invalidate();
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) MOUT->vir, h.data() + (size_t) r * H, H);
+            MOUT->sync_from_device();
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) MOUT->map(), h.data() + (size_t) r * H, H);
         };
         for (int it = 0; it < n_rows; it += P) {
             const int n = std::min(P, n_rows - it);
             if (n < P) {  // (a full chunk overwrites every row)
-                memset((char *) pv_e->vir + (size_t) n * H * e_row, 0, (size_t) (P - n) * H * e_row);
-                memset((char *) pv_h->vir + (size_t) n * H * (h_f32 ? sizeof(float) : sizeof(ggml_bf16_t)), 0,
+                memset((char *) pv_e->map() + (size_t) n * H * e_row, 0, (size_t) (P - n) * H * e_row);
+                memset((char *) pv_h->map() + (size_t) n * H * (h_f32 ? sizeof(float) : sizeof(ggml_bf16_t)), 0,
                        (size_t) (P - n) * H * (h_f32 ? sizeof(float) : sizeof(ggml_bf16_t)));
             }
             // mtp.promptkv has no pn input. Keep its cells in host memory instead of writing three
@@ -265,23 +265,23 @@ ggml_status gdn_mtp::compute(const gdn_mtp_env & e, ggml_cgraph * g) {
             if (kvonly) {
                 pn_host.resize((size_t) 3 * P);
             }
-            auto * pn = kvonly ? pn_host.data() : (int32_t *) PPN->vir;
-            const int nmax = kvonly ? 0 : kv.chunk_mask((const int32_t *) pos->data, it, P, n, (ggml_bf16_t *) PMASK->vir);
+            auto * pn = kvonly ? pn_host.data() : (int32_t *) PPN->map();
+            const int nmax = kvonly ? 0 : kv.chunk_mask((const int32_t *) pos->data, it, P, n, (ggml_bf16_t *) PMASK->map());
             axera_host_pool().run((int64_t) 2 * n, [&](int64_t j) {
                 const int rr = (int) (j % n);
                 if (j < n) {
                     if (e_f32) {
-                        memcpy((char *) pv_e->vir + (size_t) rr * H * sizeof(float),
+                        memcpy((char *) pv_e->map() + (size_t) rr * H * sizeof(float),
                                (const char *) embd->data + (size_t) (it + rr) * embd->nb[1], H * sizeof(float));
                     } else {
-                        row_bf16(embd, it + rr, (ggml_bf16_t *) pv_e->vir + (size_t) rr * H);
+                        row_bf16(embd, it + rr, (ggml_bf16_t *) pv_e->map() + (size_t) rr * H);
                     }
                 } else {
                     if (h_f32) {
-                        memcpy((char *) pv_h->vir + (size_t) rr * H * sizeof(float),
+                        memcpy((char *) pv_h->map() + (size_t) rr * H * sizeof(float),
                                (const char *) hin->data + (size_t) (it + rr) * hin->nb[1], H * sizeof(float));
                     } else {
-                        row_bf16(hin, it + rr, (ggml_bf16_t *) pv_h->vir + (size_t) rr * H);
+                        row_bf16(hin, it + rr, (ggml_bf16_t *) pv_h->map() + (size_t) rr * H);
                     }
                 }
             });
@@ -290,45 +290,45 @@ ggml_status gdn_mtp::compute(const gdn_mtp_env & e, ggml_cgraph * g) {
                 const int64_t c  = kv.cell_of(it + rr) + (r - rr);
                 GGML_ASSERT(c < kv_cells);
                 rp.rows(it + rr, 1, COS.get(), SIN.get());
-                memcpy((char *) pv_cs->vir + r * 2 * half, COS->vir, half);
-                memcpy((char *) pv_cs->vir + r * 2 * half + half, SIN->vir, half);
+                memcpy((char *) pv_cs->map() + r * 2 * half, COS->map(), half);
+                memcpy((char *) pv_cs->map() + r * 2 * half + half, SIN->map(), half);
                 pn[3 * r]     = (int32_t) c;
                 pn[3 * r + 1] = (int32_t) (c / PG + 1);
                 pn[3 * r + 2] = (int32_t) ((c / PG) * 2 * PG + c % PG);
             }
-            pv_e->flush(pv_e->vir, (size_t) n * H * e_row);
-            pv_h->flush(pv_h->vir, (size_t) n * H * (h_f32 ? sizeof(float) : sizeof(ggml_bf16_t)));
-            pv_cs->flush(pv_cs->vir, (size_t) n * 2 * half);
+            pv_e->sync_to_device(pv_e->map(), (size_t) n * H * e_row);
+            pv_h->sync_to_device(pv_h->map(), (size_t) n * H * (h_f32 ? sizeof(float) : sizeof(ggml_bf16_t)));
+            pv_cs->sync_to_device(pv_cs->map(), (size_t) n * 2 * half);
             if (!kvonly) {
-                PPN->flush();
+                PPN->sync_to_device();
             }
             if (kvonly) {
                 mtppkv.k->run(mtppkv.in, mtppkv.out, "mtp prompt kv");
-                PK->invalidate();
-                PV->invalidate();
+                PK->sync_from_device();
+                PV->sync_from_device();
                 int64_t pg0 = -1, pg1 = -1;
                 for (int r = 0; r < n; ++r) {  // each row's K/V into its paged cell (K page then V page)
                     const int64_t cell = pn[3 * r];
                     const int64_t page = cell / PG, cl = cell % PG;
-                    memcpy((char *) MKV->vir + (size_t) ((page * 2 + 0) * PG + cl) * kv_row,
-                           (char *) PK->vir + (size_t) r * kv_row, kv_row);
-                    memcpy((char *) MKV->vir + (size_t) ((page * 2 + 1) * PG + cl) * kv_row,
-                           (char *) PV->vir + (size_t) r * kv_row, kv_row);
+                    memcpy((char *) MKV->map() + (size_t) ((page * 2 + 0) * PG + cl) * kv_row,
+                           (char *) PK->map() + (size_t) r * kv_row, kv_row);
+                    memcpy((char *) MKV->map() + (size_t) ((page * 2 + 1) * PG + cl) * kv_row,
+                           (char *) PV->map() + (size_t) r * kv_row, kv_row);
                     pg0 = pg0 < 0 ? page : std::min(pg0, page);
                     pg1 = std::max(pg1, page);
                 }
                 if (pg1 >= 0) {
-                    MKV->flush((char *) MKV->vir + (size_t) (pg0 * 2) * PG * kv_row,
+                    MKV->sync_to_device((char *) MKV->map() + (size_t) (pg0 * 2) * PG * kv_row,
                                (size_t) ((pg1 - pg0 + 1) * 2) * PG * kv_row);
                 }
             } else {
-                *(int32_t *) PNBLK->vir = nmax;
-                PNBLK->flush();
-                PMASK->flush(PMASK->vir, (size_t) nmax * P * PG * sizeof(ggml_bf16_t));
+                *(int32_t *) PNBLK->map() = nmax;
+                PNBLK->sync_to_device();
+                PMASK->sync_to_device(PMASK->map(), (size_t) nmax * P * PG * sizeof(ggml_bf16_t));
                 mtpp.k->run(mtpp.in, mtpp.out, "mtp prompt");
-                POUT2->invalidate();
+                POUT2->sync_from_device();
                 for (int r = 0; r < n; ++r) {
-                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) POUT2->vir + (size_t) r * H,
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) POUT2->map() + (size_t) r * H,
                                           h.data() + (size_t) (it + r) * H, H);
                 }
             }
@@ -343,7 +343,7 @@ ggml_status gdn_mtp::compute(const gdn_mtp_env & e, ggml_cgraph * g) {
             memcpy((char *) hn->data + r * hn->nb[1], h.data() + (size_t) r * H, H * sizeof(float));
         }
         if (ggml_backend_buffer_is_axera(hn->buffer)) {
-            ((ggml_backend_axera_buffer_context *) hn->buffer->context)->flush(hn->data, ggml_nbytes(hn));
+            ((ggml_backend_axera_buffer_context *) hn->buffer->context)->sync_to_device(hn->data, ggml_nbytes(hn));
         }
     }
     ggml_tensor * logits = names.find("result_output");
@@ -392,8 +392,8 @@ void gdn_mtp::clear() {
     if (MKV && page_b && cell > 0) {
         const size_t pages = std::min<size_t>(MKV->size / page_b, (size_t) ((cell + PG - 1) / PG));
         if (pages) {
-            memset(MKV->vir, 0, pages * page_b);
-            MKV->flush(MKV->vir, pages * page_b);
+            memset(MKV->map(), 0, pages * page_b);
+            MKV->sync_to_device(MKV->map(), pages * page_b);
         }
     }
     cell = 0;
@@ -421,8 +421,8 @@ void gdn_mtp::tail_write(uint8_t * dst, bool partial) const {
     const tail_header th = blob_span(partial);
     memcpy(dst, &th, sizeof(th));
     if (th.pages) {
-        char * src = (char *) MKV->vir + th.page0 * page_b;
-        MKV->invalidate(src, th.pages * page_b);
+        char * src = (char *) MKV->map() + th.page0 * page_b;
+        MKV->sync_from_device(src, th.pages * page_b);
         memcpy(dst + sizeof(th), src, th.pages * page_b);
     }
 }
@@ -450,9 +450,9 @@ void gdn_mtp::tail_read(const uint8_t * src, size_t n) {
     tail_header th;
     memcpy(&th, src, sizeof(th));
     if (th.pages) {
-        char * dst = (char *) MKV->vir + th.page0 * page_b;
+        char * dst = (char *) MKV->map() + th.page0 * page_b;
         memcpy(dst, src + sizeof(th), th.pages * page_b);
-        MKV->flush(dst, th.pages * page_b);
+        MKV->sync_to_device(dst, th.pages * page_b);
     }
     cell = th.cell;
 }

@@ -39,7 +39,7 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
     for (int b = 0; b < nb; ++b) {
         axera_mapped_drop_guard drop(read, true);
         const int il  = 4 * b + phase;
-        uint8_t * dst = (uint8_t *) c->vir + (size_t) b * bb;
+        uint8_t * dst = (uint8_t *) c->map() + (size_t) b * bb;
         auto put_f32 = [&](const std::vector<float> & v, float scale = 1.0f) {
             if (v.size() * sizeof(float) != bb && v.size() * sizeof(ggml_bf16_t) != bb) {
                 GGML_ABORT("axera %s: bank %s: %zu values of dtype %d, the kernel's block takes %zu bytes (%zu / %d)\n",
@@ -134,7 +134,7 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
                 const int64_t P = d.shape[1], R = d.shape[2];
                 GGML_ASSERT(R == ROT / 2 && d.dtype == 3);
                 if (b > 0) {  // the same table in every block: block 0's, copied
-                    memcpy(dst, c->vir, bb);
+                    memcpy(dst, c->map(), bb);
                 } else {  // (a 262144-position table is 8 M cos or sin: one row per pool item, not one thread for all)
                     const bool co = n == "cos";
                     GGML_ASSERT((size_t) (P * R) * sizeof(float) == bb);
@@ -217,7 +217,7 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
             GGML_ABORT("axera %s: prefill: unexpected delta-net input %s\n", s.who, d.name.c_str());
         }
     }
-    c->flush();
+    c->sync_to_device();
     return c;
 }
 

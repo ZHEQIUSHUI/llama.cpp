@@ -42,19 +42,20 @@ std::string base_name(const char * n) {  // the scheduler's copies "<backend>#<n
     return b ? std::string(a + 1, b) : std::string(a + 1);
 }
 
-using io_map = std::map<std::string, AX_ENGINE_IO_BUFFER_T>;
+using io_map = std::map<std::string, axera_io_buffer>;
 
 // a kernel call with its IO by name (each at least the kernel's size)
 void run(const kernel & k, const io_map & io, const char * what) {
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(k.info->nInputSize), out(k.info->nOutputSize);
+    std::vector<axera_io_buffer> in(k.info->nInputSize), out(k.info->nOutputSize);
     for (int o = 0; o < 2; ++o) {
         auto & bufs = o ? out : in;
         for (size_t i = 0; i < bufs.size(); ++i) {
-            const AX_ENGINE_IOMETA_T & m  = o ? k.info->pOutputs[i] : k.info->pInputs[i];
+            const axera_io_meta & m  = o ? k.info->pOutputs[i] : k.info->pInputs[i];
             auto                       it = io.find(m.pName);
             if (it == io.end() || it->second.nSize < m.nSize) {
-                GGML_ABORT("axera qwen3_asr: %s: IO %s of %u bytes, %u given\n", what, m.pName, m.nSize,
-                           it == io.end() ? 0u : it->second.nSize);
+                GGML_ABORT("axera qwen3_asr: %s: IO %s of %llu bytes, %llu given\n", what, m.pName.c_str(),
+                           (unsigned long long) m.nSize,
+                           (unsigned long long) (it == io.end() ? 0u : it->second.nSize));
             }
             bufs[i]       = it->second;
             bufs[i].nSize = m.nSize;
@@ -64,8 +65,8 @@ void run(const kernel & k, const io_map & io, const char * what) {
     k.run(in, out, what);
 }
 
-AX_ENGINE_IO_BUFFER_T cm_io(const axera_cmm & c, size_t bytes = 0) {
-    return axera_io(c.get(), c->vir, (uint32_t) (bytes ? bytes : c->size));
+axera_io_buffer cm_io(const axera_cmm & c, size_t bytes = 0) {
+    return axera_io(c.get(), c->map(), (uint32_t) (bytes ? bytes : c->size));
 }
 
 class qwen3_asr final : public model {
@@ -102,7 +103,7 @@ void qwen3_asr::weights(const std::map<std::string, ggml_tensor *> & t, const ke
     auto input = [&](const char * name) -> ggml_bf16_t * {
         axera_cmm & c = w[name];
         c             = axera_cmm_alloc(k.in_bytes(name));
-        return (ggml_bf16_t *) c->vir;
+        return (ggml_bf16_t *) c->map();
     };
     auto conv = [&](const char * name, const char * src, int64_t K, bool taps) {
         const ggml_tensor * wt = get(src);
@@ -174,7 +175,7 @@ void qwen3_asr::weights(const std::map<std::string, ggml_tensor *> & t, const ke
         layers(name, src);
     }
     for (auto & [name, c] : w) {
-        c->flush();
+        c->sync_to_device();
     }
 }
 
@@ -212,7 +213,7 @@ ggml_status qwen3_asr::compute(ggml_cgraph * g) {
     {
         axera_timer   tm("audio mel (host)");
         const float * mel = (const float *) inp->data;
-        auto *        x   = (ggml_bf16_t *) X->vir;
+        auto *        x   = (ggml_bf16_t *) X->map();
         axera_host_pool().run(n * CH, [&](int64_t f) {
             float row[128] = {};
             for (int64_t h = 0; f < NF && h < MEL; ++h) {
@@ -220,15 +221,15 @@ ggml_status qwen3_asr::compute(ggml_cgraph * g) {
             }
             ggml_fp32_to_bf16_row(row, x + f * MEL, MEL);
         });
-        X->flush(X->vir, k.in_bytes("mel"));
+        X->sync_to_device(X->map(), k.in_bytes("mel"));
     }
     // the key mask: the padding chunks' rows hidden
     axera_cmm &   M = buffer("kmask", k.in_bytes("kmask"));
     const int64_t P = (int64_t) (k.in_bytes("kmask") / sizeof(ggml_bf16_t));
     for (int64_t r = 0; r < P; ++r) {
-        ((ggml_bf16_t *) M->vir)[r] = ggml_fp32_to_bf16(r < nch * 13 ? 0.0f : -3e38f);
+        ((ggml_bf16_t *) M->map())[r] = ggml_fp32_to_bf16(r < nch * 13 ? 0.0f : -3e38f);
     }
-    M->flush();
+    M->sync_to_device();
     ggml_tensor * out = g->nodes[g->n_nodes - 1];
     GGML_ASSERT(out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && out->ne[1] == nch * 13 &&
                 k.out_bytes("out") % (out->ne[0] * sizeof(float)) == 0);
@@ -239,10 +240,10 @@ ggml_status qwen3_asr::compute(ggml_cgraph * g) {
     }
     run(k, io, "audio encoder (npu)");
     const size_t rb = ggml_nbytes(out);
-    O->invalidate(O->vir, rb);
-    memcpy(out->data, O->vir, rb);
+    O->sync_from_device(O->map(), rb);
+    memcpy(out->data, O->map(), rb);
     if (ggml_backend_buffer_is_axera(out->buffer)) {
-        ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, rb);
+        ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, rb);
     }
     return GGML_STATUS_SUCCESS;
 }

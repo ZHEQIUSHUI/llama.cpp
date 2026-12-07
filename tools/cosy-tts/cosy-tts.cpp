@@ -15,8 +15,7 @@
 #include "cosy-tts-runtime.h"
 
 #ifdef COSY_TTS_HAVE_AXERA
-#include "ax_engine_api.h"
-#include "ax_sys_api.h"
+#include "core/ax_rt.h"
 #endif
 
 #include <algorithm>
@@ -390,14 +389,13 @@ static bool concat_wav_parts(const std::vector<std::string> & parts, const std::
 
 #ifdef COSY_TTS_HAVE_AXERA
 struct npu_model {
-    AX_ENGINE_HANDLE handle = nullptr;
-    AX_ENGINE_IO_INFO_T * info = nullptr;
-    // AX_ENGINE_CreateHandle does not copy the model blob.  The public AXERA
-    // backend keeps the same bytes alive for the handle's full lifetime; doing
-    // otherwise leaves the device reading freed host memory after the first
-    // launch and eventually corrupts the allocator.
+    axera_kernel_handle handle = nullptr;
+    axera_io_info info;
+    // The engine does not copy the model blob.  The runtime keeps it alive for
+    // the handle's full lifetime; the vector is the caller-owned backing.
     std::vector<char> model_blob;
-    std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+    std::vector<axera::rt::memory> imem, omem;
+    std::vector<axera_io_buffer> in, out;
 
     npu_model() = default;
     npu_model(const npu_model &) = delete;
@@ -407,55 +405,59 @@ struct npu_model {
         std::ifstream f(path, std::ios::binary);
         if (!f) { fprintf(stderr, "cannot open axmodel %s\n", path.c_str()); return false; }
         model_blob.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        if (model_blob.empty() || AX_ENGINE_CreateHandle(&handle, model_blob.data(), (AX_U32) model_blob.size()) != 0 ||
-            AX_ENGINE_CreateContext(handle) != 0 || AX_ENGINE_GetIOInfo(handle, &info) != 0) {
+        if (model_blob.empty()) { fprintf(stderr, "failed to load axmodel %s\n", path.c_str()); return false; }
+        handle = axera::rt::load_from_mem(model_blob.data(), model_blob.size());
+        if (!handle || !axera::rt::create_context(handle) || !axera::rt::get_io_info(handle, &info)) {
             fprintf(stderr, "failed to load axmodel %s\n", path.c_str());
             return false;
         }
-        in.resize(info->nInputSize);
-        out.resize(info->nOutputSize);
-        auto alloc = [](AX_ENGINE_IO_BUFFER_T & b, AX_U32 size, bool pad64) {
-            const AX_U32 alloc_size = pad64 ? (size + 63u) & ~63u : size;
-            if (AX_SYS_MemAllocCached(&b.phyAddr, &b.pVirAddr, alloc_size, 4096, (const AX_S8 *) "cosy-tts") != 0) {
+        in.resize(info.nInputSize);
+        out.resize(info.nOutputSize);
+        imem.resize(info.nInputSize);
+        omem.resize(info.nOutputSize);
+        auto alloc = [](axera::rt::memory & mem, axera_io_buffer & b, uint64_t size, bool pad64) {
+            const size_t alloc_size = pad64 ? (size_t) ((size + 63u) & ~(uint64_t) 63u) : (size_t) size;
+            if (!axera::rt::alloc(&mem, alloc_size, 4096, true, "cosy-tts")) {
                 return false;
             }
-            b.nSize = alloc_size;
-            memset(b.pVirAddr, 0, alloc_size);
+            memset(axera::rt::map(mem), 0, alloc_size);
+            if (axera::rt::copy_backend()) {
+                // A copy backend's device allocation is not zeroed by the allocator; an input that is never
+                // set_input() must still reach the NPU as zeroes.
+                axera::rt::sync_to_device(mem, 0, alloc_size);
+            }
+            b.phyAddr  = mem.phy;
+            b.pVirAddr = axera::rt::map(mem);
+            b.pDevAddr = mem.dev;
+            b.nSize    = (uint32_t) alloc_size;
+            b.bytes    = alloc_size;
             return true;
         };
-        for (AX_U32 i = 0; i < info->nInputSize; i++) {
-            if (!alloc(in[i], info->pInputs[i].nSize, false)) { fprintf(stderr, "input CMM alloc failed\n"); return false; }
+        for (uint32_t i = 0; i < info.nInputSize; i++) {
+            if (!alloc(imem[i], in[i], info.pInputs[i].nSize, false)) { fprintf(stderr, "input CMM alloc failed\n"); return false; }
         }
-        for (AX_U32 i = 0; i < info->nOutputSize; i++) {
+        for (uint32_t i = 0; i < info.nOutputSize; i++) {
             // HiFT's 18x61441 f32 output is not a multiple of 64 bytes.  The
             // board runtime splits that final partial vector into the two
             // phase rows, duplicating channel 16 into channel 17.  Allocate a
             // 64-byte-aligned output capacity while keeping the graph's shape.
-            if (!alloc(out[i], info->pOutputs[i].nSize, true)) { fprintf(stderr, "output CMM alloc failed\n"); return false; }
+            if (!alloc(omem[i], out[i], info.pOutputs[i].nSize, true)) { fprintf(stderr, "output CMM alloc failed\n"); return false; }
         }
-        for (AX_U32 i = 0; i < info->nInputSize; i++) {
-            const auto & m = info->pInputs[i];
-            fprintf(stderr, "[npu] in  %-10s %u bytes dtype=%d layout=%d shape=[", m.pName, m.nSize,
-                    (int) m.eDataType, (int) m.eLayout);
-            for (int d = 0; d < m.nShapeSize; d++) fprintf(stderr, "%s%d", d ? "," : "", m.pShape[d]);
+        auto print_meta = [](const char * dir, const axera_io_meta & m) {
+            fprintf(stderr, "[npu] %s %-10s %llu bytes dtype=%d layout=%d shape=[", dir, m.pName.c_str(),
+                    (unsigned long long) m.nSize, m.eDataType, m.eLayout);
+            for (uint32_t d = 0; d < m.nShapeSize; d++) fprintf(stderr, "%s%d", d ? "," : "", (int) m.pShape[d]);
             fprintf(stderr, "] stride=[");
-            if (m.pStride) for (int d = 0; d < m.nShapeSize; d++) fprintf(stderr, "%s%d", d ? "," : "", m.pStride[d]);
+            if (m.hasStride) for (uint32_t d = 0; d < m.nShapeSize; d++) fprintf(stderr, "%s%d", d ? "," : "", m.pStride[d]);
             fprintf(stderr, "]\n");
-        }
-        for (AX_U32 i = 0; i < info->nOutputSize; i++) {
-            const auto & m = info->pOutputs[i];
-            fprintf(stderr, "[npu] out %-10s %u bytes dtype=%d layout=%d shape=[", m.pName, m.nSize,
-                    (int) m.eDataType, (int) m.eLayout);
-            for (int d = 0; d < m.nShapeSize; d++) fprintf(stderr, "%s%d", d ? "," : "", m.pShape[d]);
-            fprintf(stderr, "] stride=[");
-            if (m.pStride) for (int d = 0; d < m.nShapeSize; d++) fprintf(stderr, "%s%d", d ? "," : "", m.pStride[d]);
-            fprintf(stderr, "]\n");
-        }
+        };
+        for (uint32_t i = 0; i < info.nInputSize; i++) print_meta("in ", info.pInputs[i]);
+        for (uint32_t i = 0; i < info.nOutputSize; i++) print_meta("out", info.pOutputs[i]);
         return true;
     }
 
     int input_index(const char * name) const {
-        for (AX_U32 i = 0; i < info->nInputSize; i++) if (!strcmp(info->pInputs[i].pName, name)) return (int) i;
+        for (uint32_t i = 0; i < info.nInputSize; i++) if (!strcmp(info.pInputs[i].pName.c_str(), name)) return (int) i;
         return -1;
     }
 
@@ -463,7 +465,7 @@ struct npu_model {
         const int i = input_index(name);
         if (i < 0) return 0;
         size_t n = 1;
-        for (int d = 0; d < info->pInputs[i].nShapeSize; d++) n *= (size_t) info->pInputs[i].pShape[d];
+        for (uint32_t d = 0; d < info.pInputs[i].nShapeSize; d++) n *= (size_t) info.pInputs[i].pShape[d];
         return n;
     }
 
@@ -475,7 +477,7 @@ struct npu_model {
         }
         if (bytes < in[i].nSize) memset((char *) in[i].pVirAddr + bytes, 0, in[i].nSize - bytes);
         memcpy(in[i].pVirAddr, data, bytes);
-        AX_SYS_MflushCache(in[i].phyAddr, in[i].pVirAddr, in[i].nSize);
+        axera::rt::sync_to_device(imem[i], 0, imem[i].size);
         return true;
     }
 
@@ -493,43 +495,39 @@ struct npu_model {
         // The output buffers are zeroed by the CPU at load time.  Flush those
         // dirty lines before the first device write, otherwise the first NPU
         // result can be overwritten by a late CPU cache write-back.
-        for (auto & b : out) AX_SYS_MflushCache(b.phyAddr, b.pVirAddr, b.nSize);
-        AX_ENGINE_IO_T io{};
-        io.pInputs = in.data();
-        io.nInputSize = (AX_U32) in.size();
-        io.pOutputs = out.data();
-        io.nOutputSize = (AX_U32) out.size();
-        const int rc = AX_ENGINE_RunSync(handle, &io);
-        if (rc != 0) { fprintf(stderr, "AX_ENGINE_RunSync failed 0x%x\n", rc); return false; }
-        for (auto & b : out) AX_SYS_MinvalidateCache(b.phyAddr, b.pVirAddr, b.nSize);
+        for (const auto & mem : omem) axera::rt::sync_to_device(mem, 0, mem.size);
+        axera_io_set io{in.data(), (uint32_t) in.size(), out.data(), (uint32_t) out.size()};
+        const int rc = axera::rt::run_sync(handle, io);
+        if (rc != 0) { fprintf(stderr, "NPU RunSync failed 0x%x\n", rc); return false; }
+        for (const auto & mem : omem) axera::rt::sync_from_device(mem, 0, mem.size);
         return true;
     }
 
 
     int output_index(const char * name) const {
-        for (AX_U32 i = 0; i < info->nOutputSize; i++) if (!strcmp(info->pOutputs[i].pName, name)) return (int) i;
+        for (uint32_t i = 0; i < info.nOutputSize; i++) if (!strcmp(info.pOutputs[i].pName.c_str(), name)) return (int) i;
         return -1;
     }
 
     const float * output_f32(size_t expected, int idx = 0) const {
-        if (idx < 0 || idx >= (int) info->nOutputSize ||
-            info->pOutputs[idx].eDataType != AX_ENGINE_DT_FLOAT32 ||
+        if (idx < 0 || idx >= (int) info.nOutputSize ||
+            info.pOutputs[idx].eDataType != axera_dtype_float32 ||
             out[idx].nSize < expected * sizeof(float)) {
             fprintf(stderr, "NPU output mismatch: outputs=%u idx=%d dtype=%d bytes=%u expected=%zu\n",
-                    info->nOutputSize, idx, info->pOutputs[idx].eDataType, out[idx].nSize, expected * sizeof(float));
+                    info.nOutputSize, idx, info.pOutputs[idx].eDataType, out[idx].nSize, expected * sizeof(float));
             return nullptr;
         }
         return (const float *) out[idx].pVirAddr;
     }
 
     size_t output_bytes(int idx = 0) const {
-        return idx >= 0 && idx < (int) info->nOutputSize ? info->pOutputs[idx].nSize : 0;
+        return idx >= 0 && idx < (int) info.nOutputSize ? info.pOutputs[idx].nSize : 0;
     }
 
     ~npu_model() {
-        for (auto & b : in)  if (b.pVirAddr) AX_SYS_MemFree(b.phyAddr, b.pVirAddr);
-        for (auto & b : out) if (b.pVirAddr) AX_SYS_MemFree(b.phyAddr, b.pVirAddr);
-        if (handle) AX_ENGINE_DestroyHandle(handle);
+        for (auto & mem : imem) axera::rt::free(&mem);
+        for (auto & mem : omem) axera::rt::free(&mem);
+        if (handle) axera::rt::destroy(handle);
     }
 };
 #else
@@ -632,8 +630,8 @@ static bool upload_weight_bank(npu_model & m, gguf_asset_file & bank, const char
     // AXModel: "<input> <count> <w-index>...".  This keeps the engine input
     // table small while every weight byte still comes from the aux GGUF.
     bool grouped = false;
-    for (AX_U32 i = 0; i < m.info->nInputSize; i++) {
-        if (!strncmp(m.info->pInputs[i].pName, "wbank_", 6)) { grouped = true; break; }
+    for (uint32_t i = 0; i < m.info.nInputSize; i++) {
+        if (!strncmp(m.info.pInputs[i].pName.c_str(), "wbank_", 6)) { grouped = true; break; }
     }
     if (grouped) {
         std::ifstream lf(layout_path);
@@ -650,9 +648,9 @@ static bool upload_weight_bank(npu_model & m, gguf_asset_file & bank, const char
             if (!(ls >> name >> count) || count <= 0) continue;
             const int bi = m.input_index(name.c_str());
             if (bi < 0) { fprintf(stderr, "[bank:%s] kernel has no input %s\n", tag, name.c_str()); return false; }
-            const AX_ENGINE_DATA_TYPE_T dt = m.info->pInputs[bi].eDataType;
-            const bool f32 = dt == AX_ENGINE_DT_FLOAT32;
-            const bool bf16 = dt == AX_ENGINE_DT_BFLOAT16;
+            const int dt = m.info.pInputs[bi].eDataType;
+            const bool f32 = dt == axera_dtype_float32;
+            const bool bf16 = dt == axera_dtype_bfloat16;
             if (!f32 && !bf16) {
                 fprintf(stderr, "[bank:%s] %s dtype %d is neither F32 nor BF16\n", tag, name.c_str(), (int) dt);
                 return false;
@@ -707,9 +705,9 @@ static bool upload_weight_bank(npu_model & m, gguf_asset_file & bank, const char
     // made session creation slow and the board runtime stall.
     const int wb = m.input_index("wbank");
     if (wb >= 0) {
-        const AX_ENGINE_DATA_TYPE_T dt = m.info->pInputs[wb].eDataType;
-        const bool f32 = dt == AX_ENGINE_DT_FLOAT32;
-        const bool bf16 = dt == AX_ENGINE_DT_BFLOAT16;
+        const int dt = m.info.pInputs[wb].eDataType;
+        const bool f32 = dt == axera_dtype_float32;
+        const bool bf16 = dt == axera_dtype_bfloat16;
         if (!f32 && !bf16) {
             fprintf(stderr, "[bank:%s] wbank dtype %d is neither F32 nor BF16\n", tag, (int) dt);
             return false;
@@ -758,14 +756,14 @@ static bool upload_weight_bank(npu_model & m, gguf_asset_file & bank, const char
         if (up_s) *up_s = total_s;
         return true;
     }
-    for (AX_U32 i = 0; i < m.info->nInputSize; i++) {
-        const char * name = m.info->pInputs[i].pName;
+    for (uint32_t i = 0; i < m.info.nInputSize; i++) {
+        const char * name = m.info.pInputs[i].pName.c_str();
         if (name[0] != 'w') continue;
         ggml_tensor * t = bank.get(name);
         if (!t) { fprintf(stderr, "[bank:%s] GGUF has no %s\n", tag, name); return false; }
         const size_t nelem = (size_t) ggml_nelements(t);
-        const AX_U32 want = m.info->pInputs[i].nSize;
-        if (m.info->pInputs[i].eDataType == AX_ENGINE_DT_FLOAT32) {
+        const uint32_t want = (uint32_t) m.info.pInputs[i].nSize;
+        if (m.info.pInputs[i].eDataType == axera_dtype_float32) {
             if (t->type != GGML_TYPE_BF16 || want != nelem * 4) {
                 fprintf(stderr, "[bank:%s] %s expects f32 %u, GGUF type %d elems %zu\n", tag, name, want, (int) t->type, nelem);
                 return false;
@@ -776,7 +774,7 @@ static bool upload_weight_bank(npu_model & m, gguf_asset_file & bank, const char
             conv_s_acc += sec(c0, now());
             if (!m.set_input(name, stage.data(), nelem * 4)) return false;
             bytes += nelem * 4;
-        } else if (m.info->pInputs[i].eDataType == AX_ENGINE_DT_BFLOAT16) {
+        } else if (m.info.pInputs[i].eDataType == axera_dtype_bfloat16) {
             if (t->type != GGML_TYPE_BF16 || want != nelem * 2) {
                 fprintf(stderr, "[bank:%s] %s expects bf16 %u, GGUF type %d elems %zu\n", tag, name, want, (int) t->type, nelem);
                 return false;
@@ -784,7 +782,7 @@ static bool upload_weight_bank(npu_model & m, gguf_asset_file & bank, const char
             if (!m.set_input(name, t->data, nelem * 2)) return false;
             bytes += nelem * 2;
         } else {
-            fprintf(stderr, "[bank:%s] %s unsupported dtype %d\n", tag, name, (int) m.info->pInputs[i].eDataType);
+            fprintf(stderr, "[bank:%s] %s unsupported dtype %d\n", tag, name, m.info.pInputs[i].eDataType);
             return false;
         }
         n++;
@@ -819,15 +817,15 @@ static bool upload_front_bank(npu_model & m, gguf_asset_file & assets) {
     const auto t0 = std::chrono::steady_clock::now();
     int n = 0;
     size_t bytes = 0;
-    for (AX_U32 i = 0; i < m.info->nInputSize; i++) {
-        const char * name = m.info->pInputs[i].pName;
+    for (uint32_t i = 0; i < m.info.nInputSize; i++) {
+        const char * name = m.info.pInputs[i].pName.c_str();
         if (strncmp(name, "tok_", 4) != 0) continue;
         ggml_tensor * t = ggml_get_tensor(assets.tensors, name);
         if (!t) { fprintf(stderr, "tokenizer bank: missing %s\n", name); return false; }
         const size_t nbytes = (size_t) ggml_nbytes(t);
-        if (nbytes != m.info->pInputs[i].nSize) {
+        if (nbytes != m.info.pInputs[i].nSize) {
             fprintf(stderr, "tokenizer bank: %s has %zu bytes, kernel wants %u\n",
-                    name, nbytes, m.info->pInputs[i].nSize);
+                    name, nbytes, (uint32_t) m.info.pInputs[i].nSize);
             return false;
         }
         if (!m.set_input(name, t->data, nbytes)) return false;
@@ -2239,10 +2237,7 @@ static bool axera_engine_init_once() {
 #ifdef COSY_TTS_HAVE_AXERA
     if (g_ax_engine_ready) return true;
     static const int rc = [] {
-        if (AX_SYS_Init() != 0) return 1;
-        AX_ENGINE_NPU_ATTR_T attr{};
-        attr.eHardMode = AX_ENGINE_VIRTUAL_NPU_DISABLE;
-        return AX_ENGINE_Init(&attr) == 0 ? 0 : 2;
+        return axera::rt::init() ? 0 : 2;
     }();
     if (rc) fprintf(stderr, "AXERA engine init failed (%d)\n", rc);
     g_ax_engine_ready = rc == 0;

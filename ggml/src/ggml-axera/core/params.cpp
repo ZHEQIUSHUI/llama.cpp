@@ -87,7 +87,7 @@ static void mxfp4_planar(ggml_backend_axera_buffer_context * b, char * base, int
         memcpy(base + e * data, tmp.data() + e * stride, data);
         memcpy(base + n * data + e * scale, tmp.data() + e * stride + data, scale);
     });
-    b->flush(base, tmp.size());
+    b->sync_to_device(base, tmp.size());
 }
 
 const params::experts & params::experts_of(const std::map<std::string, ggml_tensor *> & t, int il) {
@@ -117,7 +117,7 @@ const params::experts & params::experts_of(const std::map<std::string, ggml_tens
     } else {
         exp_own.push_back(axera_cmm_alloc(2 * ggml_nbytes(w[0])));
         gb = exp_own.back().get();
-        gp = (uint8_t *) gb->vir;
+        gp = (uint8_t *) gb->map();
         axera_repack_mxfp4_gu(w[0], w[1], gp, gb);
     }
     axera_repack_mxfp4(w[2]);
@@ -168,23 +168,23 @@ static void vheads_grouped(const param_desc & p, const std::string & name, const
     }
 }
 
-AX_ENGINE_IO_BUFFER_T params::get(const std::map<std::string, ggml_tensor *> & t, int il, const std::string & kind,
+axera_io_buffer params::get(const std::map<std::string, ggml_tensor *> & t, int il, const std::string & kind,
                                   const std::string & name) {
     const param_desc &          p  = m.param(kind, name);
-    const AX_ENGINE_IO_BUFFER_T io = convert(t, il, kind, name, p);
+    const axera_io_buffer io = convert(t, il, kind, name, p);
     if (p.vperm.empty() || !io.pVirAddr) {
         return io;
     }
     auto & c = own[{ il, kind + "/" + name + "/vperm" }];
     if (!c) {
         c = axera_cmm_alloc(p.bytes);
-        vheads_grouped(p, name, (const uint8_t *) io.pVirAddr, (uint8_t *) c->vir);
-        c->flush();
+        vheads_grouped(p, name, (const uint8_t *) io.pVirAddr, (uint8_t *) c->map());
+        c->sync_to_device();
     }
     return axera_io(c, p.bytes);
 }
 
-AX_ENGINE_IO_BUFFER_T params::convert(const std::map<std::string, ggml_tensor *> & t, int il, const std::string & kind,
+axera_io_buffer params::convert(const std::map<std::string, ggml_tensor *> & t, int il, const std::string & kind,
                                       const std::string & name, const param_desc & p) {
     const size_t size = p.bytes;
     if (p.convert == "mxfp4_planar_codes" || p.convert == "mxfp4_planar_scales") {
@@ -213,7 +213,7 @@ AX_ENGINE_IO_BUFFER_T params::convert(const std::map<std::string, ggml_tensor *>
     if (!w) {
         GGML_ABORT("axera: none of %s in the graph\n", p.gguf.c_str());
     }
-    auto bf16_of = [&]() -> AX_ENGINE_IO_BUFFER_T {  // the tensor as bf16: itself if bf16 in CMM, else a copy
+    auto bf16_of = [&]() -> axera_io_buffer {  // the tensor as bf16: itself if bf16 in CMM, else a copy
         if (w->type == GGML_TYPE_BF16 && ggml_nbytes(w) == size && ggml_backend_buffer_is_axera(w->buffer)) {
             return axera_io((ggml_backend_axera_buffer_context *) w->buffer->context, w->data, size);
         }
@@ -228,12 +228,12 @@ AX_ENGINE_IO_BUFFER_T params::convert(const std::map<std::string, ggml_tensor *>
         }
         return axera_io(it->second, size);
     };
-    auto owned = [&](const std::function<void(void *)> & fill) -> AX_ENGINE_IO_BUFFER_T {
+    auto owned = [&](const std::function<void(void *)> & fill) -> axera_io_buffer {
         auto & c = own[{ il, kind + "/" + name }];
         if (!c) {
             c = axera_cmm_alloc(size);
-            fill(c->vir);
-            c->flush();
+            fill(c->map());
+            c->sync_to_device();
         }
         return axera_io(c, size);
     };
@@ -332,7 +332,7 @@ const axera_cmm & params::pack(const std::map<std::string, ggml_tensor *> & t, c
         if (mb.pack != pack) {
             continue;
         }
-        const AX_ENGINE_IO_BUFFER_T src = get(t, il0 + std::max(mb.layer, 0), mb.kind, mb.param);
+        const axera_io_buffer src = get(t, il0 + std::max(mb.layer, 0), mb.kind, mb.param);
         if (!src.pVirAddr && mb.kind == "out") {  // (a whole-model group's logits are then not read)
             static std::once_flag once;
             std::call_once(once, [] { GGML_LOG_INFO("axera: no output head in the graph: the group's head members left zero\n"); });
@@ -340,7 +340,7 @@ const axera_cmm & params::pack(const std::map<std::string, ggml_tensor *> & t, c
         }
         GGML_ASSERT(src.pVirAddr && (mb.bytes > UINT32_MAX ? src.nSize == 0 : src.nSize == mb.bytes) &&
                    mb.offset + mb.bytes <= b->size);
-        char *       dst = (char *) b->vir + mb.offset;
+        char *       dst = (char *) b->map() + mb.offset;
         const char * sp  = (const char *) src.pVirAddr;
         if (mb.strip_w > 0) {  // [rows][cols] -> strip j = columns j * w .. (j + 1) * w of every row, one after another
             const size_t es = mb.bytes / (size_t) (mb.strip_rows * mb.strip_cols);
@@ -360,7 +360,7 @@ const axera_cmm & params::pack(const std::map<std::string, ggml_tensor *> & t, c
             memcpy(dst, sp, mb.bytes);
         }
     }
-    b->flush();
+    b->sync_to_device();
     return packs[sig] = std::move(b);
 }
 
@@ -394,7 +394,7 @@ std::vector<const axera_cmm *> params::pack_all(const std::map<std::string, ggml
                 if (mb.pack != names[i] || il0 + std::max(mb.layer, 0) != il) {
                     continue;
                 }
-                const AX_ENGINE_IO_BUFFER_T src = get(t, il, mb.kind, mb.param);
+                const axera_io_buffer src = get(t, il, mb.kind, mb.param);
                 if (!src.pVirAddr && mb.kind == "out") {  // (a whole-model group's logits are then not read)
                     static std::once_flag once;
                     std::call_once(once, [] { GGML_LOG_INFO("axera: no output head in the graph: the group's head members left zero\n"); });
@@ -402,7 +402,7 @@ std::vector<const axera_cmm *> params::pack_all(const std::map<std::string, ggml
                 }
                 GGML_ASSERT(src.pVirAddr && (mb.bytes > UINT32_MAX ? src.nSize == 0 : src.nSize == mb.bytes) &&
                    mb.offset + mb.bytes <= b->size);
-                char *       dst = (char *) b->vir + mb.offset;
+                char *       dst = (char *) b->map() + mb.offset;
                 const char * sp  = (const char *) src.pVirAddr;
                 if (mb.strip_w > 0) {
                     const size_t es = mb.bytes / (size_t) (mb.strip_rows * mb.strip_cols);
@@ -426,12 +426,12 @@ std::vector<const axera_cmm *> params::pack_all(const std::map<std::string, ggml
         release({}, false);
     }
     for (const axera_cmm * b : out) {
-        (*b)->flush();
+        (*b)->sync_to_device();
     }
     return out;
 }
 
-void params::release(const std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> *> & live, bool log) {
+void params::release(const std::vector<const std::vector<axera_io_buffer> *> & live, bool log) {
     std::vector<const void *> used;
     for (const auto * io : live) {
         for (const auto & b : *io) {
@@ -440,8 +440,8 @@ void params::release(const std::vector<const std::vector<AX_ENGINE_IO_BUFFER_T> 
     }
     std::sort(used.begin(), used.end());
     auto in_use = [&](const axera_cmm & b) {
-        auto it = std::lower_bound(used.begin(), used.end(), (const void *) b->vir);
-        return it != used.end() && *it < (const char *) b->vir + b->size;
+        auto it = std::lower_bound(used.begin(), used.end(), (const void *) b->map());
+        return it != used.end() && *it < (const char *) b->map() + b->size;
     };
     size_t freed = 0;
     for (auto it = mx.begin(); it != mx.end();) {  // elements and scales go together

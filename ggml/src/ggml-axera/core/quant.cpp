@@ -73,14 +73,14 @@ void axera_quantize_mxfp8(const ggml_tensor * w, axera_cmm & q, axera_cmm & s, i
     q = axera_cmm_alloc((N + pad_rows) * K);
     s = axera_cmm_alloc((N + pad_rows) * K / AXERA_MX_GROUP);
     axera_for_rows_f32(w, [&](int64_t r, const float * row) {
-        axera_quantize_row_mxfp8_f32(row, (uint8_t *) q->vir + r * K, (uint8_t *) s->vir + r * (K / AXERA_MX_GROUP), K);
+        axera_quantize_row_mxfp8_f32(row, (uint8_t *) q->map() + r * K, (uint8_t *) s->map() + r * (K / AXERA_MX_GROUP), K);
     });
     if (pad_rows > 0) {
-        memset((uint8_t *) q->vir + N * K, 0, pad_rows * K);
-        memset((uint8_t *) s->vir + N * (K / AXERA_MX_GROUP), 127, pad_rows * (K / AXERA_MX_GROUP));
+        memset((uint8_t *) q->map() + N * K, 0, pad_rows * K);
+        memset((uint8_t *) s->map() + N * (K / AXERA_MX_GROUP), 127, pad_rows * (K / AXERA_MX_GROUP));
     }
-    q->flush(q->vir, q->size);
-    s->flush(s->vir, s->size);
+    q->sync_to_device(q->map(), q->size);
+    s->sync_to_device(s->map(), s->size);
 }
 
 // [N, K] weight of any GGUF type -> MXFP4 (as ggml's and the 35B experts' kernels): per 32 inputs the scale
@@ -98,8 +98,8 @@ void axera_quantize_mxfp4(const ggml_tensor * w, axera_cmm & q, axera_cmm & s) {
         for (int t = 0; t < n_threads; ++t) {
             pool.emplace_back([&, t] {
                 const int64_t r0 = N * t / n_threads, r1 = N * (t + 1) / n_threads;
-                axera_mxfp4_rows((const uint8_t *) w->data + r0 * w->nb[1], r1 - r0, K, (uint8_t *) q->vir + r0 * (K / 2),
-                                 (uint8_t *) s->vir + r0 * (K / AXERA_MX_GROUP));
+                axera_mxfp4_rows((const uint8_t *) w->data + r0 * w->nb[1], r1 - r0, K, (uint8_t *) q->map() + r0 * (K / 2),
+                                 (uint8_t *) s->map() + r0 * (K / AXERA_MX_GROUP));
             });
         }
         for (auto & th : pool) {
@@ -108,8 +108,8 @@ void axera_quantize_mxfp4(const ggml_tensor * w, axera_cmm & q, axera_cmm & s) {
         return;
     }
     axera_for_rows_f32(w, [&](int64_t r, const float * row) {
-        uint8_t * qr = (uint8_t *) q->vir + r * (K / 2);
-        uint8_t * sr = (uint8_t *) s->vir + r * (K / AXERA_MX_GROUP);
+        uint8_t * qr = (uint8_t *) q->map() + r * (K / 2);
+        uint8_t * sr = (uint8_t *) s->map() + r * (K / AXERA_MX_GROUP);
         for (int64_t g = 0; g < K / AXERA_MX_GROUP; ++g) {
             const float * v    = row + g * AXERA_MX_GROUP;
             float         amax = 0.0f;
@@ -135,8 +135,8 @@ void axera_quantize_mxfp4(const ggml_tensor * w, axera_cmm & q, axera_cmm & s) {
             }
         }
     });
-    q->flush(q->vir, q->size);
-    s->flush(s->vir, s->size);
+    q->sync_to_device(q->map(), q->size);
+    s->sync_to_device(s->map(), s->size);
 }
 
 static float axera_e4m3_to_f32(uint8_t b) {
@@ -545,11 +545,11 @@ axera_nv4 axera_quantize_nvfp4_rows(const ggml_tensor * w, int64_t r0, int64_t n
     out.q = axera_cmm_alloc((size_t) nr * K / 2);
     out.s = axera_cmm_alloc((size_t) nr * K / 16);
     if (nr) {
-        out.scale2 = axera_quantize_nvfp4_slice(w, r0, nr, (uint8_t *) out.q->vir, K / 2, (uint8_t *) out.s->vir,
+        out.scale2 = axera_quantize_nvfp4_slice(w, r0, nr, (uint8_t *) out.q->map(), K / 2, (uint8_t *) out.s->map(),
                                                 K / 16);
     }
-    out.q->flush();
-    out.s->flush();
+    out.q->sync_to_device();
+    out.s->sync_to_device();
     return out;
 }
 
@@ -558,9 +558,9 @@ axera_cmm axera_to_bf16(const ggml_tensor * w) {
     const int64_t K = w->ne[0], N = ggml_nrows(w);
     axera_cmm     b = axera_cmm_alloc(N * K * sizeof(ggml_bf16_t));
     axera_for_rows_f32(w, [&](int64_t r, const float * row) {
-        ggml_fp32_to_bf16_row(row, (ggml_bf16_t *) b->vir + r * K, K);
+        ggml_fp32_to_bf16_row(row, (ggml_bf16_t *) b->map() + r * K, K);
     });
-    b->flush(b->vir, b->size);
+    b->sync_to_device(b->map(), b->size);
     return b;
 }
 // ggml MXFP4 blocks (per 32 inputs: the E8M0 scale byte, then 16 bytes of E2M1 codes: low nibbles elements 0..15, high
@@ -602,7 +602,7 @@ void axera_repack_mxfp4(const ggml_tensor * w) {
         axera_mxfp4_rows((const uint8_t *) w->data + e * stride, rows, K, tmp.data(), tmp.data() + rows * K / 2);
         memcpy((uint8_t *) w->data + e * stride, tmp.data(), stride);
     });
-    ((ggml_backend_axera_buffer_context *) w->buffer->context)->flush(w->data, ggml_nbytes(w));
+    ((ggml_backend_axera_buffer_context *) w->buffer->context)->sync_to_device(w->data, ggml_nbytes(w));
 }
 
 // gate and up experts [K, rows, n] -> one gate-up tensor at dst (2 nbytes): expert e at 2 e strides, codes
@@ -633,5 +633,5 @@ void axera_repack_mxfp4_gu(const ggml_tensor * g, const ggml_tensor * u, uint8_t
         axera_mxfp4_rows(gs + e * stride, rows, K, dq, ds);
         axera_mxfp4_rows(us + e * stride, rows, K, dq + half, ds + rows * K / 32);
     });
-    db->flush(dst, 2 * ggml_nbytes(g));
+    db->sync_to_device(dst, 2 * ggml_nbytes(g));
 }

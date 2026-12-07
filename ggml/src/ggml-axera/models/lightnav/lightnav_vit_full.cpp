@@ -123,7 +123,7 @@ class lightnav_vit_pulsar final : public model {
         feat_  = axera_cmm_alloc(k.out_bytes("feat"));
         in_.push_back(axera_io(pixel_));
         out_.push_back(axera_io(feat_));
-        const AX_ENGINE_IOMETA_T & pm = k.info->pInputs[k.input("pixel")];
+        const axera_io_meta & pm = k.info->pInputs[k.input("pixel")];
         GGML_ASSERT(pm.nShapeSize == 2 && pm.pShape[1] == 1536 && "axera lightnav_vit_pulsar: pixel row width");
         NP = (int) pm.pShape[0];
         GGML_ASSERT(k.out_bytes("feat") == (size_t) (NP / 4) * 10240 * sizeof(float));
@@ -158,7 +158,7 @@ class lightnav_vit_pulsar final : public model {
             axera_timer tm("vit pulsar pack (cpu, frame pairs)");
             const float * img = (const float *) raw->data;
             const size_t  fsz = (size_t) W * HI * 3;
-            auto *        px  = (float *) pixel_->vir;
+            auto *        px  = (float *) pixel_->map();
             int32_t n_raw = 0;
             const ggml_axera_raw_frame * raw_frames = ggml_backend_axera_raw_frames(&n_raw);
             bool raw_hwc = n_raw == 1 || n_raw == 2;
@@ -187,10 +187,10 @@ class lightnav_vit_pulsar final : public model {
                     }
                 }
             });
-            pixel_->flush();
+            pixel_->sync_to_device();
         }
         const size_t bytes = (size_t) (n / 4) * 10240 * sizeof(float);
-        std::vector<AX_ENGINE_IO_BUFFER_T> out_call;
+        std::vector<axera_io_buffer> out_call;
         const bool direct_out = ggml_backend_buffer_is_axera(out->buffer) && out->data && ggml_nbytes(out) == bytes;
         if (direct_out) {
             out_call.push_back(axera_io((ggml_backend_axera_buffer_context *) out->buffer->context, out->data, bytes));
@@ -204,10 +204,10 @@ class lightnav_vit_pulsar final : public model {
         }
         if (!direct_out) {
             axera_timer tm("vit pulsar output readback");
-            feat_->invalidate(feat_->vir, bytes);
-            memcpy(out->data, feat_->vir, bytes);
+            feat_->sync_from_device(feat_->map(), bytes);
+            memcpy(out->data, feat_->map(), bytes);
             if (ggml_backend_buffer_is_axera(out->buffer)) {
-                ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, bytes);
+                ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, bytes);
             }
         }
         return GGML_STATUS_SUCCESS;
@@ -222,7 +222,7 @@ class lightnav_vit_pulsar final : public model {
     const manifest &                  man;
     const kernel &                    k;
     axera_cmm                         pixel_, feat_;
-    std::vector<AX_ENGINE_IO_BUFFER_T> in_, out_;
+    std::vector<axera_io_buffer> in_, out_;
     int                               NP = 0;
 };
 
@@ -235,8 +235,8 @@ class lightnav_vit_pulsar_u8 final : public model {
         man(m), k(m.get("vit")) {
         GGML_ASSERT(k.find_input("frames") >= 0 && k.find_output("feat") >= 0 &&
                     "axera lightnav_vit_pulsar_u8: expected frames -> feat IO");
-        const AX_ENGINE_IOMETA_T & fm = k.info->pInputs[k.input("frames")];
-        GGML_ASSERT(fm.eDataType == AX_ENGINE_DT_UINT8 && fm.nShapeSize == 4 && fm.pShape[0] == 2 &&
+        const axera_io_meta & fm = k.info->pInputs[k.input("frames")];
+        GGML_ASSERT(fm.eDataType == axera_dtype_uint8 && fm.nShapeSize == 4 && fm.pShape[0] == 2 &&
                     fm.pShape[1] == 256 && fm.pShape[2] == 448 && fm.pShape[3] == 3 &&
                     "axera lightnav_vit_pulsar_u8: expected frames U8 [2,256,448,3]");
         frames_ = axera_cmm_alloc(k.in_bytes("frames"));
@@ -273,7 +273,7 @@ class lightnav_vit_pulsar_u8 final : public model {
             return GGML_STATUS_FAILED;
         }
 
-        auto *       dst = (uint8_t *) frames_->vir;
+        auto *       dst = (uint8_t *) frames_->map();
         const size_t frame_bytes = (size_t) FW * FH * 3;
         int32_t n_raw = 0;
         const ggml_axera_raw_frame * raw_frames = ggml_backend_axera_raw_frames(&n_raw);
@@ -303,11 +303,11 @@ class lightnav_vit_pulsar_u8 final : public model {
                     }
                 }
             }
-            frames_->flush();
+            frames_->sync_to_device();
         }
 
         const size_t bytes = (size_t) (n / 4) * 10240 * sizeof(float);
-        std::vector<AX_ENGINE_IO_BUFFER_T> out_call;
+        std::vector<axera_io_buffer> out_call;
         const bool direct_out = ggml_backend_buffer_is_axera(out->buffer) && out->data && ggml_nbytes(out) == bytes;
         if (direct_out) {
             out_call.push_back(axera_io((ggml_backend_axera_buffer_context *) out->buffer->context, out->data, bytes));
@@ -322,10 +322,10 @@ class lightnav_vit_pulsar_u8 final : public model {
         if (!direct_out) {
             // the CPU fallback: one copy when the graph's output is not CMM
             axera_timer tm("vit pulsar u8 output readback");
-            feat_->invalidate(feat_->vir, bytes);
-            memcpy(out->data, feat_->vir, bytes);
+            feat_->sync_from_device(feat_->map(), bytes);
+            memcpy(out->data, feat_->map(), bytes);
             if (ggml_backend_buffer_is_axera(out->buffer)) {
-                ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, bytes);
+                ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, bytes);
             }
         }
         return GGML_STATUS_SUCCESS;
@@ -339,7 +339,7 @@ class lightnav_vit_pulsar_u8 final : public model {
     const manifest &                  man;
     const kernel &                    k;
     axera_cmm                         frames_, feat_;
-    std::vector<AX_ENGINE_IO_BUFFER_T> in_, out_;
+    std::vector<axera_io_buffer> in_, out_;
     int                               FW = 0, FH = 0, NP = 0;
 };
 
@@ -378,7 +378,7 @@ class lightnav_vit_full final : public model {
 
     static bool is_weight(const std::string & n);
     // a weight's buffer (shared)
-    axera_cmm & io(const char * n) {
+    axera_cmm & io(const std::string & n) {
         GGML_ASSERT(is_weight(n));
         auto & c = wbuf[n];
         if (!c) {
@@ -387,7 +387,7 @@ class lightnav_vit_full final : public model {
         return c;
     }
     // any IO of kernel v: a weight's shared buffer or v's own
-    axera_cmm & io(sized & v, const char * n, bool out = false) {
+    axera_cmm & io(sized & v, const std::string & n, bool out = false) {
         if (!out && is_weight(n)) {
             return io(n);
         }
@@ -437,8 +437,8 @@ lightnav_vit_full::lightnav_vit_full(const manifest & m) :
             sized s;
             s.k    = &m.get(role);
             s.role = role;
-            const AX_ENGINE_IOMETA_T & km = s.k->info->pInputs[s.k->input("kmask")];  // [N / BC, QB, BC]
-            const AX_ENGINE_IOMETA_T & cm = s.k->info->pInputs[s.k->input("cos")];    // [N, HD / 2]
+            const axera_io_meta & km = s.k->info->pInputs[s.k->input("kmask")];  // [N / BC, QB, BC]
+            const axera_io_meta & cm = s.k->info->pInputs[s.k->input("cos")];    // [N, HD / 2]
             GGML_ASSERT(km.nShapeSize == 3 && cm.nShapeSize == 2);
             s.N  = (int) cm.pShape[0];
             s.QB = (int) km.pShape[1];
@@ -457,9 +457,9 @@ lightnav_vit_full::lightnav_vit_full(const manifest & m) :
         GGML_ASSERT(2 * (int) v.k->info->pInputs[v.k->input("cos")].pShape[1] == HD);
         GGML_ASSERT(v.k->in_bytes("px") / v.N == k.in_bytes("px") / ks[0].N && "axera lightnav_vit_full: the vit kernels' patch rows differ");
         for (uint32_t i = 0; i < v.k->info->nInputSize; ++i) {
-            const char * n = v.k->info->pInputs[i].pName;
+            const std::string & n = v.k->info->pInputs[i].pName;
             if (is_weight(n) && v.k->in_bytes(n) != k.in_bytes(n)) {
-                GGML_ABORT("axera lightnav_vit_full: %s: weight %s differs from %s's\n", v.role.c_str(), n, ks[0].role.c_str());
+                GGML_ABORT("axera lightnav_vit_full: %s: weight %s differs from %s's\n", v.role.c_str(), n.c_str(), ks[0].role.c_str());
             }
         }
         if (ks.size() > 1) {
@@ -511,20 +511,20 @@ void lightnav_vit_full::weights(int L, int H) {
             const int64_t       K = w->ne[0], N = ggml_nrows(w);
             GGML_ASSERT((size_t) N * (K / 2) == q_per && (size_t) N * (K / 16) == s_per);
             axera_page_in(w);
-            z[l] = axera_quantize_nvfp4_slice(w, 0, N, (uint8_t *) cq->vir + (size_t) l * q_per, K / 2,
-                                              (uint8_t *) cs->vir + (size_t) l * s_per, K / 16);
+            z[l] = axera_quantize_nvfp4_slice(w, 0, N, (uint8_t *) cq->map() + (size_t) l * q_per, K / 2,
+                                              (uint8_t *) cs->map() + (size_t) l * s_per, K / 16);
             axera_drop_mapped(w);  // (an mmproj mapped by mtmd: the copy above is the only one kept)
             const ggml_tensor * b = names.at(p + nv_t[j] + ".bias");
             GGML_ASSERT((size_t) ggml_nelements(b) * sizeof(ggml_bf16_t) == b_per);
             axera_page_in(b);
-            to_bf16(b, (ggml_bf16_t *) ((char *) cb->vir + (size_t) l * b_per));
+            to_bf16(b, (ggml_bf16_t *) ((char *) cb->map() + (size_t) l * b_per));
             axera_drop_mapped(b);
         });
-        cq->flush();
-        cs->flush();
-        cb->flush();
-        std::copy(z.begin(), z.end(), (float *) cz->vir);
-        cz->flush();
+        cq->sync_to_device();
+        cs->sync_to_device();
+        cb->sync_to_device();
+        std::copy(z.begin(), z.end(), (float *) cz->map());
+        cz->sync_to_device();
     }
     // the layer norms, stacked bf16
     static const std::pair<const char *, const char *> per_layer[] = {
@@ -538,10 +538,10 @@ void lightnav_vit_full::weights(int L, int H) {
             const ggml_tensor * w = names.at("v.blk." + std::to_string(l) + "." + t);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == per);
             axera_page_in(w);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + l * per));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + l * per));
             axera_drop_mapped(w);
         });
-        c->flush();
+        c->sync_to_device();
     }
     // the patch projection's bias and the post-layer norm, in bf16
     static const std::pair<const char *, const char *> whole[] = {
@@ -551,8 +551,8 @@ void lightnav_vit_full::weights(int L, int H) {
         const ggml_tensor * w = names.at(t);
         GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in));
         axera_page_in(w);
-        to_bf16(w, (ggml_bf16_t *) io(in)->vir);
-        io(in)->flush();
+        to_bf16(w, (ggml_bf16_t *) io(in)->map());
+        io(in)->sync_to_device();
         axera_drop_mapped(w);
     }
     // the main merger (one tensor): NVFP4 weight and bf16 bias
@@ -567,17 +567,17 @@ void lightnav_vit_full::weights(int L, int H) {
         GGML_ASSERT((size_t) N * (K / 2) == k.in_bytes(q) && (size_t) N * (K / 16) == k.in_bytes(sn.c_str()) &&
                     k.in_bytes(zn.c_str()) == sizeof(float));
         axera_page_in(w);
-        *(float *) cz->vir = axera_quantize_nvfp4_slice(w, 0, N, (uint8_t *) cq->vir, K / 2, (uint8_t *) cs->vir, K / 16);
+        *(float *) cz->map() = axera_quantize_nvfp4_slice(w, 0, N, (uint8_t *) cq->map(), K / 2, (uint8_t *) cs->map(), K / 16);
         axera_drop_mapped(w);
-        cq->flush();
-        cs->flush();
-        cz->flush();
+        cq->sync_to_device();
+        cs->sync_to_device();
+        cz->sync_to_device();
         const ggml_tensor * b  = names.at(t + std::string(".bias"));
         const std::string   bn = std::string("b") + std::string(q).substr(1);
         GGML_ASSERT((size_t) ggml_nelements(b) * sizeof(ggml_bf16_t) == k.in_bytes(bn.c_str()));
         axera_page_in(b);
-        to_bf16(b, (ggml_bf16_t *) io(bn.c_str())->vir);
-        io(bn.c_str())->flush();
+        to_bf16(b, (ggml_bf16_t *) io(bn.c_str())->map());
+        io(bn.c_str())->sync_to_device();
         axera_drop_mapped(b);
     }
     // Qwen3-VL adds the merged features of vision layers 5 / 11 / 17 to the
@@ -596,10 +596,10 @@ void lightnav_vit_full::weights(int L, int H) {
             const ggml_tensor * w = names.at("v.deepstack." + std::to_string(ds_layer[j]) + "." + t);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == per);
             axera_page_in(w);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + j * per));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + j * per));
             axera_drop_mapped(w);
         });
-        c->flush();
+        c->sync_to_device();
     }
     static const std::pair<const char *, const char *> ds_nv[] = { { "ds_w0", "fc1.weight" }, { "ds_w2", "fc2.weight" } };
     for (const auto & [q, t] : ds_nv) {
@@ -615,14 +615,14 @@ void lightnav_vit_full::weights(int L, int H) {
             const int64_t       K = w->ne[0], N = ggml_nrows(w);
             GGML_ASSERT((size_t) N * (K / 2) == q_per && (size_t) N * (K / 16) == s_per);
             axera_page_in(w);
-            z[j] = axera_quantize_nvfp4_slice(w, 0, N, (uint8_t *) cq->vir + (size_t) j * q_per, K / 2,
-                                              (uint8_t *) cs->vir + (size_t) j * s_per, K / 16);
+            z[j] = axera_quantize_nvfp4_slice(w, 0, N, (uint8_t *) cq->map() + (size_t) j * q_per, K / 2,
+                                              (uint8_t *) cs->map() + (size_t) j * s_per, K / 16);
             axera_drop_mapped(w);
         });
-        cq->flush();
-        cs->flush();
-        std::copy(z, z + 3, (float *) cz->vir);
-        cz->flush();
+        cq->sync_to_device();
+        cs->sync_to_device();
+        std::copy(z, z + 3, (float *) cz->map());
+        cz->sync_to_device();
     }
     }
     axera_flush_file_pages();
@@ -662,16 +662,16 @@ void lightnav_vit_full::weights_bf16(int L) {
             const ggml_tensor * w = names.at(p + pt[j] + ".weight");
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == per);
             axera_page_in(w);
-            to_bf16(w, (ggml_bf16_t *) ((char *) cq->vir + (size_t) l * per));
+            to_bf16(w, (ggml_bf16_t *) ((char *) cq->map() + (size_t) l * per));
             axera_drop_mapped(w);
             const ggml_tensor * b = names.at(p + pt[j] + ".bias");
             GGML_ASSERT((size_t) ggml_nelements(b) * sizeof(ggml_bf16_t) == bper);
             axera_page_in(b);
-            to_bf16(b, (ggml_bf16_t *) ((char *) cb->vir + (size_t) l * bper));
+            to_bf16(b, (ggml_bf16_t *) ((char *) cb->map() + (size_t) l * bper));
             axera_drop_mapped(b);
         });
-        cq->flush();
-        cb->flush();
+        cq->sync_to_device();
+        cb->sync_to_device();
     }
     static const std::pair<const char *, const char *> per_layer[] = {
         { "ln1_w", "ln1.weight" }, { "ln1_b", "ln1.bias" }, { "ln2_w", "ln2.weight" }, { "ln2_b", "ln2.bias" },
@@ -684,10 +684,10 @@ void lightnav_vit_full::weights_bf16(int L) {
             const ggml_tensor * w = names.at("v.blk." + std::to_string(l) + "." + t);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == per);
             axera_page_in(w);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + l * per));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + l * per));
             axera_drop_mapped(w);
         });
-        c->flush();
+        c->sync_to_device();
     }
     static const std::pair<const char *, const char *> whole[] = {
         { "b_patch", "v.patch_embd.bias" }, { "post_w", "v.post_ln.weight" }, { "post_b", "v.post_ln.bias" },
@@ -696,8 +696,8 @@ void lightnav_vit_full::weights_bf16(int L) {
         const ggml_tensor * w = names.at(t);
         GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in));
         axera_page_in(w);
-        to_bf16(w, (ggml_bf16_t *) io(in)->vir);
-        io(in)->flush();
+        to_bf16(w, (ggml_bf16_t *) io(in)->map());
+        io(in)->sync_to_device();
         axera_drop_mapped(w);
     }
     static const std::pair<const char *, const char *> merger[] = { { "w0", "mm.0" }, { "w2", "mm.2" } };
@@ -706,15 +706,15 @@ void lightnav_vit_full::weights_bf16(int L) {
         const ggml_tensor * w = names.at(t + std::string(".weight"));
         GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(q));
         axera_page_in(w);
-        to_bf16(w, (ggml_bf16_t *) c->vir);
-        c->flush();
+        to_bf16(w, (ggml_bf16_t *) c->map());
+        c->sync_to_device();
         axera_drop_mapped(w);
         const ggml_tensor * b  = names.at(t + std::string(".bias"));
         const std::string   bn = std::string("b") + std::string(q).substr(1);
         GGML_ASSERT((size_t) ggml_nelements(b) * sizeof(ggml_bf16_t) == k.in_bytes(bn.c_str()));
         axera_page_in(b);
-        to_bf16(b, (ggml_bf16_t *) io(bn.c_str())->vir);
-        io(bn.c_str())->flush();
+        to_bf16(b, (ggml_bf16_t *) io(bn.c_str())->map());
+        io(bn.c_str())->sync_to_device();
         axera_drop_mapped(b);
     }
     static const int ds_layer[3] = { 5, 11, 17 };
@@ -730,10 +730,10 @@ void lightnav_vit_full::weights_bf16(int L) {
             const ggml_tensor * w = names.at("v.deepstack." + std::to_string(ds_layer[j]) + "." + t);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == per);
             axera_page_in(w);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + j * per));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + j * per));
             axera_drop_mapped(w);
         });
-        c->flush();
+        c->sync_to_device();
     }
     static const std::pair<const char *, const char *> ds_w[] = { { "ds_w0", "fc1.weight" }, { "ds_w2", "fc2.weight" } };
     for (const auto & [q, t] : ds_w) {
@@ -744,10 +744,10 @@ void lightnav_vit_full::weights_bf16(int L) {
             const ggml_tensor * w = names.at("v.deepstack." + std::to_string(ds_layer[j]) + "." + t);
             GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == per);
             axera_page_in(w);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + j * per));
+            to_bf16(w, (ggml_bf16_t *) ((char *) c->map() + j * per));
             axera_drop_mapped(w);
         });
-        c->flush();
+        c->sync_to_device();
     }
 }
 
@@ -766,8 +766,8 @@ void lightnav_vit_full::patch_weight(int frames) {
     GGML_ASSERT((size_t) w.size() == (size_t) H * K);
     if (wbf16) {
         GGML_ASSERT((size_t) H * K * sizeof(ggml_bf16_t) == k.in_bytes("w_patch"));
-        ggml_fp32_to_bf16_row(w.data(), (ggml_bf16_t *) io("w_patch")->vir, (int64_t) H * K);
-        io("w_patch")->flush();
+        ggml_fp32_to_bf16_row(w.data(), (ggml_bf16_t *) io("w_patch")->map(), (int64_t) H * K);
+        io("w_patch")->sync_to_device();
         w_frames = frames;
         return;
     }
@@ -781,11 +781,11 @@ void lightnav_vit_full::patch_weight(int frames) {
     t.nb[1] = sizeof(float) * K;
     t.nb[2] = t.nb[3] = t.nb[1] * H;
     t.data  = (void *) w.data();
-    *(float *) io("w_patch_s2")->vir = axera_quantize_nvfp4_slice(&t, 0, H, (uint8_t *) io("w_patch")->vir, K / 2,
-                                                                  (uint8_t *) io("w_patch_s")->vir, K / 16);
-    io("w_patch")->flush();
-    io("w_patch_s")->flush();
-    io("w_patch_s2")->flush();
+    *(float *) io("w_patch_s2")->map() = axera_quantize_nvfp4_slice(&t, 0, H, (uint8_t *) io("w_patch")->map(), K / 2,
+                                                                  (uint8_t *) io("w_patch_s")->map(), K / 16);
+    io("w_patch")->sync_to_device();
+    io("w_patch_s")->sync_to_device();
+    io("w_patch_s2")->sync_to_device();
     w_frames = frames;
     if (frames == 2) {
         GGML_LOG_INFO("axera lightnav_vit_full: video frame pairs through %d-wide patch rows (basis residual %.1e)\n", pemb.width(),
@@ -811,7 +811,7 @@ void lightnav_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tens
     // learned positions [side x side][H] (x fastest), bilinear with align corners to gh x gw
     const int     side = (int) std::lround(std::sqrt((double) pe->ne[1]));
     const float * tab  = (const float *) pe->data;
-    auto *        pos  = (ggml_bf16_t *) io(v, "pos")->vir;
+    auto *        pos  = (ggml_bf16_t *) io(v, "pos")->map();
     GGML_ASSERT(pe->type == GGML_TYPE_F32 && side * side == pe->ne[1]);
     axera_host_pool().run(N, [&](int64_t i) {
         ggml_bf16_t * d = pos + i * H;
@@ -829,13 +829,13 @@ void lightnav_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tens
             d[j] = ggml_fp32_to_bf16((1 - fy) * ((1 - fx) * a[j] + fx * b[j]) + fy * ((1 - fx) * c[j] + fx * e[j]));
         }
     });
-    io(v, "pos")->flush();
+    io(v, "pos")->sync_to_device();
     // RoPE: frequency j of HD / 4 for the row, then HD / 4 for the column, 10000^(-4 j / HD)
     std::vector<float> inv(HD / 4);
     for (int q = 0; q < HD / 4; ++q) {
         inv[q] = (float) std::pow(10000.0, -4.0 * q / HD);
     }
-    auto * cs = (ggml_bf16_t *) io(v, "cos")->vir, *sn = (ggml_bf16_t *) io(v, "sin")->vir;
+    auto * cs = (ggml_bf16_t *) io(v, "cos")->map(), *sn = (ggml_bf16_t *) io(v, "sin")->map();
     axera_host_pool().run(N, [&](int64_t i) {
         for (int j = 0; j < HD / 2; ++j) {
             const float a = (float) (j < HD / 4 ? py[i] : px[i]) * inv[j % (HD / 4)];
@@ -843,12 +843,12 @@ void lightnav_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tens
             sn[i * (HD / 2) + j] = ggml_fp32_to_bf16(std::sin(a));
         }
     });
-    io(v, "cos")->flush();
-    io(v, "sin")->flush();
+    io(v, "cos")->sync_to_device();
+    io(v, "sin")->sync_to_device();
     // keys: the n patches in nblk blocks, the padding of the last hidden ([N / BC][QB][BC], the key row repeated)
-    *(int32_t *) io(v, "nblk")->vir = (n + BC - 1) / BC;
-    io(v, "nblk")->flush();
-    auto * km = (ggml_bf16_t *) io(v, "kmask")->vir;
+    *(int32_t *) io(v, "nblk")->map() = (n + BC - 1) / BC;
+    io(v, "nblk")->sync_to_device();
+    auto * km = (ggml_bf16_t *) io(v, "kmask")->map();
     axera_host_pool().run(N / BC, [&](int64_t b) {
         std::vector<ggml_bf16_t> row(BC);
         for (int c = 0; c < BC; ++c) {
@@ -858,7 +858,7 @@ void lightnav_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tens
             memcpy(km + ((size_t) b * QB + r) * BC, row.data(), BC * sizeof(ggml_bf16_t));
         }
     });
-    io(v, "kmask")->flush();
+    io(v, "kmask")->sync_to_device();
 }
 
 // mtmd opened the model: load the weights now (seconds of file reads and conversion), not inside the first image
@@ -927,7 +927,7 @@ ggml_status lightnav_vit_full::compute(ggml_cgraph * g) {
         const int64_t W = raw->ne[0], HI = raw->ne[1];
         const int     PW = pemb.width();
         const bool    plain = frames == 1 && PW == CP;  // the pixels are the row
-        auto *        pxb = (ggml_bf16_t *) io(v, "px")->vir;
+        auto *        pxb = (ggml_bf16_t *) io(v, "px")->map();
         axera_host_pool().run(N, [&](int64_t i) {
             ggml_bf16_t * d = pxb + i * PW;
             if (i >= n) {
@@ -955,15 +955,15 @@ ggml_status lightnav_vit_full::compute(ggml_cgraph * g) {
             pemb.row(p.data(), frames == 2 ? p.data() + CP : nullptr, p.data() + 2 * CP);
             ggml_fp32_to_bf16_row(p.data() + 2 * CP, d, PW);
         });
-        io(v, "px")->flush();
+        io(v, "px")->sync_to_device();
     }
-    std::vector<AX_ENGINE_IO_BUFFER_T> in(kv.info->nInputSize), outs(kv.info->nOutputSize);
+    std::vector<axera_io_buffer> in(kv.info->nInputSize), outs(kv.info->nOutputSize);
     for (uint32_t i = 0; i < kv.info->nInputSize; ++i) {
-        const AX_ENGINE_IOMETA_T & m = kv.info->pInputs[i];
+        const axera_io_meta & m = kv.info->pInputs[i];
         in[i]                        = axera_io(io(v, m.pName), m.nSize);
     }
     for (uint32_t i = 0; i < kv.info->nOutputSize; ++i) {
-        const AX_ENGINE_IOMETA_T & m = kv.info->pOutputs[i];
+        const axera_io_meta & m = kv.info->pOutputs[i];
         outs[i]                      = axera_io(io(v, m.pName, true), m.nSize);
     }
     {
@@ -976,10 +976,10 @@ ggml_status lightnav_vit_full::compute(ggml_cgraph * g) {
     GGML_ASSERT(OUTD == 4 * OUTM && "lightnav ViT kernel must carry the main plane and three deepstack planes");
     const size_t bytes = (size_t) (n / 4) * OUTD * sizeof(float);
     GGML_ASSERT(out->type == GGML_TYPE_F32 && out->ne[0] == OUTD && out->ne[1] == n / 4);
-    o->invalidate(o->vir, bytes);
-    memcpy(out->data, o->vir, bytes);
+    o->sync_from_device(o->map(), bytes);
+    memcpy(out->data, o->map(), bytes);
     if (ggml_backend_buffer_is_axera(out->buffer)) {
-        ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, bytes);
+        ((ggml_backend_axera_buffer_context *) out->buffer->context)->sync_to_device(out->data, bytes);
     }
     return GGML_STATUS_SUCCESS;
 }
