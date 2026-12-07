@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +45,7 @@ namespace {
 
 constexpr int PAGE = 256;
 constexpr int MAX_GROUP_PAGES = 16;
+constexpr int PREFILL_TILE_PAGES = 8;  // pre_attn_pages' static page tile
 constexpr int MAX_GROUP_ROWS = PAGE * MAX_GROUP_PAGES;
 constexpr size_t FLUSH_CHUNK = 512u << 20;
 
@@ -153,8 +155,9 @@ class minicpm5_moe final : public model {
 
     int hidden = 0, layers = 0, vocab = 0, kv_heads = 0, head_dim = 0;
     int experts = 0, top_k = 0, n_dense = 0, n_moe = 0;
-    int context = 0, max_pages = 0;
-    size_t page_res_b = 0, kv_page_b = 0, kv_pair_b = 0;
+    int context = 0, max_pages = 0, kv_pages = 0;
+    size_t page_res_b = 0, kv_page_b = 0, kv_pair_b = 0, kv_alloc = 0;
+    bool fused_decode = false, paged_prefill = false;
     std::vector<moe_tier> moe_tiers;
 
     std::map<std::string, bank_entry> banks;
@@ -163,7 +166,11 @@ class minicpm5_moe final : public model {
 
     axera_cmm res[2], res_mid;
     axera_cmm scratch, pos_ids, indptr, indices, last_len, kv_off;
-    axera_cmm valid, q_dummy, k_dummy, kv_page, kv_cur, head_out;
+    axera_cmm valid, q_dummy, k_dummy, kv_page, kv_cur, head_out, dec_layers;
+    axera_cmm cos_tab, sin_tab;
+    axera_cmm cache_locs, paging_indptr, paging_last, page_count_dev, base_pages_dev;
+    axera_cmm dec_loc;
+    std::vector<axera_cmm> kv;
 
     bool inited = false;
     const void * bound = nullptr;
@@ -179,6 +186,10 @@ class minicpm5_moe final : public model {
                     std::vector<AX_ENGINE_IO_BUFFER_T> & out);
     void run_role(const char * role, int layer, int res_in, size_t res_in_off,
                   int res_out, size_t res_out_off, int valid_rows);
+    void run_fused_decode(int64_t cell, ggml_tensor * logits, int graph_row);
+    void bind_prefill_pages(int layer, int res_in, int res_out, int page_count,
+                            int64_t base_page, size_t res_in_off, size_t res_out_off,
+                            const char * role);
     void set_paging(int64_t hist);
     void set_valid(int32_t v);
     void gather(const int32_t * tokens, int n, const axera_cmm & dst, size_t off);
@@ -191,7 +202,7 @@ class minicpm5_moe final : public model {
 
     int weight_layer(const char * role, int layer) const {
         if (strcmp(role, "pre_attn") == 0 || strcmp(role, "pre_attn_nohist") == 0 ||
-            strcmp(role, "dec_attn") == 0) {
+            strcmp(role, "pre_attn_pages") == 0 || strcmp(role, "dec_attn") == 0) {
             return layer;
         }
         if (strncmp(role, "pre_moe_", 8) == 0 || strcmp(role, "dec_moe") == 0) {
@@ -378,14 +389,31 @@ void minicpm5_moe::init(const std::map<std::string, ggml_tensor *> & t) {
         GGML_ABORT("axera minicpm5_moe: manifest has no MoE prefill tiers\n");
     }
 
-    const io_desc * pd = find_io(man.get("pre_attn").desc->in, "attn_cache");
+    fused_decode = man.has("dec_loop28");
+    paged_prefill = man.has("pre_attn_pages");
+    const char * kv_role = fused_decode ? "dec_loop28" : "dec_attn";
+    const io_desc * pd = find_io(man.get(kv_role).desc->in, fused_decode ? "kv0" : "attn_cache");
     if (!pd || pd->bytes * (size_t) layers == 0) {
-        GGML_ABORT("axera minicpm5_moe: pre_attn has no attn_cache\n");
+        GGML_ABORT("axera minicpm5_moe: %s has no paged-KV input\n", kv_role);
     }
     if (pd->shape.empty() || (int) pd->shape[0] != max_pages) {
-        GGML_ABORT("axera minicpm5_moe: attn_cache pages %lld, expected %d\n",
+        GGML_ABORT("axera minicpm5_moe: %s KV pages %lld, expected %d\n", kv_role,
                    pd->shape.empty() ? -1LL : (long long) pd->shape[0], max_pages);
     }
+    kv_page_b = (size_t) pd->bytes / (size_t) max_pages;
+    int64_t cells = axera_kv_cells();
+    if (const char * e = getenv("GGML_AXERA_KV_CELLS")) {
+        cells = strtoll(e, nullptr, 10);
+    }
+    if (cells <= 0) {
+        cells = context;
+    }
+    // Allocate exactly the pages needed by -c.  The single pre_attn_pages
+    // kernel handles 1..8 pages per call, so the last short tile does not
+    // need padded storage and -c 4352 must not reserve a 2048-cell tile.
+    kv_pages = (int) ((cells + PAGE - 1) / PAGE);
+    kv_pages = std::max(1, std::min(max_pages, kv_pages));
+    kv_alloc = kv_page_b * (size_t) kv_pages;
 
     tok_table = t.at("token_embd.weight");
     if (tok_table->ne[0] != hidden || tok_table->ne[1] != vocab) {
@@ -416,21 +444,80 @@ void minicpm5_moe::init(const std::map<std::string, ggml_tensor *> & t) {
     kv_page  = axera_cmm_alloc(kv_page_b);
     kv_cur   = axera_cmm_alloc(kv_pair_b);
     head_out = axera_cmm_alloc((size_t) PAGE * vocab * sizeof(ggml_bf16_t));
+    // dec_loop28 exports every layer residual.  Only the final logits are
+    // consumed here; the layer outputs keep the fused graph's producer edges
+    // alive and are deliberately discarded.
+    dec_layers = axera_cmm_alloc((size_t) layers * hidden * sizeof(ggml_bf16_t));
+    cos_tab = axera_cmm_alloc((size_t) context * (head_dim / 2) * sizeof(float));
+    sin_tab = axera_cmm_alloc((size_t) context * (head_dim / 2) * sizeof(float));
+    cache_locs = axera_cmm_alloc((size_t) max_pages * 2 * sizeof(int32_t));
+    paging_indptr = axera_cmm_alloc((size_t) max_pages * 2 * sizeof(int32_t));
+    paging_last = axera_cmm_alloc((size_t) max_pages * sizeof(int32_t));
+    page_count_dev = axera_cmm_alloc(sizeof(int32_t));
+    base_pages_dev = axera_cmm_alloc(sizeof(int32_t));
+    dec_loc = axera_cmm_alloc(2 * sizeof(int32_t));
+    kv.clear();
+    kv.reserve((size_t) layers);
+    for (int i = 0; i < layers; ++i) {
+        // Prefill writes every physical row of each page it uses (tail rows are
+        // the zero padding in res[0]), and fused decode clears a page when it
+        // first enters it.  Raw allocation therefore avoids a multi-GiB
+        // start-up memset/flush for -c 262144.
+        kv.push_back(axera_cmm_alloc_raw(kv_alloc));
+    }
 
     int32_t * pp = (int32_t *) pos_ids->vir;
     for (int i = 0; i < context; ++i) {
         pp[i] = i;
     }
     pos_ids->flush(pos_ids->vir, (size_t) context * sizeof(int32_t));
+
+    const int half = head_dim / 2;
+    const double theta = mc.value("rope_theta", 5000000.0);
+    std::vector<double> inv((size_t) half);
+    for (int j = 0; j < half; ++j) {
+        inv[(size_t) j] = 1.0 / std::pow(theta, 2.0 * j / (double) head_dim);
+    }
+    float * cp = (float *) cos_tab->vir;
+    float * sp = (float *) sin_tab->vir;
+    for (int pos = 0; pos < context; ++pos) {
+        for (int j = 0; j < half; ++j) {
+            const double a = (double) pos * inv[(size_t) j];
+            cp[(size_t) pos * half + j] = (float) std::cos(a);
+            sp[(size_t) pos * half + j] = (float) std::sin(a);
+        }
+    }
+    cos_tab->flush(cos_tab->vir, cos_tab->size);
+    sin_tab->flush(sin_tab->vir, sin_tab->size);
+    int32_t * cl = (int32_t *) cache_locs->vir;
+    int32_t * pi = (int32_t *) paging_indptr->vir;
+    int32_t * pl = (int32_t *) paging_last->vir;
+    for (int i = 0; i < max_pages; ++i) {
+        cl[2 * i] = i;
+        cl[2 * i + 1] = 0;
+        pi[2 * i] = 0;
+        pi[2 * i + 1] = i;
+        pl[i] = i == 0 ? 0 : PAGE;
+    }
+    cache_locs->flush(cache_locs->vir, cache_locs->size);
+    paging_indptr->flush(paging_indptr->vir, paging_indptr->size);
+    paging_last->flush(paging_last->vir, paging_last->size);
+    int32_t * ix = (int32_t *) indices->vir;
+    for (int i = 0; i < max_pages; ++i) {
+        ix[i] = i < kv_pages ? i : 0;
+    }
+    flush_range(indices, indices->vir, indices->size);
+    *(int32_t *) kv_off->vir = 0;
+    kv_off->flush(kv_off->vir, sizeof(int32_t));
     memset(q_dummy->vir, 0, q_dummy->size);
     memset(k_dummy->vir, 0, k_dummy->size);
     q_dummy->flush(q_dummy->vir, q_dummy->size);
     k_dummy->flush(k_dummy->vir, k_dummy->size);
 
     GGML_LOG_INFO("axera minicpm5_moe: %d layers (%d dense + %d MoE), H=%d vocab=%d, "
-                  "%d experts top-%d, KV %d heads x %d, %d pages, banks %.2f GiB\n",
+                  "%d experts top-%d, KV %d heads x %d, %d/%d pages allocated, banks %.2f GiB\n",
                   layers, n_dense, n_moe, hidden, vocab, experts, top_k, kv_heads, head_dim,
-                  max_pages, [&] {
+                  kv_pages, max_pages, [&] {
                       size_t n = 0;
                       for (auto & [k, b] : banks) n += b.bytes;
                       return n / 1073741824.0;
@@ -445,22 +532,17 @@ void minicpm5_moe::set_paging(int64_t hist) {
     }
     const int pages = hist == 0 ? 0 : (int) ((hist + PAGE - 1) / PAGE);
     const int last  = hist == 0 ? 0 : (int) (hist - (int64_t) (pages - 1) * PAGE);
-    if (pages < 0 || pages > max_pages || last < 0 || last > PAGE) {
-        GGML_ABORT("axera minicpm5_moe: paging hist=%lld pages=%d last=%d invalid (max_pages=%d)\n",
-                   (long long) hist, pages, last, max_pages);
+    if (pages < 0 || pages > kv_pages || last < 0 || last > PAGE) {
+        GGML_ABORT("axera minicpm5_moe: paging hist=%lld pages=%d last=%d invalid (kv_pages=%d)\n",
+                   (long long) hist, pages, last, kv_pages);
     }
     cur_hist = hist;
     int32_t * ip = (int32_t *) indptr->vir;
     ip[0] = 0;
     ip[1] = pages;
-    int32_t * ix = (int32_t *) indices->vir;
-    for (int i = 0; i < max_pages; ++i) {
-        ix[i] = i < pages ? i : 0;
-    }
     *(int32_t *) last_len->vir = last;
     *(int32_t *) kv_off->vir   = 0;
     flush_range(indptr, indptr->vir, indptr->size);
-    flush_range(indices, indices->vir, indices->size);
     last_len->flush(last_len->vir, sizeof(int32_t));
     kv_off->flush(kv_off->vir, sizeof(int32_t));
 }
@@ -547,6 +629,27 @@ void minicpm5_moe::bind_input(const kernel & k, int layer, const char * role,
         } else if (n == "position_ids") {
             check_sz(n.c_str(), d.bytes, pos_ids->size);
             in.push_back(axera_io(pos_ids.get(), pos_ids->vir, d.bytes));
+        } else if (n == "cos") {
+            check_sz(n.c_str(), d.bytes, cos_tab->size);
+            in.push_back(axera_io(cos_tab.get(), cos_tab->vir, d.bytes));
+        } else if (n == "sin") {
+            check_sz(n.c_str(), d.bytes, sin_tab->size);
+            in.push_back(axera_io(sin_tab.get(), sin_tab->vir, d.bytes));
+        } else if (n == "cache_locations") {
+            check_sz(n.c_str(), d.bytes, cache_locs->size);
+            in.push_back(axera_io(cache_locs.get(), cache_locs->vir, d.bytes));
+        } else if (n == "paging_indptr") {
+            check_sz(n.c_str(), d.bytes, paging_indptr->size);
+            in.push_back(axera_io(paging_indptr.get(), paging_indptr->vir, d.bytes));
+        } else if (n == "paging_last") {
+            check_sz(n.c_str(), d.bytes, paging_last->size);
+            in.push_back(axera_io(paging_last.get(), paging_last->vir, d.bytes));
+        } else if (n == "page_count") {
+            check_sz(n.c_str(), d.bytes, page_count_dev->size);
+            in.push_back(axera_io(page_count_dev.get(), page_count_dev->vir, d.bytes));
+        } else if (n == "base_pages") {
+            check_sz(n.c_str(), d.bytes, base_pages_dev->size);
+            in.push_back(axera_io(base_pages_dev.get(), base_pages_dev->vir, d.bytes));
         } else if (n == "indptr") {
             check_sz(n.c_str(), d.bytes, indptr->size);
             in.push_back(axera_io(indptr.get(), indptr->vir, d.bytes));
@@ -566,8 +669,10 @@ void minicpm5_moe::bind_input(const kernel & k, int layer, const char * role,
             check_sz(n.c_str(), d.bytes, k_dummy->size);
             in.push_back(axera_io(k_dummy.get(), k_dummy->vir, d.bytes));
         } else if (n == "attn_cache") {
-            auto s = bank_slice(n, d.bytes, layer);
-            in.push_back(axera_io(s.ctx, s.p, s.n));
+            if (layer < 0 || (size_t) layer >= kv.size()) {
+                GGML_ABORT("axera minicpm5_moe: attn_cache layer %d outside %zu\n", layer, kv.size());
+            }
+            in.push_back(axera_io(kv[(size_t) layer].get(), kv[(size_t) layer]->vir, (uint32_t) d.bytes));
         } else {
             const int bank_layer = (n == "attn_norm" || n == "ffn_norm")
                                        ? layer : layer_for_weights();
@@ -667,6 +772,169 @@ void minicpm5_moe::run_role(const char * role, int layer, int res_in, size_t res
     }
 }
 
+void minicpm5_moe::bind_prefill_pages(int layer, int res_in, int res_out,
+                                            int page_count, int64_t base_page,
+                                            size_t res_in_off, size_t res_out_off,
+                                            const char * role) {
+    if (page_count < 1 || page_count > PREFILL_TILE_PAGES) {
+        GGML_ABORT("axera minicpm5_moe: %s page_count=%d outside [1,%d]\n",
+                   role, page_count, PREFILL_TILE_PAGES);
+    }
+    if (base_page < 0 || base_page + page_count > kv_pages) {
+        GGML_ABORT("axera minicpm5_moe: %s pages [%lld,%lld) outside %d allocated\n",
+                   role, (long long) base_page, (long long) (base_page + page_count), kv_pages);
+    }
+    *(int32_t *) page_count_dev->vir = page_count;
+    *(int32_t *) base_pages_dev->vir = (int32_t) base_page;
+    page_count_dev->flush(page_count_dev->vir, sizeof(int32_t));
+    base_pages_dev->flush(base_pages_dev->vir, sizeof(int32_t));
+    set_valid(PAGE);
+    const kernel & k = man.get(role);
+    std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+    bind_input(k, layer, role, res_in, res_in_off, res_out, res_out_off, PAGE, in, out);
+    if (call_trace) {
+        fprintf(stderr, "axera trace BEFORE role=%s layer=%d pages=%d base=%lld in=%zu out=%zu\n",
+                role, layer, page_count, (long long) base_page, in.size(), out.size());
+        fflush(stderr);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    k.run(in, out, role);
+    if (call_trace) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "axera trace AFTER  role=%s layer=%d pages=%d ok=1 ms=%.3f\n",
+                role, layer, page_count, ms);
+        fflush(stderr);
+    }
+}
+
+void minicpm5_moe::run_fused_decode(int64_t cell, ggml_tensor * logits, int graph_row) {
+    if (!fused_decode) {
+        GGML_ABORT("axera minicpm5_moe: dec_loop28 is not in the manifest\n");
+    }
+    if (cell < 0 || cell >= (int64_t) kv_pages * PAGE) {
+        GGML_ABORT("axera minicpm5_moe: decode cell=%lld outside %d allocated cells\n",
+                   (long long) cell, kv_pages * PAGE);
+    }
+    // Prefill writes every physical row of its pages.  Decode owns one row at
+    // a time, so clear a page once when it is first entered; that keeps the
+    // masked tail of the live page finite without paying a full-context memset
+    // at start-up (which would make -c 262144 load-time bound).
+    if (cell % PAGE == 0) {
+        const size_t page_off = (size_t) (cell / PAGE) * kv_page_b;
+        for (axera_cmm & c : kv) {
+            memset((uint8_t *) c->vir + page_off, 0, kv_page_b);
+            c->flush((uint8_t *) c->vir + page_off, kv_page_b);
+        }
+    }
+    set_paging(cell);
+    int32_t * dl = (int32_t *) dec_loc->vir;
+    dl[0] = (int32_t) (cell / PAGE);
+    dl[1] = (int32_t) (cell % PAGE);
+    dec_loc->flush(dec_loc->vir, dec_loc->size);
+    set_valid(1);
+
+    const kernel & k = man.get("dec_loop28");
+    std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+    in.reserve(k.desc->in.size());
+    auto bank_full = [&](const std::string & name, size_t off, size_t bytes) {
+        auto it = banks.find(name);
+        if (it == banks.end()) {
+            GGML_ABORT("axera minicpm5_moe: fused bank %s is missing\n", name.c_str());
+        }
+        if (off > it->second.bytes || bytes > it->second.bytes - off) {
+            GGML_ABORT("axera minicpm5_moe: fused bank %s [%zu,%zu) exceeds %zu\n",
+                       name.c_str(), off, off + bytes, it->second.bytes);
+        }
+        return axera_io(it->second.cmm.get(), (uint8_t *) it->second.cmm->vir + off, (uint32_t) bytes);
+    };
+    for (const io_desc & d : k.desc->in) {
+        const std::string & n = d.name;
+        if (n == "res_in") {
+            in.push_back(axera_io(res[0].get(), res[0]->vir, (uint32_t) d.bytes));
+        } else if (n == "qk_dummy") {
+            in.push_back(axera_io(q_dummy.get(), q_dummy->vir, (uint32_t) d.bytes));
+        } else if (n == "cos") {
+            in.push_back(axera_io(cos_tab.get(), cos_tab->vir, (uint32_t) d.bytes));
+        } else if (n == "sin") {
+            in.push_back(axera_io(sin_tab.get(), sin_tab->vir, (uint32_t) d.bytes));
+        } else if (n == "position_ids") {
+            in.push_back(axera_io(pos_ids.get(), pos_ids->vir, (uint32_t) d.bytes));
+        } else if (n == "indptr") {
+            in.push_back(axera_io(indptr.get(), indptr->vir, (uint32_t) d.bytes));
+        } else if (n == "indices") {
+            in.push_back(axera_io(indices.get(), indices->vir, (uint32_t) d.bytes));
+        } else if (n == "last_page_len") {
+            in.push_back(axera_io(last_len.get(), last_len->vir, (uint32_t) d.bytes));
+        } else if (n == "cache_location") {
+            in.push_back(axera_io(dec_loc.get(), dec_loc->vir, (uint32_t) d.bytes));
+        } else if (n == "valid_tokens") {
+            in.push_back(axera_io(valid.get(), valid->vir, (uint32_t) d.bytes));
+        } else if (n == "moe_scratch") {
+            in.push_back(axera_io(scratch.get(), scratch->vir, (uint32_t) d.bytes));
+        } else if (n.size() > 2 && n[0] == 'k' && n[1] == 'v') {
+            char * end = nullptr;
+            const long index = strtol(n.c_str() + 2, &end, 10);
+            if (!end || *end || index < 0 || (size_t) index >= kv.size()) {
+                GGML_ABORT("axera minicpm5_moe: fused KV input %s is invalid\n", n.c_str());
+            }
+            in.push_back(axera_io(kv[(size_t) index].get(), kv[(size_t) index]->vir,
+                                  (uint32_t) d.bytes));
+        } else if (n.rfind("expert_", 0) == 0 && n.size() > 3 && n[n.size() - 3] == '_' &&
+                   n[n.size() - 2] == 'g' && n.back() >= '0' && n.back() <= '3') {
+            const int group = n.back() - '0';
+            const int count = group < 3 ? 7 : 6;
+            const size_t per_layer = d.bytes / (size_t) count;
+            const size_t before = (size_t) std::min(group * 7, 27);
+            const std::string base_name = n.substr(0, n.size() - 3);
+            in.push_back(bank_full(base_name, before * per_layer, d.bytes));
+        } else {
+            in.push_back(bank_full(n, 0, d.bytes));
+        }
+    }
+    out.reserve(k.desc->out.size());
+    for (const io_desc & d : k.desc->out) {
+        if (d.name == "logits") {
+            if (d.bytes > head_out->size) {
+                GGML_ABORT("axera minicpm5_moe: dec_loop28 logits %zu exceeds head buffer %zu\n",
+                           d.bytes, head_out->size);
+            }
+            out.push_back(axera_io(head_out.get(), head_out->vir, (uint32_t) d.bytes));
+            continue;
+        }
+        if (d.name.rfind("layer_out", 0) != 0) {
+            GGML_ABORT("axera minicpm5_moe: dec_loop28 unexpected output %s\n", d.name.c_str());
+        }
+        char * end = nullptr;
+        const long index = strtol(d.name.c_str() + strlen("layer_out"), &end, 10);
+        const size_t row_b = (size_t) hidden * sizeof(ggml_bf16_t);
+        if (!end || *end || index < 0 || index >= layers || d.bytes > row_b) {
+            GGML_ABORT("axera minicpm5_moe: dec_loop28 bad layer output %s (%zu bytes)\n",
+                       d.name.c_str(), d.bytes);
+        }
+        out.push_back(axera_io(dec_layers.get(),
+                               (uint8_t *) dec_layers->vir + (size_t) index * row_b,
+                               (uint32_t) d.bytes));
+    }
+    if (call_trace) {
+        fprintf(stderr, "axera trace BEFORE role=dec_loop28 cell=%lld page=%lld row=%d in=%zu out=%zu\n",
+                (long long) cell, (long long) (cell / PAGE), (int) (cell % PAGE), in.size(), out.size());
+        fflush(stderr);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    k.run(in, out, "dec_loop28");
+    if (call_trace) {
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "axera trace AFTER  role=dec_loop28 cell=%lld ok=1 ms=%.3f\n",
+                (long long) cell, ms);
+        fflush(stderr);
+    }
+    if (graph_row >= 0) {
+        publish_row(0, graph_row, logits);
+    }
+}
+
 void minicpm5_moe::copy_kv_prefill(int layer, int64_t cell, int rows) {
     if (rows <= 0) return;
     if (rows > PAGE) {
@@ -742,34 +1010,62 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
         GGML_ABORT("axera minicpm5_moe: invalid prefill group c0=%lld rows=%d\n",
                    (long long) c0, rows);
     }
-    if (c0 < 0 || c0 + rows > context) {
-        GGML_ABORT("axera minicpm5_moe: prefill c0=%lld rows=%d exceeds context %d\n",
-                   (long long) c0, rows, context);
+    if (c0 < 0 || c0 + rows > context || c0 + rows > (int64_t) kv_pages * PAGE) {
+        GGML_ABORT("axera minicpm5_moe: prefill c0=%lld rows=%d exceeds %d allocated cells\n",
+                   (long long) c0, rows, kv_pages * PAGE);
     }
     const int pages = (rows + PAGE - 1) / PAGE;
     if (pages <= 0 || pages > MAX_GROUP_PAGES) {
         GGML_ABORT("axera minicpm5_moe: prefill pages=%d outside [1,%d]\n", pages, MAX_GROUP_PAGES);
     }
+    // paging_last[] is the length of the page preceding the current tile
+    // page, not the current page's valid-row count.  Groups are page-aligned,
+    // so every preceding page is full and the initial PAGE values stay valid;
+    // a short final page is encoded by the query_len/valid-row handling above.
     if (std::getenv("GGML_AXERA_SCHED_TRACE")) {
         fprintf(stderr, "axera minicpm5_moe: prefill c0=%lld rows=%d pages=%d\n",
                 (long long) c0, rows, pages);
     }
-    memset(res[0]->vir, 0, (size_t) pages * page_res_b);
+    // Zero only the rows this group can touch.  The switch kernel's short
+    // tile executes exactly `pages` page bodies and never reads the tail.
+    const size_t group_used_b = (size_t) pages * page_res_b;
+    const size_t valid_b = (size_t) rows * hidden * sizeof(ggml_bf16_t);
+    memset(res[0]->vir, 0, group_used_b);
+    memset(res[1]->vir, 0, group_used_b);
     gather(tokens, rows, res[0], 0);
+    if (valid_b < group_used_b) {
+        flush_range(res[0], (uint8_t *) res[0]->vir + valid_b, group_used_b - valid_b);
+    }
+    flush_range(res[1], res[1]->vir, group_used_b);
     int cur = 0;
     for (int layer = 0; layer < layers; ++layer) {
-        for (int p = 0; p < pages; ++p) {
-            const int page_valid = std::min(PAGE, rows - p * PAGE);
-            set_paging(c0 + (int64_t) p * PAGE);
-            // The released pre_attn hangs on the board when history == 0 (its
-            // dynamic history Range is zero-trip).  Use the no-Range kernel
-            // when the package provides it; keep the original for history > 0
-            // and as a fallback when the role is absent.
-            const bool nohist = cur_hist == 0 && man.has("pre_attn_nohist");
-            run_role(nohist ? "pre_attn_nohist" : "pre_attn", layer, cur,
-                     (size_t) p * page_res_b, 2, (size_t) p * page_res_b, page_valid);
-            copy_kv_prefill(layer, c0 + (int64_t) p * PAGE, page_valid);
-            (void) page_valid;
+        if (paged_prefill) {
+            // One kernel call per layer per eight-page tile.  Each tile's
+            // static page bodies publish K/V between pages, so page p+1 sees
+            // page p's writes even across cores.  The last tile is zero
+            // padded; later decode calls count only the valid cells.
+            for (int off = 0; off < pages; off += PREFILL_TILE_PAGES) {
+                const int tile = std::min(PREFILL_TILE_PAGES, pages - off);
+                bind_prefill_pages(layer, cur, 2, tile,
+                                   c0 / PAGE + off,
+                                   (size_t) off * page_res_b,
+                                   (size_t) off * page_res_b,
+                                   "pre_attn_pages");
+            }
+        } else {
+            for (int p = 0; p < pages; ++p) {
+                const int page_valid = std::min(PAGE, rows - p * PAGE);
+                set_paging(c0 + (int64_t) p * PAGE);
+                // The released pre_attn hangs on the board when history == 0 (its
+                // dynamic history Range is zero-trip).  Use the no-Range kernel
+                // when the package provides it; keep the original for history > 0
+                // and as a fallback when the role is absent.
+                const bool nohist = cur_hist == 0 && man.has("pre_attn_nohist");
+                run_role(nohist ? "pre_attn_nohist" : "pre_attn", layer, cur,
+                         (size_t) p * page_res_b, 2, (size_t) p * page_res_b, page_valid);
+                copy_kv_prefill(layer, c0 + (int64_t) p * PAGE, page_valid);
+                (void) page_valid;
+            }
         }
         const int next = 1 - cur;
         if (layer < n_dense) {
@@ -779,10 +1075,14 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
             }
         } else {
             const int cap = moe_tier_rows(rows);
-            memset((uint8_t *) res_mid->vir + (size_t) rows * hidden * sizeof(ggml_bf16_t), 0,
-                   (size_t) (cap - rows) * hidden * sizeof(ggml_bf16_t));
-            memset((uint8_t *) res[next]->vir + (size_t) rows * hidden * sizeof(ggml_bf16_t), 0,
-                   (size_t) (cap - rows) * hidden * sizeof(ggml_bf16_t));
+            if (cap > rows) {
+                const size_t tail_off = (size_t) rows * hidden * sizeof(ggml_bf16_t);
+                const size_t tail_b   = (size_t) (cap - rows) * hidden * sizeof(ggml_bf16_t);
+                memset((uint8_t *) res_mid->vir + tail_off, 0, tail_b);
+                memset((uint8_t *) res[next]->vir + tail_off, 0, tail_b);
+                flush_range(res_mid, (uint8_t *) res_mid->vir + tail_off, tail_b);
+                flush_range(res[next], (uint8_t *) res[next]->vir + tail_off, tail_b);
+            }
             set_valid(rows);
             const std::string role = "pre_moe_" + std::to_string(cap);
             run_role(role.c_str(), layer, 2, 0, next, 0, rows);
@@ -809,19 +1109,24 @@ void minicpm5_moe::prefill_group(int64_t c0, int rows, const int32_t * tokens,
 }
 
 void minicpm5_moe::decode_row(int64_t cell, int32_t token, ggml_tensor * logits, int graph_row) {
-    if (cell < 0 || cell >= context) {
-        GGML_ABORT("axera minicpm5_moe: decode cell=%lld outside context %d\n",
-                   (long long) cell, context);
+    if (cell < 0 || cell >= context || cell >= (int64_t) kv_pages * PAGE) {
+        GGML_ABORT("axera minicpm5_moe: decode cell=%lld outside %d allocated cells\n",
+                   (long long) cell, kv_pages * PAGE);
     }
     if (graph_row >= (int) logits->ne[1]) {
         GGML_ABORT("axera minicpm5_moe: decode graph row %d outside [0,%lld)\n",
                    graph_row, (long long) logits->ne[1]);
     }
     if (std::getenv("GGML_AXERA_SCHED_TRACE")) {
-        fprintf(stderr, "axera minicpm5_moe: decode cell=%lld\n", (long long) cell);
+        fprintf(stderr, "axera minicpm5_moe: decode cell=%lld%s\n", (long long) cell,
+                fused_decode ? " fused" : " layered");
     }
     memset(res[0]->vir, 0, hidden * sizeof(ggml_bf16_t));
     gather(&token, 1, res[0], 0);
+    if (fused_decode) {
+        run_fused_decode(cell, logits, graph_row);
+        return;
+    }
     set_paging(cell);
     int cur = 0;
     for (int layer = 0; layer < layers; ++layer) {
@@ -904,6 +1209,11 @@ ggml_status minicpm5_moe::compute(ggml_cgraph * g) {
     auto publish_decode = [&](int batch_row) {
         return row_to_out[(size_t) batch_row];
     };
+    if (T == 1 && cell > 0) {
+        decode_row(cell, tokens[0], logits, publish_decode(0));
+        done = 1;
+        ++cell;
+    }
     while (done < T && (cell % PAGE) != 0) {
         decode_row(cell, tokens[done], logits, publish_decode(done));
         ++done;
