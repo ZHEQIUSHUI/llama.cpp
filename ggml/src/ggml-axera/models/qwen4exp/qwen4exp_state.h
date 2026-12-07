@@ -59,6 +59,11 @@ size_t qsa_prefix_bytes(const std::string & name, size_t bank_bytes, int layers,
 size_t qsa_reset_bytes(const std::string & name, size_t bank_bytes, int layers, int pages,
                        int64_t cells);
 
+// Bytes of a page-major QSA pool ([alloc_pages * n_qsa, ...]) touched by
+// ``cells`` tokens.  All layers of each page are contiguous, so the dirty
+// prefix is a single span from byte 0.
+size_t qsa_paged_prefix_bytes(size_t bank_bytes, int pages, int64_t cells);
+
 // memset to zero followed by a cache flush.  When invalidate is false, the
 // caller promises that the whole range is overwritten by the memset, so stale
 // cache lines cannot survive.  That saves the invalidate pass on a large CMM

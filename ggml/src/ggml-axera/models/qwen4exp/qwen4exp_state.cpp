@@ -54,7 +54,7 @@ int layers(const std::string & name, const layout & model) {
     if (name == "gdn_state" || name == "gdn_conv") {
         return model.gdn;
     }
-    if (name == "ple_state") {
+    if (name == "ple_state" || name == "qsa_index_cache" || name == "qsa_raw_tail") {
         return 1;
     }
     return 0;
@@ -107,6 +107,15 @@ size_t qsa_reset_bytes(const std::string & name, size_t bank_bytes, int layers, 
         return used;
     }
     return bank_bytes / (size_t) layers;
+}
+
+size_t qsa_paged_prefix_bytes(size_t bank_bytes, int pages, int64_t cells) {
+    if (pages <= 0 || cells < 0 || bank_bytes % (size_t) pages) {
+        throw std::invalid_argument("invalid paged QSA extent");
+    }
+    const size_t page_bytes = bank_bytes / (size_t) pages;
+    const int64_t used_pages = std::min<int64_t>(pages, (cells + 255) / 256);
+    return page_bytes * (size_t) used_pages;
 }
 
 void reset(void * p, size_t bytes, const range_ops & ops, bool invalidate) {
