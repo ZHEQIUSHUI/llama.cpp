@@ -14,6 +14,7 @@
 #include <ax_engine_api.h>
 #include <ax_sys_api.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -107,8 +108,8 @@ struct ggml_backend_axera_buffer_context {
     ~ggml_backend_axera_buffer_context() {
         if (vir && !view) {
             if (!nc && size) {  // no dirty line of ours may reach the memory after its next owner (the engine) writes it
-                AX_SYS_MflushCache(phy, vir, (AX_U32) size);
-                AX_SYS_MinvalidateCache(phy, vir, (AX_U32) size);
+                flush();
+                invalidate();
             }
             axera_mem_trace("free", nc ? "nc" : "c", phy, size);
             AX_SYS_MemFree(phy, vir);
@@ -119,13 +120,35 @@ struct ggml_backend_axera_buffer_context {
 
     void flush(void * p, size_t n) const {
         if (n && !nc) {
-            AX_SYS_MflushCache(phy_of(p), p, (AX_U32) n);
+            constexpr size_t chunk = 256u << 20;
+            uint8_t * ptr = (uint8_t *) p;
+            while (n) {
+                const size_t step = std::min(n, chunk);
+                const AX_S32 rc = AX_SYS_MflushCache(phy_of(ptr), ptr, (AX_U32) step);
+                if (rc != 0) {
+                    fprintf(stderr, "axera: AX_SYS_MflushCache failed rc=0x%x phy=0x%llx size=%zu\n",
+                            rc, (unsigned long long) phy_of(ptr), step);
+                }
+                ptr += step;
+                n -= step;
+            }
         }
     }
 
     void invalidate(void * p, size_t n) const {
         if (n && !nc) {
-            AX_SYS_MinvalidateCache(phy_of(p), p, (AX_U32) n);
+            constexpr size_t chunk = 256u << 20;
+            uint8_t * ptr = (uint8_t *) p;
+            while (n) {
+                const size_t step = std::min(n, chunk);
+                const AX_S32 rc = AX_SYS_MinvalidateCache(phy_of(ptr), ptr, (AX_U32) step);
+                if (rc != 0) {
+                    fprintf(stderr, "axera: AX_SYS_MinvalidateCache failed rc=0x%x phy=0x%llx size=%zu\n",
+                            rc, (unsigned long long) phy_of(ptr), step);
+                }
+                ptr += step;
+                n -= step;
+            }
         }
     }
 

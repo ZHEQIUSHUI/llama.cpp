@@ -398,6 +398,7 @@ int main() {
     }, true, true);
     check_parts(300, 200, { { batch_part_kind::prefill, 300, 200 } }, true, true);
     check_parts(300, 1, { { batch_part_kind::decode, 300, 1 } }, true, true);
+    check_parts(256, 1, { { batch_part_kind::decode, 256, 1 } }, true, false);
 
     std::printf("ok: shared-state layout/alias, two sequences, %zu states, both copy directions, page-aligned, tail-prefill and leading-partial splits\n",
                 states.size());
