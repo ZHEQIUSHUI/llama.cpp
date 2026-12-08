@@ -2040,6 +2040,18 @@ struct llama_model_afmoe : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct llama_model_minicpm5_moe : public llama_model_base {
+    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 
 struct llama_model_beam : public llama_model_base {
     llama_model_beam(const struct llama_model_params & params) : llama_model_base(params) {}
@@ -2615,7 +2627,9 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * x,
                     ggml_tensor * w_norm,
                     ggml_tensor * w_down,
+                    ggml_tensor * w_down_s,
                     ggml_tensor * w_up,
+                    ggml_tensor * w_up_s,
                     ggml_tensor * w_inject,
                     ggml_tensor ** inject,
                             int   il);

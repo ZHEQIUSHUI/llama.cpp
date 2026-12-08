@@ -567,6 +567,53 @@ static inline uint8_t ggml_fp32_to_ue4m3(float x) {
     return (uint8_t) ((ue4m3_exp << 3) | ue4m3_man);
 }
 
+// OCP MX E4M3FN (sign bit included), matching axera_f32_to_e4m3 in the
+// ggml-axera MXFP8 quantizer.
+static inline uint8_t ggml_fp32_to_e4m3(float x) {
+    const uint8_t sign = signbit(x) ? 0x80 : 0x00;
+    const float   a    = fabsf(x);
+    if (a < ldexpf(1.0f, -6)) {
+        const int q = (int) nearbyintf(ldexpf(a, 9));
+        return sign | (uint8_t) q;
+    }
+    int         e;
+    const float m = frexpf(a, &e);
+    int         q = (int) nearbyintf((m * 2.0f - 1.0f) * 8.0f);
+    int         E = e - 1 + 7;
+    if (q == 8) {
+        q = 0;
+        ++E;
+    }
+    if (E > 15 || (E == 15 && q > 6)) {
+        E = 15;
+        q = 6;
+    }
+    return sign | (uint8_t) (E << 3) | (uint8_t) q;
+}
+
+static inline float ggml_e4m3_to_fp32(uint8_t x) {
+    const uint32_t sign = (uint32_t) (x & 0x80) << 24;
+    const uint32_t exp  = (x >> 3) & 0xF;
+    const uint32_t man  = x & 0x7;
+    uint32_t bits;
+    if (exp == 0) {
+        // Subnormal: man * 2^-9.  This branch is cold in model weights.
+        return (x & 0x80) ? -(float) man * 0x1p-9f : (float) man * 0x1p-9f;
+    }
+    // Normal: exponent field is exp - 7 + 127 = exp + 120.  Note that exp == 0xF
+    // with man 0..6 are ordinary values 256..448 (e.g. 0x78 -> 256); only the
+    // all-ones mantissa (0x7F/0xFF) is the E4M3FN NaN code, and our quantizer
+    // saturates there instead, so decode it as 448.
+    if ((x & 0x7F) == 0x7F) {
+        bits = sign | (135u << 23) | 0x600000u;
+    } else {
+        bits = sign | ((exp + 120u) << 23) | (man << 20);
+    }
+    float raw;
+    memcpy(&raw, &bits, sizeof(raw));
+    return raw;
+}
+
 /**
  * Converts brain16 to float32.
  *

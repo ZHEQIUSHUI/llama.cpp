@@ -501,10 +501,28 @@ void axera_mem_trace(const char * ev, const char * tag, uint64_t phy, size_t siz
             (void *) &axera_mem_trace, s.c_str());
 }
 
+// SDK V0.9.0's AX_SYS_MemAlloc / MemAllocCached take a 64-bit size, but the
+// shipped BSP header still declares AX_U32: a bank above 4 GiB is truncated to
+// its low 32 bits (20.13 GB became 2.95 GB) and the map ends before the buffer.
+// Call the 64-bit ABI when the request needs it; the old 32-bit entry points
+// read the low half of the same register, so smaller requests stay as they are.
+namespace {
+using ax_sys_alloc64_fn = AX_S32 (*)(AX_U64 *, AX_VOID **, uint64_t, AX_U32, const AX_S8 *);
+
+AX_S32 axera_sys_alloc(AX_U64 * phy, AX_VOID ** vir, size_t size, AX_U32 align, const AX_S8 * token, bool cached) {
+    if (size > UINT32_MAX) {
+        auto fn = (ax_sys_alloc64_fn) (cached ? AX_SYS_MemAllocCached : AX_SYS_MemAlloc);
+        return fn(phy, vir, (uint64_t) size, align, token);
+    }
+    return cached ? AX_SYS_MemAllocCached(phy, vir, (AX_U32) size, align, token)
+                  : AX_SYS_MemAlloc(phy, vir, (AX_U32) size, align, token);
+}
+}  // namespace
+
 axera_cmm axera_cmm_alloc(size_t size) {
     auto b  = std::make_unique<ggml_backend_axera_buffer_context>();
     b->size = GGML_PAD(std::max<size_t>(size, 1), AXERA_ALIGNMENT);
-    if (AX_SYS_MemAllocCached(&b->phy, &b->vir, (AX_U64) b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera") != 0) {
+    if (axera_sys_alloc(&b->phy, &b->vir, b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera", true) != 0) {
         GGML_ABORT("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
     }
     memset(b->vir, 0, b->size);
@@ -516,7 +534,7 @@ axera_cmm axera_cmm_alloc(size_t size) {
 axera_cmm axera_cmm_alloc_raw(size_t size) {
     auto b  = std::make_unique<ggml_backend_axera_buffer_context>();
     b->size = GGML_PAD(std::max<size_t>(size, 1), AXERA_ALIGNMENT);
-    if (AX_SYS_MemAllocCached(&b->phy, &b->vir, (AX_U64) b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera") != 0) {
+    if (axera_sys_alloc(&b->phy, &b->vir, b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera", true) != 0) {
         GGML_ABORT("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
     }
     axera_mem_trace("alloc", "raw", b->phy, b->size);
@@ -540,7 +558,7 @@ axera_cmm axera_cmm_alloc_nc(size_t size) {
     auto b  = std::make_unique<ggml_backend_axera_buffer_context>();
     b->size = GGML_PAD(std::max<size_t>(size, 1), AXERA_ALIGNMENT);
     b->nc   = true;
-    if (AX_SYS_MemAlloc(&b->phy, &b->vir, (AX_U64) b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera-nc") != 0) {
+    if (axera_sys_alloc(&b->phy, &b->vir, b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera-nc", false) != 0) {
         GGML_ABORT("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
     }
     axera_mem_trace("alloc", "nc", b->phy, b->size);
@@ -563,9 +581,13 @@ AX_ENGINE_IO_BUFFER_T axera_io(const ggml_backend_axera_buffer_context * ctx, vo
     memset(&b, 0, sizeof(b));
     b.phyAddr  = ctx->phy_of(p);
     b.pVirAddr = p;
-    // SDK 0.6.0 keeps a 32-bit nSize in AX_ENGINE_IO_BUFFER_T (the kernel allocator is 64-bit).
-    // A single IO above 4 GiB cannot be spelled there; 0 asks the engine to use the model's IO size.
-    b.nSize    = size > UINT32_MAX ? 0u : (AX_U32) size;
+    // SDK V0.9.0 widened nSize to 64 bits.  The shipped BSP header still says
+    // AX_U32, but the old struct has exactly 4 bytes of padding after it, so the
+    // 8-byte store lands in the same place without moving pStride (offset 24).
+    // The engine compares this 64-bit value with the model's IO size: the 32-bit
+    // store truncated a 20.13 GiB bank to 2.95 GiB and RunSync returned 0x80060084.
+    static_assert(offsetof(AX_ENGINE_IO_BUFFER_T, nSize) == 16, "AX_ENGINE_IO_BUFFER_T layout changed");
+    memcpy(&b.nSize, &size, sizeof(size));
     return b;
 }
 

@@ -190,6 +190,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "MiMoV2FlashForCausalLM": "mimo",
     "MiMoV2ForCausalLM": "mimo",
     "MiniCPM3ForCausalLM": "minicpm",
+    "MiniCPM5MoEForCausalLM": "minicpm",
     "MiniCPMForCausalLM": "minicpm",
     "MiniCPMOcrForConditionalGeneration": "minicpm",
     "MiniCPMV4_6ForConditionalGeneration": "minicpm",

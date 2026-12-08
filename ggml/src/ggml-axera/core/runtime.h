@@ -30,6 +30,8 @@
 
 inline constexpr size_t AXERA_ALIGNMENT = 128;
 // the largest single IO: the runtime's size field overflows at 2 GiB (packs are split well below it)
+// pack members (params.cpp) stay well below this; a whole-model IO is not limited by it: SDK V0.9.0's
+// AX_ENGINE_IO_BUFFER_T carries a 64-bit nSize (see axera_io), so the Qwen3.8-Flash-Next expert banks are single IOs.
 inline constexpr size_t AXERA_IO_MAX = (size_t) 2 << 30;
 
 // the backend's buffers (CMM, or the mapped GGUF): ggml-axera-buffer.cpp

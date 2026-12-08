@@ -1,0 +1,272 @@
+// x86 test for a second sequence's host state at its first decode.  It runs the
+// same 256-row token page twice through the production reset/copy helpers.  The
+// first sequence then performs fake decodes that dirty every decode buffer; the
+// second sequence must reach the same bytes before its first decode.
+
+#include "qwen4exp_state.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace axera::qwen4exp_state;
+
+struct state_buffer {
+    extent                e;
+    std::vector<uint8_t>  pre;
+    std::vector<uint8_t>  dec;
+};
+
+static uint8_t byte_of(const std::string & name, int layer, size_t i, int salt) {
+    uint64_t h = fnv1a(name.data(), name.size());
+    h ^= (uint64_t) (uint32_t) layer * 0x9e3779b97f4a7c15ull;
+    h ^= (uint64_t) i * 0xbf58476d1ce4e5b9ull;
+    h ^= (uint64_t) salt * 0x94d049bb133111ebull;
+    h ^= h >> 29;
+    return (uint8_t) h;
+}
+
+static std::map<std::string, state_buffer> make_states() {
+    std::map<std::string, state_buffer> states;
+    for (const char * name : { "qsa_cache", "qsa_raw", "qsa_pooled", "gdn_state", "gdn_conv", "ple_state" }) {
+        const int n_layers = layers(name, { 36, 12 });
+        if (n_layers <= 0) {
+            throw std::runtime_error(std::string("unknown state ") + name);
+        }
+        const size_t layer_bytes = 4096;
+        state_buffer s;
+        s.e = { name, n_layers, (size_t) n_layers * layer_bytes, (size_t) n_layers * layer_bytes };
+        s.pre.resize(s.e.pre_bytes);
+        s.dec.resize(s.e.dec_bytes);
+        states.emplace(name, std::move(s));
+    }
+    return states;
+}
+
+static void fake_prefill(std::map<std::string, state_buffer> & states) {
+    for (auto & [name, s] : states) {
+        const size_t layer_bytes = s.e.pre_bytes / (size_t) s.e.layers;
+        const size_t page_bytes  = layer_bytes / 16;  // one 256-row page of a 4096-row bank
+        for (int l = 0; l < s.e.layers; ++l) {
+            for (size_t i = 0; i < page_bytes; ++i) {
+                s.pre[(size_t) l * layer_bytes + i] = byte_of(name, l, i, 0x51);
+            }
+        }
+    }
+}
+
+static void copy_states(std::map<std::string, state_buffer> & states, bool invalidate_prefill, int & invalidates,
+                        int & flushes) {
+    const range_ops ops = {
+        [&](void *, size_t) { ++invalidates; },
+        [&](void *, size_t) { ++flushes; },
+    };
+    for (auto & [name, s] : states) {
+        copy_prefill_to_decode(s.e, s.pre.data(), s.dec.data(), invalidate_prefill, ops);
+    }
+}
+
+static void copy_states_reverse(std::map<std::string, state_buffer> & states, bool invalidate_decode,
+                                int & invalidates, int & flushes) {
+    const range_ops ops = {
+        [&](void *, size_t) { ++invalidates; },
+        [&](void *, size_t) { ++flushes; },
+    };
+    for (auto & [name, s] : states) {
+        copy_decode_to_prefill(s.e, s.dec.data(), s.pre.data(), invalidate_decode, ops);
+    }
+}
+
+static std::map<std::string, std::vector<uint8_t>> snapshot(const std::map<std::string, state_buffer> & states) {
+    std::map<std::string, std::vector<uint8_t>> out;
+    for (const auto & [name, s] : states) {
+        out.emplace(name, s.dec);
+    }
+    return out;
+}
+
+static std::map<std::string, std::vector<uint8_t>> snapshot_pre(const std::map<std::string, state_buffer> & states) {
+    std::map<std::string, std::vector<uint8_t>> out;
+    for (const auto & [name, s] : states) {
+        out.emplace(name, s.pre);
+    }
+    return out;
+}
+
+static void fake_decode(std::map<std::string, state_buffer> & states, int step) {
+    for (auto & [name, s] : states) {
+        for (size_t i = 0; i < s.dec.size(); ++i) {
+            s.dec[i] ^= byte_of(name, 0, i, step);
+        }
+    }
+}
+
+static void expect(bool ok, const char * what) {
+    if (!ok) {
+        throw std::runtime_error(what);
+    }
+}
+
+static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> want,
+                        bool tail_prefill = false) {
+    const std::vector<batch_part> got = plan_batch(c0, rows, tail_prefill);
+    if (got.size() != want.size()) {
+        throw std::runtime_error("batch split length is wrong for " + std::to_string(c0) + "+" + std::to_string(rows));
+    }
+    int64_t sum = 0;
+    int64_t at  = c0;
+    auto expected = want.begin();
+    for (const batch_part & part : got) {
+        expect(part.kind == expected->kind && part.start == expected->start && part.rows == expected->rows,
+               "batch split part is wrong");
+        expect(part.start == at, "batch split is not contiguous");
+        expect(part.rows > 0, "batch split has an empty part");
+        if (part.kind == batch_part_kind::prefill && !tail_prefill) {
+            expect(part.rows == 256 && part.start % 256 == 0, "prefill part is not one aligned page");
+        } else if (part.kind == batch_part_kind::prefill) {
+            expect(part.start % 256 == 0, "tail-prefill part does not start on a page boundary");
+        }
+        sum += part.rows;
+        at  += part.rows;
+        ++expected;
+    }
+    expect(sum == rows && at == c0 + rows, "batch split does not cover the batch");
+}
+
+int main() {
+    auto states = make_states();
+    int invalidates = 0;
+    int flushes     = 0;
+
+    // Sequence 1: dirty buffers, reset, prefill one page, copy, snapshot the
+    // bytes the first decode will read, then dirty them through fake decodes.
+    for (auto & [name, s] : states) {
+        std::fill(s.pre.begin(), s.pre.end(), (uint8_t) 0xa5);
+        std::fill(s.dec.begin(), s.dec.end(), (uint8_t) 0x5a);
+    }
+    const range_ops reset_ops = {
+        [&](void *, size_t) { ++invalidates; },
+        [&](void *, size_t) { ++flushes; },
+    };
+    for (auto & [name, s] : states) {
+        reset(s.pre.data(), s.pre.size(), reset_ops);
+        reset(s.dec.data(), s.dec.size(), reset_ops);
+        expect(std::all_of(s.pre.begin(), s.pre.end(), [](uint8_t v) { return v == 0; }), "prefill state did not reset");
+        expect(std::all_of(s.dec.begin(), s.dec.end(), [](uint8_t v) { return v == 0; }), "decode state did not reset");
+    }
+    fake_prefill(states);
+    copy_states(states, true, invalidates, flushes);
+    const auto first_before_decode = snapshot(states);
+
+    // Decode state copied back to prefill state must reproduce the same bytes.
+    for (auto & [name, s] : states) {
+        std::fill(s.pre.begin(), s.pre.end(), (uint8_t) 0x77);
+    }
+    copy_states_reverse(states, true, invalidates, flushes);
+    expect(snapshot_pre(states) == first_before_decode, "decode-to-prefill copy differs");
+
+    const auto first_scalars       = scalars(256, 1);
+    const std::vector<int32_t> first_history = { 11, 22, 33, 44 };
+
+    for (int i = 0; i < 16; ++i) {
+        fake_decode(states, i + 1);
+    }
+    expect(snapshot(states) != first_before_decode, "fake decode did not dirty the decode state");
+
+    // Sequence 2: different stale bytes, the same reset/prefill/copy path.
+    for (auto & [name, s] : states) {
+        std::fill(s.pre.begin(), s.pre.end(), (uint8_t) 0x3c);
+        std::fill(s.dec.begin(), s.dec.end(), (uint8_t) 0xc3);
+        reset(s.pre.data(), s.pre.size(), reset_ops);
+        reset(s.dec.data(), s.dec.size(), reset_ops);
+    }
+    fake_prefill(states);
+    copy_states(states, true, invalidates, flushes);
+    const auto second_before_decode = snapshot(states);
+    const auto second_scalars       = scalars(256, 1);
+    const std::vector<int32_t> second_history = { 11, 22, 33, 44 };
+
+    expect(first_before_decode == second_before_decode, "second sequence decode state differs before first decode");
+    expect(std::memcmp(&first_scalars, &second_scalars, sizeof(first_scalars)) == 0,
+           "second sequence decode scalars differ");
+    expect(first_history == second_history, "second sequence token history differs");
+    expect(state_active(0) == 0.0f && state_active(256) == 1.0f, "state_active is wrong");
+    expect(invalidates > 0 && flushes > 0, "reset/copy did not do cache maintenance");
+
+    // A prefill bank narrower than the decode bank must not leave stale bytes in
+    // the decode layer tail when the first page is copied.
+    std::vector<uint8_t> pre(12), dec(24, 0xee);
+    for (size_t i = 0; i < pre.size(); ++i) {
+        pre[i] = (uint8_t) (0x80 + i);
+    }
+    const range_ops no_ops;
+    const extent partial = { "partial", 3, pre.size(), dec.size() };
+    copy_prefill_to_decode(partial, pre.data(), dec.data(), false, no_ops);
+    for (int l = 0; l < 3; ++l) {
+        expect(std::memcmp(dec.data() + (size_t) l * 8, pre.data() + (size_t) l * 4, 4) == 0,
+               "partial copy lost the prefill bytes");
+        expect(std::all_of(dec.begin() + (size_t) l * 8 + 4, dec.begin() + (size_t) l * 8 + 8,
+                           [](uint8_t v) { return v == 0; }),
+               "partial copy left a stale decode tail");
+    }
+
+    // The reverse transition uses the same min/zero-tail rule.
+    std::vector<uint8_t> rev_dec(12), rev_pre(24, 0xee);
+    for (size_t i = 0; i < rev_dec.size(); ++i) {
+        rev_dec[i] = (uint8_t) (0x40 + i);
+    }
+    const extent reverse_partial = { "reverse-partial", 3, rev_pre.size(), rev_dec.size() };
+    copy_decode_to_prefill(reverse_partial, rev_dec.data(), rev_pre.data(), false, no_ops);
+    for (int l = 0; l < 3; ++l) {
+        expect(std::memcmp(rev_pre.data() + (size_t) l * 8, rev_dec.data() + (size_t) l * 4, 4) == 0,
+               "reverse partial copy lost the decode bytes");
+        expect(std::all_of(rev_pre.begin() + (size_t) l * 8 + 4, rev_pre.begin() + (size_t) l * 8 + 8,
+                           [](uint8_t v) { return v == 0; }),
+               "reverse partial copy left a stale prefill tail");
+    }
+
+    check_parts(0, 256, { { batch_part_kind::prefill, 0, 256 } });
+    check_parts(0, 512, { { batch_part_kind::prefill, 0, 256 }, { batch_part_kind::prefill, 256, 256 } });
+    check_parts(256, 256, { { batch_part_kind::prefill, 256, 256 } });
+    check_parts(0, 300, { { batch_part_kind::prefill, 0, 256 }, { batch_part_kind::decode, 256, 44 } });
+    check_parts(300, 212, { { batch_part_kind::decode, 300, 212 } });
+    check_parts(300, 300, { { batch_part_kind::decode, 300, 300 } });
+    check_parts(256, 255, { { batch_part_kind::decode, 256, 255 } });
+    check_parts(100, 700, {
+        { batch_part_kind::decode, 100, 156 },
+        { batch_part_kind::prefill, 256, 256 },
+        { batch_part_kind::prefill, 512, 256 },
+        { batch_part_kind::decode, 768, 32 },
+    });
+    check_parts(257, 600, {
+        { batch_part_kind::decode, 257, 255 },
+        { batch_part_kind::prefill, 512, 256 },
+        { batch_part_kind::decode, 768, 89 },
+    });
+    check_parts(0, 1024, {
+        { batch_part_kind::prefill, 0, 256 },
+        { batch_part_kind::prefill, 256, 256 },
+        { batch_part_kind::prefill, 512, 256 },
+        { batch_part_kind::prefill, 768, 256 },
+    });
+    check_parts(0, 300, { { batch_part_kind::prefill, 0, 300 } }, true);
+    check_parts(256, 47, { { batch_part_kind::prefill, 256, 47 } }, true);
+    check_parts(100, 700, {
+        { batch_part_kind::decode, 100, 156 },
+        { batch_part_kind::prefill, 256, 544 },
+    }, true);
+    check_parts(257, 600, {
+        { batch_part_kind::decode, 257, 255 },
+        { batch_part_kind::prefill, 512, 345 },
+    }, true);
+
+    std::printf("ok: two sequences, %zu states, both copy directions, page-aligned and tail-prefill splits\n",
+                states.size());
+    return 0;
+}

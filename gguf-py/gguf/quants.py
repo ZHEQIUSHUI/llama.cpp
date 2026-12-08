@@ -817,6 +817,65 @@ class NVFP4(__Quant, qtype=GGMLQuantizationType.NVFP4):
         return (d * vals.astype(np.float32)).reshape(n_super, 64)
 
 
+class MXFP8(__Quant, qtype=GGMLQuantizationType.MXFP8):
+    """OCP MXFP8: E4M3 elements with one E8M0 scale per 32 inputs."""
+
+    @staticmethod
+    def e8m0_to_fp32(x: np.ndarray) -> np.ndarray:
+        # see ggml_e8m0_to_fp32 in ggml-impl.h (no 0.5 factor here)
+        bits = np.where(x == 0, np.uint32(0x00400000), x.astype(np.uint32) << np.uint32(23))
+        return bits.view(np.float32)
+
+    @staticmethod
+    def e4m3_to_fp32(x: np.ndarray) -> np.ndarray:
+        neg = (x & 0x80) != 0
+        exp = (x >> 3).astype(np.int32) & 0xF
+        man = (x & 0x7).astype(np.float32)
+        raw = np.where(
+            exp == 0,
+            man * 2**-9,
+            (1.0 + man / 8.0) * (2.0 ** (exp.astype(np.float32) - 7)))
+        raw = np.where((x & 0x7F) == 0x7F, 448.0, raw)
+        return np.where(neg, -raw, raw)
+
+    @staticmethod
+    def fp32_to_e4m3(x: np.ndarray) -> np.ndarray:
+        sign = np.where(np.signbit(x), np.uint8(0x80), np.uint8(0))
+        a = np.abs(x).astype(np.float32)
+        m, e = np.frexp(a)
+        q = np.rint((m * 2.0 - 1.0) * 8.0).astype(np.int32)
+        E = e - 1 + 7
+        carry = q == 8
+        q = np.where(carry, 0, q)
+        E = np.where(carry, E + 1, E)
+        sat = (E > 15) | ((E == 15) & (q > 6))
+        E = np.where(sat, 15, E)
+        q = np.where(sat, 6, q)
+        sub = a < 2**-6
+        q_sub = np.rint(a * 512.0).astype(np.int32)
+        code = np.where(sub, q_sub, (E << 3) | q).astype(np.uint8)
+        return code | sign
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        amax = np.abs(blocks).max(axis=-1, keepdims=True).astype(np.float32)
+        amax = np.maximum(amax, np.float32(2.0**-126))
+        e = np.ceil(np.log2(amax / np.float32(448.0))).astype(np.int32)
+        e = np.clip(e, -127, 127)
+        eb = (e + 127).astype(np.uint8)
+        inv = np.exp2(-e.astype(np.float32))
+        qs = cls.fp32_to_e4m3(blocks * inv)
+        return np.concatenate([eb, qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        e, qs = np.hsplit(blocks, [1])
+        d = cls.e8m0_to_fp32(e.reshape(n_blocks))
+        return (d[:, None] * cls.e4m3_to_fp32(qs)).astype(np.float32)
+
+
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
     ksigns: bytes = (
         b"\x00\x81\x82\x03\x84\x05\x06\x87\x88\x09\x0a\x8b\x0c\x8d\x8e\x0f"
