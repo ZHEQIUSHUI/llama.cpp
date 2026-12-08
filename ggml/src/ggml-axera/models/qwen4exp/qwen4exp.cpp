@@ -4148,11 +4148,12 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     axera_timer timer("qwen4exp host_gather_ngram");
     const int heads = (ngram.ngram_size - 1) * ngram.heads_per_ngram;
     pleb.resize((size_t) T * heads * index_row);
-    std::vector<int64_t> all(tok_hist.begin(), tok_hist.end());
-    all.insert(all.end(), tokens, tokens + T);
-    if ((int64_t) all.size() != c0 + T) {
-        GGML_ABORT("axera qwen4exp: token history %zu, batch starts at %lld + %d\n", all.size(), (long long) c0, T);
+    if ((int64_t) tok_hist.size() != c0) {
+        GGML_ABORT("axera qwen4exp: token history %zu, batch starts at %lld + %d\n", tok_hist.size(), (long long) c0, T);
     }
+    auto tok_at = [&](int64_t idx) -> int64_t {
+        return idx < c0 ? (int64_t) tok_hist[(size_t) idx] : (int64_t) tokens[(size_t) (idx - c0)];
+    };
     const bool prefetch = [] {
         const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_PREFETCH");
         return !e || !*e || std::atoi(e) != 0;
@@ -4176,11 +4177,11 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         ctx.resize((size_t) ngram.ngram_size);
         rows.resize((size_t) heads);
         const int64_t p = c0 + i;
-        ctx[0] = all[p];
+        ctx[0] = tok_at(p);
         bool cut = false;
         for (int s = 1; s < ngram.ngram_size; ++s) {
             const int64_t src = p - s;
-            const int64_t t = (src < 0 || cut) ? ngram.eos : all[src];
+            const int64_t t = (src < 0 || cut) ? ngram.eos : tok_at(src);
             if (src < 0 || t == ngram.eos) cut = true;
             ctx[s] = cut ? ngram.eos : t;
         }

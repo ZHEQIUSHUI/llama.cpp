@@ -172,7 +172,7 @@ std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill,
         push(partial ? batch_part_kind::prefill : batch_part_kind::decode, pos, count);
         pos = std::min(end, next);
     }
-    if (tail_prefill) {
+    if (tail_prefill && end - pos > 1) {
         push(batch_part_kind::prefill, pos, end - pos);
         return out;
     }
