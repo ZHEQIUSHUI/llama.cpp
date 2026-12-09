@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <deque>
 #include <condition_variable>
@@ -565,14 +566,34 @@ axera_cmm axera_cmm_alloc_raw(size_t size) {
     if (axera_sys_alloc(&b->phy, &b->vir, b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera", true) != 0) {
         GGML_ABORT("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
     }
-    axera_mem_trace("alloc", "raw", b->phy, b->size);
+    // Diagnostic/fix A/B: raw runtime buffers are recycled CMM and may carry a
+    // prior process's residue.  Zero + flush them at allocation so every run
+    // starts from byte-identical contents (kernel stack is input-deterministic).
+    static const bool zero_raw = [] {
+        const char * e = std::getenv("GGML_AXERA_ZERO_RAW_ALL");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    if (zero_raw) {
+        memset(b->vir, 0, b->size);
+        b->flush(b->vir, b->size);
+        axera_mem_trace("alloc", "rawzero", b->phy, b->size);
+    } else {
+        axera_mem_trace("alloc", "raw", b->phy, b->size);
+    }
     return b;
 }
 
 // a weight bank: zeroed on the host pool and not flushed, for a caller that fills it and flushes it once. (alloc's
 // memset and cache flush of a 1 GiB bank are a second each on one thread, and the load makes a hundred banks.)
 axera_cmm axera_cmm_alloc_bank(size_t size) {
-    axera_cmm     b   = axera_cmm_alloc_raw(size);
+    // Allocate raw directly (not via alloc_raw) so GGML_AXERA_ZERO_RAW_ALL
+    // cannot double-zero a 68 GiB weight bank; banks zero lazily below.
+    axera_cmm b = std::make_unique<ggml_backend_axera_buffer_context>();
+    b->size = GGML_PAD(std::max<size_t>(size, 1), AXERA_ALIGNMENT);
+    if (axera_sys_alloc(&b->phy, &b->vir, b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera", true) != 0) {
+        GGML_ABORT("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
+    }
+    axera_mem_trace("alloc", "raw", b->phy, b->size);
     const size_t  blk = (size_t) 8 << 20;
     const int64_t nb  = (int64_t) ((b->size + blk - 1) / blk);
     axera_host_pool().run(nb, [&](int64_t i) {

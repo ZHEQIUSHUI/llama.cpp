@@ -408,6 +408,12 @@ static void merge_model_config(qwen4exp_layers::model_config & dst,
     }
 }
 
+// Pause after each prefill kernel launch, in microseconds.  A package sets it with
+// "post_launch_delay_us" in its manifest model_config; GGML_AXERA_Q38FN_POST_DELAY_US overrides.
+// Flash-Next ships 1000: without the pause a 60k-token prompt sporadically (about 1 run in 4)
+// ends in NaN state; the root cause is still open.
+static int g_post_launch_delay_us = 0;
+
 static void config_from_json(qwen4exp_layers::model_config & m, const nlohmann::json & cj,
                              const char * path) {
     const nlohmann::json * src = cj.contains("model_config") ? &cj.at("model_config") : &cj;
@@ -420,6 +426,7 @@ static void config_from_json(qwen4exp_layers::model_config & m, const nlohmann::
     m.rotary = geti("rotary") ? geti("rotary") : geti("rotary_dim");
     m.ngram_row_elems = geti("ngram_row_elems") ? geti("ngram_row_elems") : geti("row_elems");
     m.ple_vocab = geti("ple_vocab");
+    if (geti("post_launch_delay_us") > 0) g_post_launch_delay_us = geti("post_launch_delay_us");
     const int compress = geti("index_compress_ratio") ? geti("index_compress_ratio")
                                                       : geti("indexer_compress_ratio");
     if (compress) m.index_compress_ratio = compress;
@@ -2887,6 +2894,30 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
     // by publish_many() for exactly the rows the caller requested, not for the
     // whole 242 MiB page.
     post_timer.stop();
+
+    {
+        // The pause between launches (see g_post_launch_delay_us), plus two diagnostic
+        // switches: invalidate the kernel output, and restrict both to one kernel role.
+        static const int post_delay_us = [] {
+            const char * e = std::getenv("GGML_AXERA_Q38FN_POST_DELAY_US");
+            return (e && *e) ? std::atoi(e) : g_post_launch_delay_us;
+        }();
+        static const int post_inval = [] {
+            const char * e = std::getenv("GGML_AXERA_Q38FN_POST_INVAL");
+            return (e && *e) ? std::atoi(e) : 0;
+        }();
+        static const std::string post_role = [] {
+            const char * e = std::getenv("GGML_AXERA_Q38FN_POST_ROLE");
+            return std::string(e ? e : "");
+        }();
+        const bool post_match = post_role.empty() || prof.find(post_role) != std::string::npos;
+        if (post_match && post_inval > 0 && !out.empty()) {
+            invalidate_range(*out_bufs[0], out[0].pVirAddr, (size_t) *(const uint64_t *) &out[0].nSize);
+        }
+        if (post_match && post_delay_us > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(post_delay_us));
+        }
+    }
 
     {
         static const int inf_min_kv = [] {
