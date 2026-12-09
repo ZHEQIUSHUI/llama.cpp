@@ -664,6 +664,7 @@ class qwen4exp final : public model {
     size_t                             mtp_top_vals_b = 0;
     bool                               mtp_head_has_argmax = false;
     bool                               has_mtp_step = false;
+    bool                               mtp_ready = false;
     bool                               mtp_spec_active = false;
     bool                               last_was_mrope = false;
     std::vector<int32_t>               mtp_pos_hist;
@@ -849,6 +850,7 @@ class qwen4exp final : public model {
     void load_mtp_weights();
     void init_ver4_loop40();
     void init_mtp();
+    void ensure_mtp_ready();
     void export_h_nextn_rows(const axera_cmm & src, size_t src_row_off, int64_t dst_row0, int n_rows);
     void run_layered_verify(int64_t c0, int src_row);
     void run_verify4_loop40(int64_t c0, int src_row, int n_valid, const int32_t * positions,
@@ -1282,18 +1284,8 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         bind_assets(man.get("ver_ple"), false, seen, true);
         bind_assets(man.get("ver_head"), false, seen, true);
     }
-    {
-        const char * ver4_env = std::getenv("GGML_AXERA_Q4E_VERIFY4");
-        const bool ver4_on = !ver4_env || !*ver4_env || std::atoi(ver4_env) != 0;
-        has_ver4_loop40 = ver4_on && man.has("ver_loop40") && man.has("ver_head");
-        if (has_ver4_loop40) {
-            bind_assets(man.get("ver_loop40"), false, seen, true);
-            bind_assets(man.get("ver_head"), false, seen, true);
-        }
-        const char * mtp_env = std::getenv("GGML_AXERA_Q4E_MTP");
-        const bool mtp_on = !mtp_env || !*mtp_env || std::atoi(mtp_env) != 0;
-        has_mtp = mtp_on && man.has("mtp_block") && man.has("mtp_head");
-    }
+    // Defer ver_loop40 / ver_head / MTP kernel loading and CMM allocations until MTP is active
+    // (ensure_mtp_ready() is invoked during ctx_dft prewarm or on first MTP use).
 
     for (const qsa_tier & t : pre_qsa_tiers) {
         bind_assets(man.get(t.role), true, seen);
@@ -1626,17 +1618,11 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
                       (double) n_gdn * ver_gdn_conv_b / 1048576.0,
                       ver_ple_state_b / 1048576.0);
     }
-    if (has_ver4_loop40) {
-        init_ver4_loop40();
-    }
-    if (has_mtp) {
-        init_mtp();
-    }
-    axera::argmax_chain_set_available(has_mtp);
-    if (has_mtp && (has_mtp_step || mtp_head_has_argmax)) {
-        const char * de = std::getenv("GGML_AXERA_MTP_DIRECT_CHAIN");
-        if (!de || !*de || std::atoi(de) != 0) {
-            axera::argmax_chain_set_direct(&qwen4exp::direct_mtp_chain_trampoline, this);
+    axera::argmax_chain_set_available(false);
+    {
+        const char * vf = std::getenv("GGML_AXERA_Q4E_VERIFY4_FORCE");
+        if (vf && *vf && std::atoi(vf) != 0) {
+            ensure_mtp_ready();
         }
     }
 
@@ -4375,6 +4361,7 @@ void qwen4exp::load_mtp_weights() {
         mtp_weights[name] = std::move(buf);
         total += bytes;
     }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     close(fd);
     GGML_LOG_INFO("axera qwen4exp: loaded %zu MTP weight banks, %.2f MiB (%s)\n",
                   mtp_weights.size(), total / 1048576.0, default_file.c_str());
@@ -4589,6 +4576,104 @@ void qwen4exp::init_mtp() {
     }
     GGML_LOG_INFO("axera qwen4exp: MTP draft ready (private QSA state %.2f MiB, fused_step=%d)\n",
                   st_total / 1048576.0, has_mtp_step ? 1 : 0);
+}
+
+void qwen4exp::ensure_mtp_ready() {
+    if (mtp_ready) {
+        return;
+    }
+    mtp_ready = true;
+    const int64_t t0 = ggml_time_us();
+    const char * ver4_env = std::getenv("GGML_AXERA_Q4E_VERIFY4");
+    const bool ver4_on = !ver4_env || !*ver4_env || std::atoi(ver4_env) != 0;
+    const char * mtp_env = std::getenv("GGML_AXERA_Q4E_MTP");
+    const bool mtp_on = !mtp_env || !*mtp_env || std::atoi(mtp_env) != 0;
+    const bool want_ver4 = ver4_on && man.has("ver_loop40") && man.has("ver_head");
+    const bool want_mtp = mtp_on && man.has("mtp_block") && man.has("mtp_head");
+
+    std::vector<std::string> roles;
+    if (want_ver4) {
+        roles.push_back("ver_loop40");
+        roles.push_back("ver_head");
+    }
+    if (want_mtp) {
+        roles.push_back("mtp_block");
+        roles.push_back("mtp_head");
+        if (man.has("mtp_step")) {
+            roles.push_back("mtp_step");
+        }
+    }
+    if (!roles.empty()) {
+        man.preload(roles);
+    }
+
+    if (want_ver4 && !has_ver4_loop40) {
+        const kernel & vloop = man.get("ver_loop40");
+        const kernel & vhead = man.get("ver_head");
+        auto bind_ver_dyn_and_check = [&](const kernel & k) {
+            for (const io_desc & d : k.desc->in) {
+                if (state_names.count(d.name)) {
+                    if (!state_dec.count(d.name)) {
+                        GGML_ABORT("axera qwen4exp: verify kernel %s needs state %s not allocated for decode\n",
+                                   k.desc->role.c_str(), d.name.c_str());
+                    }
+                    if (!qsa_paged_layout && state_dec.at(d.name)->size < d.bytes) {
+                        GGML_ABORT("axera qwen4exp: verify kernel %s state %s wants %zu B, decode has %zu B\n",
+                                   k.desc->role.c_str(), d.name.c_str(), d.bytes, state_dec.at(d.name)->size);
+                    }
+                } else if (dynamic_names.count(d.name)) {
+                    auto [it, ins] = dyn_ver_b.emplace(d.name, d.bytes);
+                    if (!ins && d.bytes > it->second) {
+                        it->second = d.bytes;
+                    }
+                } else if (layered_io_names.count(d.name) || ver4_row_state_names.count(d.name)) {
+                    continue;
+                } else {
+                    if (!weight_bytes.count(d.name)) {
+                        GGML_ABORT("axera qwen4exp: %s is not in the bank index\n", d.name.c_str());
+                    }
+                    if (weight_bytes[d.name] != d.bytes) {
+                        GGML_ABORT("axera qwen4exp: bank %s is %zu bytes, kernel %s wants %zu\n", d.name.c_str(),
+                                   weight_bytes[d.name], k.desc->role.c_str(), d.bytes);
+                    }
+                }
+            }
+        };
+        bind_ver_dyn_and_check(vloop);
+        bind_ver_dyn_and_check(vhead);
+        for (const auto & [name, bytes] : dyn_ver_b) {
+            if (!dyn_ver.count(name)) {
+                dyn_ver[name] = axera_cmm_alloc_raw(bytes);
+            }
+        }
+        if (dyn_ver.count("pages")) {
+            const int n_pages = (int) (dyn_ver_b.at("pages") / sizeof(int32_t));
+            int32_t * p = (int32_t *) dyn_ver.at("pages")->vir;
+            const int cap = qsa_paged_layout ? pages_dec : n_pages;
+            for (int page_idx = 0; page_idx < n_pages; ++page_idx) {
+                p[page_idx] = page_idx < cap ? page_idx : cap - 1;
+            }
+            flush_range(dyn_ver.at("pages"), p, (size_t) n_pages * sizeof(int32_t));
+        }
+        has_ver4_loop40 = true;
+        init_ver4_loop40();
+    }
+
+    if (want_mtp && !has_mtp) {
+        has_mtp = true;
+        init_mtp();
+    }
+
+    axera::argmax_chain_set_available(has_mtp);
+    if (has_mtp && (has_mtp_step || mtp_head_has_argmax)) {
+        const char * de = std::getenv("GGML_AXERA_MTP_DIRECT_CHAIN");
+        if (!de || !*de || std::atoi(de) != 0) {
+            axera::argmax_chain_set_direct(&qwen4exp::direct_mtp_chain_trampoline, this);
+        }
+    }
+    GGML_LOG_INFO("axera qwen4exp: MTP/verify lazy init done in %.2f s (ver4=%d mtp=%d direct=%d)\n",
+                  (ggml_time_us() - t0) / 1e6, has_ver4_loop40 ? 1 : 0, has_mtp ? 1 : 0,
+                  axera::argmax_chain_direct_available() ? 1 : 0);
 }
 
 void qwen4exp::reset_mtp_state() {
@@ -4935,6 +5020,9 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
             }
             return GGML_STATUS_SUCCESS;
         }
+    }
+    if (inited && !mtp_ready) {
+        ensure_mtp_ready();
     }
     if (!has_mtp) {
         GGML_LOG_ERROR("axera qwen4exp: MTP graph received, but manifest has no mtp_block/mtp_head roles\n");
@@ -6171,6 +6259,9 @@ void qwen4exp::dump_sequence_decode_state(int64_t c0) {
 void qwen4exp::prewarm(ggml_cgraph * g) {
     const auto & t = names.of(g);
     if (names.find("mtp_h_input")) {
+        if (inited) {
+            ensure_mtp_ready();
+        }
         return;
     }
     ggml_tensor * anchor = names.find("blk.0.hc_attn_norm.weight");

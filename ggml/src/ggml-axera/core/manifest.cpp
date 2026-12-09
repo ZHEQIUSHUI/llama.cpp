@@ -2,6 +2,7 @@
 
 #include "manifest.h"
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
@@ -462,17 +463,103 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
     }
 }
 
+static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel_desc & d);
+
+static bool is_lazy_role(const std::string & model_name, const std::string & role) {
+    if (model_name != "qwen4_moe" && model_name != "qwen4_moe_text" &&
+        model_name != "qwen4exp" && model_name != "qwen4_exp" && model_name != "qwen4_exp_text") {
+        return false;
+    }
+    return role.rfind("mtp_", 0) == 0 || role.rfind("ver_", 0) == 0;
+}
+
 kernel & manifest::get(const std::string & role) const {
-    auto it = loaded.find(role);
-    if (it == loaded.end()) {
+    {
+        std::lock_guard<std::mutex> lk(load_mu);
+        auto it = loaded.find(role);
+        if (it != loaded.end() && it->second) {
+            return *it->second;
+        }
+    }
+    auto dit = kernels.find(role);
+    if (dit == kernels.end()) {
         GGML_ABORT("axera: the manifest of %s (model %s) has no kernel for %s\n", dir.c_str(), model.c_str(), role.c_str());
     }
-    return *it->second;
+    const int64_t k0 = ggml_time_us();
+    auto k = load_kernel(dir, dit->second);
+    const double took_ms = (ggml_time_us() - k0) / 1e3;
+    if (std::getenv("GGML_AXERA_PROF")) {
+        fprintf(stderr, "axera prof: kernel load %-24s %8.1f ms  %s\n", role.c_str(), took_ms, dit->second.file.c_str());
+    }
+    std::lock_guard<std::mutex> lk(load_mu);
+    auto & slot = loaded[role];
+    if (!slot) {
+        slot = std::move(k);
+    }
+    return *slot;
+}
+
+void manifest::preload(const std::vector<std::string> & roles) const {
+    std::vector<const kernel_desc *> order;
+    {
+        std::lock_guard<std::mutex> lk(load_mu);
+        for (const std::string & role : roles) {
+            auto dit = kernels.find(role);
+            if (dit == kernels.end()) {
+                continue;
+            }
+            auto lit = loaded.find(role);
+            if (lit != loaded.end() && lit->second) {
+                continue;
+            }
+            order.push_back(&dit->second);
+        }
+    }
+    if (order.empty()) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    const char * lt = std::getenv("AXERA_KERNEL_LOAD_THREADS");
+    const int nt = std::min<int>((int) order.size(), lt ? std::max(1, std::atoi(lt)) : 8);
+    std::vector<std::unique_ptr<kernel>> out(order.size());
+    std::vector<double> took(order.size());
+    std::atomic<size_t> nextk{ 0 };
+    auto one = [&] {
+        for (size_t i; (i = nextk.fetch_add(1)) < order.size();) {
+            const int64_t k0 = ggml_time_us();
+            out[i] = load_kernel(dir, *order[i]);
+            took[i] = (ggml_time_us() - k0) / 1e3;
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 1; i < nt; ++i) {
+        th.emplace_back(one);
+    }
+    one();
+    for (auto & t : th) {
+        t.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(load_mu);
+        for (size_t i = 0; i < order.size(); ++i) {
+            auto & slot = loaded[order[i]->role];
+            if (!slot) {
+                slot = std::move(out[i]);
+            }
+        }
+    }
+    if (std::getenv("GGML_AXERA_PROF")) {
+        for (size_t i = 0; i < order.size(); ++i) {
+            fprintf(stderr, "axera prof: kernel load %-24s %8.1f ms  %s\n", order[i]->role.c_str(), took[i], order[i]->file.c_str());
+        }
+    }
+    GGML_LOG_INFO("axera: %s: %zu lazy kernels loaded in %.2f s\n", dir.c_str(), order.size(), (ggml_time_us() - t0) / 1e6);
 }
 
 kernel & manifest::load_memory(const std::string & role, std::vector<char> model) const {
+    std::lock_guard<std::mutex> lk(load_mu);
     auto it = loaded.find(role);
-    if (it != loaded.end()) {
+    if (it != loaded.end() && it->second) {
         GGML_ASSERT(it->second->model == model);
         return *it->second;
     }
@@ -634,6 +721,9 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
     const int    nt = lt ? std::max(1, std::atoi(lt)) : 8;
     std::vector<const kernel_desc *> order;
     for (const auto & [role, d] : m->kernels) {
+        if (is_lazy_role(m->model, role)) {
+            continue;
+        }
         order.push_back(&d);
         m->loaded[role] = nullptr;
     }
@@ -660,10 +750,10 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
             fprintf(stderr, "axera prof: kernel load %-24s %8.1f ms  %s\n", order[i]->role.c_str(), took[i], order[i]->file.c_str());
         }
     }
-    GGML_LOG_INFO("axera: %s: model %s, context %lld, %zu kernels loaded in %.1f s\n", dir.c_str(), m->model.c_str(),
-                  (long long) m->context, m->kernels.size(), (ggml_time_us() - t0) / 1e6);
+    GGML_LOG_INFO("axera: %s: model %s, context %lld, %zu/%zu kernels loaded in %.1f s\n", dir.c_str(), m->model.c_str(),
+                  (long long) m->context, order.size(), m->kernels.size(), (ggml_time_us() - t0) / 1e6);
     if (std::getenv("GGML_AXERA_PROF")) {
-        fprintf(stderr, "axera prof: kernels: %zu loaded in %.2f s\n", m->kernels.size(), (ggml_time_us() - t0) / 1e6);
+        fprintf(stderr, "axera prof: kernels: %zu/%zu loaded in %.2f s\n", order.size(), m->kernels.size(), (ggml_time_us() - t0) / 1e6);
     }
     return m;
 }

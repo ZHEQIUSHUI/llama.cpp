@@ -1291,6 +1291,22 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
+    // Qwen4-35B-A3B (qwen4exp) ships an N=3 fused verify kernel (1 target + 2 draft tokens).
+    // Default --spec-draft-n-max to 2 when draft-mtp is requested without an explicit override.
+    {
+        char arch[64] = {};
+        const bool spec_mtp = std::find(params.speculative.types.begin(),
+                                        params.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        if (spec_mtp && !params.speculative.draft.n_max_explicit &&
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) >= 0 &&
+            std::strcmp(arch, "qwen4exp") == 0) {
+            params.speculative.draft.n_max = 2;
+            cparams.n_rs_seq = params.speculative.need_n_rs_seq();
+            COM_INF("%s", "qwen4exp draft-mtp: defaulting --spec-draft-n-max to 2 (override with --spec-draft-n-max)\n");
+        }
+    }
+
     // Qwen3-TTS reads the backbone hidden state while generating; enable the embedding
     // output without requiring every server user to pass --embedding.
     {

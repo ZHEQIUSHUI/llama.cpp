@@ -104,7 +104,7 @@ static int spec_chain_take(int32_t * ids, float * logits, int max_n) {
 static bool spec_chain_direct_available() {
     static const bool enabled = [] {
         const char * e = getenv("GGML_AXERA_MTP_DIRECT_CHAIN");
-        return e == nullptr || atoi(e) != 0;
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
     }();
     if (!enabled) {
         return false;

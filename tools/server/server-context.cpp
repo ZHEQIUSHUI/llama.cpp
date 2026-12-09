@@ -33,6 +33,7 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <cinttypes>
 #include <cstdlib>
@@ -559,6 +560,7 @@ struct server_slot {
     bool  spec_structured = false;
     bool  spec_nextn_on     = true;  // ctx_tgt currently computes h_nextn
     bool  spec_mtp          = false;
+    bool  spec_adaptive     = true;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -833,14 +835,7 @@ struct server_slot {
         }
         spec_round_t0 = ggml_time_us();
 
-        static const bool adaptive = [] {
-            const char * e = getenv("LLAMA_SPEC_ADAPTIVE");
-            const bool   v = e == nullptr || atoi(e) != 0;
-            if (getenv("LLAMA_SPEC_GATE_DEBUG")) {
-                fprintf(stderr, "spec gate: LLAMA_SPEC_ADAPTIVE=%s -> %d\n", e ? e : "(unset)", (int) v);
-            }
-            return v;
-        }();
+        const bool adaptive = spec_adaptive;
         // probe schedule: the first at 8 generated tokens, then every 20.  A probe is 3 chain steps, each compared
         // with the token the target generates plainly next; two windows already match the verified acceptance of the
         // scenes we measured, and a third covers the slower starters.
@@ -972,8 +967,7 @@ struct server_slot {
     }
 
     void note_trial_round(int n_accepted, int n_draft) {
-        static const bool adaptive = getenv("LLAMA_SPEC_ADAPTIVE") == nullptr ||
-                                     atoi(getenv("LLAMA_SPEC_ADAPTIVE")) != 0;
+        const bool adaptive = spec_adaptive;
         static const bool window_mode = getenv("LLAMA_SPEC_GATE_WINDOW") == nullptr ||
                                         atoi(getenv("LLAMA_SPEC_GATE_WINDOW")) != 0;
         if (!adaptive) {
@@ -1707,6 +1701,7 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+    bool spec_adaptive = true;
 
     // only used by SERVER_TASK_TYPE_TTS, on the main loop thread
     std::unique_ptr<mtmd_helper::gen_audio> tts_gen;
@@ -2213,6 +2208,23 @@ private:
             llama_set_prebuild_decode(ctx_dft, false);
         }
 
+        {
+            const char * env_adaptive = getenv("LLAMA_SPEC_ADAPTIVE");
+            if (env_adaptive != nullptr && env_adaptive[0] != '\0') {
+                spec_adaptive = atoi(env_adaptive) != 0;
+            } else {
+                char arch[64] = {};
+                const bool is_qwen4exp =
+                    llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) >= 0 &&
+                    std::strcmp(arch, "qwen4exp") == 0;
+                spec_adaptive = !is_qwen4exp;
+            }
+            if (getenv("LLAMA_SPEC_GATE_DEBUG")) {
+                fprintf(stderr, "spec gate: LLAMA_SPEC_ADAPTIVE=%s -> %d\n",
+                        env_adaptive ? env_adaptive : "(unset)", (int) spec_adaptive);
+            }
+        }
+
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
@@ -2225,9 +2237,10 @@ private:
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
-            slot.spec    = spec.get();
-            slot.spec_mtp = spec_mtp;
-            slot.n_ctx   = n_ctx_slot();
+            slot.spec          = spec.get();
+            slot.spec_mtp      = spec_mtp;
+            slot.spec_adaptive = spec_adaptive;
+            slot.n_ctx         = n_ctx_slot();
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -2835,8 +2848,7 @@ private:
             : SLOT_STATE_STARTED;
 
         if (spec && ctx_dft && params_base.speculative.draft.n_max > 0) {
-            static const bool adaptive = getenv("LLAMA_SPEC_ADAPTIVE") == nullptr ||
-                                         atoi(getenv("LLAMA_SPEC_ADAPTIVE")) != 0;
+            const bool adaptive = spec_adaptive;
             static const bool window_mode = getenv("LLAMA_SPEC_GATE_WINDOW") == nullptr ||
                                             atoi(getenv("LLAMA_SPEC_GATE_WINDOW")) != 0;
             bool cold_dormant = false;
@@ -5653,8 +5665,7 @@ private:
         // cost acceptance, never output correctness
         if (spec) {
             const server_slot * sb = batch.slot_batched;
-            static const bool adaptive = getenv("LLAMA_SPEC_ADAPTIVE") == nullptr ||
-                                         atoi(getenv("LLAMA_SPEC_ADAPTIVE")) != 0;
+            const bool adaptive = spec_adaptive;
             // with drafting permanently off there is nothing to catch the draft context up to, and skipping the
             // catch-up is the whole point of the dormant state.  A probe round must run it, otherwise the probe
             // drafts from a stale context.

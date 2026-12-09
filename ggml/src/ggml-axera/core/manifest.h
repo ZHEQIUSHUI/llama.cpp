@@ -114,8 +114,9 @@ struct manifest {
     std::map<std::string, std::map<std::string, param_desc>> params;  // layer kind -> parameter -> description
     std::map<std::string, kernel_desc>                       kernels;  // role -> description
 
-    // the role's kernel (loaded at the runtime's start); aborts if the manifest has no such role
+    // the role's kernel (loaded at the runtime's start, or lazily on first access for optional roles); aborts if absent
     kernel & get(const std::string & role) const;
+    void     preload(const std::vector<std::string> & roles) const;
     bool     has(const std::string & role) const { return kernels.count(role) > 0; }
     const param_desc & param(const std::string & kind, const std::string & name) const;
 
@@ -123,6 +124,7 @@ struct manifest {
     // table, no manifest entry
     kernel & load_memory(const std::string & role, std::vector<char> model) const;
 
+    mutable std::mutex                                     load_mu;
     mutable std::map<std::string, std::unique_ptr<kernel>> loaded;
     mutable std::vector<std::unique_ptr<kernel_desc>>     extra_desc;
 };
