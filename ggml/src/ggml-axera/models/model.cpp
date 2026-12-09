@@ -75,6 +75,9 @@ struct composite final : model {
 
 static std::shared_ptr<model> make_model_of(const manifest & m) {
     std::shared_ptr<model> llm;
+    if (m.model == "moss_td") {
+        return make_moss_td(m);
+    }
     if (m.model == "qwen35_moe") {
         llm = make_qwen35_moe(m);
     } else if (m.model == "qwen35_dense") {

@@ -26,6 +26,7 @@ ggml_add_backend_library(ggml-axera
                          models/qwen35_moe_sgl/qwen35_moe_sgl.cpp
                          models/qwen3/qwen3.cpp
                          models/qwen3_asr/qwen3_asr.cpp
+                         models/moss_td/moss_td.cpp
                          models/qwen3_tts/qwen3_tts.cpp
                          models/qwen3_tts/codec.cpp
                          models/qwen35_vit/qwen35_vit.cpp
