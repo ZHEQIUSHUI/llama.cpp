@@ -117,6 +117,18 @@ ggml_cgraph * clip_graph_whisper_enc::build() {
         cur = ggml_mul_mat(ctx0, model.mm_3_w, cur);
         cur = ggml_add(ctx0, cur, model.mm_3_b);
 
+    } else if (proj_type == PROJECTOR_TYPE_MOSS_TD) {
+        // VQAdaptor: Linear(4096->1024, bias) -> SiLU -> Linear(1024->1024, bias) -> LayerNorm(1e-6)
+        cur = build_ffn(cur,
+            model.mm_1_w, model.mm_1_b,
+            nullptr, nullptr,
+            model.mm_2_w, model.mm_2_b,
+            FFN_SILU,
+            -1);
+        cur = ggml_norm(ctx0, cur, 1e-6f);
+        cur = ggml_mul(ctx0, cur, model.mm_norm_post_w);
+        cur = ggml_add(ctx0, cur, model.mm_norm_post_b);
+
     } else if (proj_type == PROJECTOR_TYPE_GLMA) {
             cur = ggml_norm(ctx0, cur, hparams.eps);
             cur = ggml_mul(ctx0, cur, model.mm_norm_pre_w);

@@ -327,6 +327,9 @@ using mtmd_image_tokens_ptr = std::unique_ptr<mtmd_image_tokens>;
 
 struct mtmd_audio_tokens {
     uint32_t n_tokens = 0; // number of tokens
+    uint32_t audio_valid_tokens = 0; // moss_td: valid audio tokens before marker insertion (0 = unused)
+    uint32_t audio_token_offset = 0; // moss_td: global audio token offset of this chunk
+    uint32_t audio_total_tokens = 0; // moss_td: total audio tokens across all chunks of this clip
     clip_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
 
@@ -343,6 +346,9 @@ struct mtmd_audio_tokens {
     mtmd_audio_tokens clone() {
         return mtmd_audio_tokens{
             n_tokens,
+            audio_valid_tokens,
+            audio_token_offset,
+            audio_total_tokens,
             batch_f32.clone(),
             id
         };
@@ -564,6 +570,7 @@ struct mtmd_context {
     std::string sli_img_start_tmpl;
 
     std::unique_ptr<mtmd_audio_preprocessor> audio_preproc;
+    std::vector<float> moss_digit_embds;
     std::unique_ptr<mtmd_image_preprocessor> image_preproc;
 
     // batching
@@ -1023,6 +1030,31 @@ struct mtmd_context {
                     aud_beg = "<|audio_start|>";
                     aud_end = "<|audio_end|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(ctx_a);
+                } break;
+            case PROJECTOR_TYPE_MOSS_TD:
+                {
+                    aud_beg = "<|audio_start|>";
+                    aud_end = "<|audio_end|>\n";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_moss_td>(ctx_a);
+                    if (text_model != nullptr && vocab != nullptr && n_embd_text > 0) {
+                        llama_token digit_ids[10];
+                        bool ok_digits = true;
+                        for (int d = 0; d < 10; ++d) {
+                            char ch = (char) ('0' + d);
+                            llama_token tok = -1;
+                            if (llama_tokenize(vocab, &ch, 1, &tok, 1, false, false) != 1) {
+                                ok_digits = false;
+                                break;
+                            }
+                            digit_ids[d] = tok;
+                        }
+                        if (ok_digits) {
+                            moss_digit_embds.resize(10 * (size_t) n_embd_text);
+                            if (llama_model_get_tok_embd_rows(text_model, digit_ids, 10, moss_digit_embds.data()) == 0) {
+                                moss_digit_embds.clear();
+                            }
+                        }
+                    }
                 } break;
             case PROJECTOR_TYPE_VOXTRAL:
                 {
@@ -1711,6 +1743,15 @@ struct mtmd_tokenizer {
                 }
             }
 
+            const bool is_moss_td = ctx->proj_type_a() == PROJECTOR_TYPE_MOSS_TD;
+            size_t moss_total_audio_tokens = 0;
+            size_t moss_audio_offset = 0;
+            if (is_moss_td) {
+                for (const auto & ms : mel_spec_chunks) {
+                    moss_total_audio_tokens += (size_t) ms.n_len_org;
+                }
+            }
+
             // consider each mel_spec as a separate audio chunk
             // TODO: maybe support batching, but this may come with memory cost
             for (auto & mel_spec : mel_spec_chunks) {
@@ -1732,7 +1773,26 @@ struct mtmd_tokenizer {
                 batch_f32.entries.push_back(std::move(mel_f32));
 
                 mtmd_audio_tokens_ptr audio_tokens(new mtmd_audio_tokens);
-                audio_tokens->n_tokens = n_tokens;
+                if (is_moss_td && mel_spec.n_len_org > 0) {
+                    const size_t valid_tokens = (size_t) mel_spec.n_len_org;
+                    const int every_sec = 5;
+                    const size_t tokens_per_marker = 62;
+                    const int max_sec = (int) ((double) moss_total_audio_tokens / 12.5);
+                    size_t n_marker_tokens = 0;
+                    for (int sec = every_sec; sec <= max_sec; sec += every_sec) {
+                        const size_t pos = (size_t) (sec / every_sec) * tokens_per_marker;
+                        if (pos >= moss_audio_offset && pos < moss_audio_offset + valid_tokens) {
+                            n_marker_tokens += std::to_string(sec).size();
+                        }
+                    }
+                    audio_tokens->n_tokens = (uint32_t) (valid_tokens + n_marker_tokens);
+                    audio_tokens->audio_valid_tokens = (uint32_t) valid_tokens;
+                    audio_tokens->audio_token_offset = (uint32_t) moss_audio_offset;
+                    audio_tokens->audio_total_tokens = (uint32_t) moss_total_audio_tokens;
+                    moss_audio_offset += valid_tokens;
+                } else {
+                    audio_tokens->n_tokens = n_tokens;
+                }
                 audio_tokens->batch_f32 = std::move(batch_f32);
                 audio_tokens->id = bitmap->id; // optional
 
@@ -2011,6 +2071,56 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
             return 1;
         }
         int n_mmproj_embd = ctx->n_embd_out();
+        const auto & at = *chunk->tokens_audio;
+        if (ctx->proj_type_a() == PROJECTOR_TYPE_MOSS_TD && at.audio_valid_tokens > 0) {
+            const size_t n_raw_tokens = clip_n_output_tokens(ctx->ctx_a, &at.batch_f32.entries[0]);
+            std::vector<float> raw_embd(n_raw_tokens * (size_t) n_mmproj_embd);
+            bool ok = clip_image_batch_encode(
+                ctx->ctx_a,
+                ctx->n_threads,
+                &at.batch_f32,
+                raw_embd);
+            if (!ok) {
+                return 1;
+            }
+            GGML_ASSERT(at.audio_valid_tokens <= n_raw_tokens);
+            GGML_ASSERT(ctx->moss_digit_embds.size() == 10 * (size_t) n_mmproj_embd);
+
+            const int every_sec = 5;
+            const size_t tokens_per_marker = 62;
+            const int max_sec = (int) ((double) at.audio_total_tokens / 12.5);
+            std::vector<std::pair<size_t, std::string>> markers;
+            for (int sec = every_sec; sec <= max_sec; sec += every_sec) {
+                const size_t pos = (size_t) (sec / every_sec) * tokens_per_marker;
+                if (pos >= at.audio_token_offset && pos < at.audio_token_offset + at.audio_valid_tokens) {
+                    markers.emplace_back(pos - at.audio_token_offset, std::to_string(sec));
+                }
+            }
+
+            out_embd.resize((size_t) at.n_tokens * (size_t) n_mmproj_embd);
+            size_t dst_idx = 0;
+            size_t m_idx = 0;
+            for (size_t i = 0; i < at.audio_valid_tokens; ++i) {
+                while (m_idx < markers.size() && markers[m_idx].first == i) {
+                    for (char ch : markers[m_idx].second) {
+                        int d = ch - '0';
+                        std::memcpy(
+                            out_embd.data() + dst_idx * (size_t) n_mmproj_embd,
+                            ctx->moss_digit_embds.data() + (size_t) d * (size_t) n_mmproj_embd,
+                            (size_t) n_mmproj_embd * sizeof(float));
+                        dst_idx++;
+                    }
+                    m_idx++;
+                }
+                std::memcpy(
+                    out_embd.data() + dst_idx * (size_t) n_mmproj_embd,
+                    raw_embd.data() + i * (size_t) n_mmproj_embd,
+                    (size_t) n_mmproj_embd * sizeof(float));
+                dst_idx++;
+            }
+            GGML_ASSERT(dst_idx == at.n_tokens);
+            return 0;
+        }
         out_embd.resize((size_t)chunk->tokens_audio->n_tokens * n_mmproj_embd);
         bool ok = clip_image_batch_encode(
             ctx->ctx_a,

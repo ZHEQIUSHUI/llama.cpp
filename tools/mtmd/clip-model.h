@@ -820,6 +820,8 @@ struct clip_model {
     ggml_tensor * mm_norm_pre_w = nullptr;
     ggml_tensor * mm_norm_pre_b = nullptr;
     ggml_tensor * mm_norm_mid_w = nullptr;
+    ggml_tensor * mm_norm_post_w = nullptr;
+    ggml_tensor * mm_norm_post_b = nullptr;
 
     // mimo-audio-tokenizer: post-transformer downsample + RVQ codebook
     ggml_tensor * downsample_conv_w = nullptr; // no bias
@@ -964,7 +966,8 @@ struct clip_model {
     bool audio_has_stack_frames() const {
         return proj_type == PROJECTOR_TYPE_ULTRAVOX
             || proj_type == PROJECTOR_TYPE_VOXTRAL
-            || proj_type == PROJECTOR_TYPE_MERALION;
+            || proj_type == PROJECTOR_TYPE_MERALION
+            || proj_type == PROJECTOR_TYPE_MOSS_TD;
     }
 };
 

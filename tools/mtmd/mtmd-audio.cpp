@@ -656,6 +656,85 @@ bool mtmd_audio_preprocessor_whisper::preprocess(const float *                 s
 //     multiple of 200 frames (n_window * 2) for the cgraph batch view
 //
 
+void mtmd_audio_preprocessor_moss_td::initialize() {
+    cache.fill_sin_cos_table(hparams.audio_n_fft);
+    cache.fill_hann_window(hparams.audio_window_len, true);
+    cache.fill_mel_filterbank_matrix(hparams.n_mel_bins, hparams.audio_n_fft, hparams.audio_sample_rate);
+}
+
+bool mtmd_audio_preprocessor_moss_td::preprocess(const float *                 samples,
+                                                 size_t                        n_samples,
+                                                 std::vector<mtmd_audio_mel> & output) const {
+    if (n_samples == 0) {
+        return false;
+    }
+
+    GGML_ASSERT(!cache.sin_vals.empty());
+    GGML_ASSERT(!cache.cos_vals.empty());
+    GGML_ASSERT(!cache.filters.data.empty());
+
+    const int     pad           = hparams.audio_n_fft / 2; // 200
+    const int     hop           = hparams.audio_hop_len;   // 160
+    const int     stack_factor  = hparams.proj_stack_factor > 0 ? hparams.proj_stack_factor : 4;
+    const size_t  chunk_samples = (size_t) hparams.audio_chunk_len * hparams.audio_sample_rate; // 480000
+    const int64_t n_frames      = (int64_t) (chunk_samples / (size_t) hop);                     // 3000
+    const size_t  token_stride  = (size_t) hop * 2 * (size_t) stack_factor;                     // 1280
+
+    for (size_t start = 0; start < n_samples; start += chunk_samples) {
+        const size_t n_chunk = std::min(chunk_samples, n_samples - start);
+        const int64_t valid_tokens = (int64_t) ((n_chunk - 1) / token_stride + 1);
+
+        std::vector<float> chunk_buf(chunk_samples, 0.0f);
+        std::copy(samples + start, samples + start + n_chunk, chunk_buf.begin());
+
+        std::vector<float> padded(chunk_samples + 2 * (size_t) pad, 0.0f);
+        for (int i = 0; i < pad; i++) {
+            padded[i] = chunk_buf[pad - i];
+        }
+        std::copy(chunk_buf.begin(), chunk_buf.end(), padded.begin() + pad);
+        for (int i = 0; i < pad; i++) {
+            padded[chunk_samples + (size_t) pad + i] = chunk_buf[chunk_samples - 2 - (size_t) i];
+        }
+
+        filter_params params;
+        params.n_mel            = hparams.n_mel_bins;
+        params.n_fft_bins       = 1 + (hparams.audio_n_fft / 2);
+        params.hann_window_size = hparams.audio_window_len;
+        params.hop_length       = hop;
+        params.sample_rate      = hparams.audio_sample_rate;
+        params.no_padding       = true;
+        params.use_natural_log  = false;
+
+        mtmd_audio_mel mel_full;
+        if (!log_mel_spectrogram(padded.data(), (int) padded.size(), 4, params, cache, mel_full)) {
+            return false;
+        }
+        GGML_ASSERT(mel_full.n_len >= n_frames);
+
+        mtmd_audio_mel out;
+        out.n_mel     = mel_full.n_mel;
+        out.n_len     = n_frames;
+        out.n_len_org = valid_tokens;
+        out.data.resize((size_t) out.n_mel * (size_t) out.n_len);
+
+        double mmax = -1e20;
+        for (int64_t m = 0; m < out.n_mel; m++) {
+            for (int64_t t = 0; t < n_frames; t++) {
+                mmax = std::max(mmax, (double) mel_full.data[(size_t) m * mel_full.n_len + t]);
+            }
+        }
+        mmax -= 8.0;
+        for (int64_t m = 0; m < out.n_mel; m++) {
+            for (int64_t t = 0; t < n_frames; t++) {
+                double v = (double) mel_full.data[(size_t) m * mel_full.n_len + t];
+                out.data[(size_t) m * n_frames + t] = (float) ((std::max(v, mmax) + 4.0) / 4.0);
+            }
+        }
+        output.push_back(std::move(out));
+    }
+    return true;
+}
+
 void mtmd_audio_preprocessor_qwen3a::initialize() {
     cache.fill_sin_cos_table(hparams.audio_n_fft);
     cache.fill_hann_window(hparams.audio_window_len, true);

@@ -204,6 +204,7 @@
 #define TN_MM_AUDIO_FC  "mm.a.fc.%s" // fully connected layer
 #define TN_MM_NORM_PRE  "mm.a.norm_pre.%s"
 #define TN_MM_NORM_MID  "mm.a.norm_mid.%s"
+#define TN_MM_NORM_POST "mm.a.norm_post.%s"
 
 // mimo-audio-tokenizer
 #define TN_A_DOWNSAMPLE_CONV "a.downsample.conv.%s"
@@ -517,6 +518,7 @@ enum projector_type {
     PROJECTOR_TYPE_VOXTRAL,
     PROJECTOR_TYPE_VOXTRAL_RT,
     PROJECTOR_TYPE_MERALION,
+    PROJECTOR_TYPE_MOSS_TD,
     PROJECTOR_TYPE_MUSIC_FLAMINGO,
     PROJECTOR_TYPE_LFM2,
     PROJECTOR_TYPE_D1OMNI_V,
@@ -591,6 +593,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_VOXTRAL,           "voxtral"},
     { PROJECTOR_TYPE_VOXTRAL_RT,        "voxtral_rt"},
     { PROJECTOR_TYPE_MERALION,          "meralion"},
+    { PROJECTOR_TYPE_MOSS_TD,           "moss_td"},
     { PROJECTOR_TYPE_MUSIC_FLAMINGO,    "musicflamingo"},
     { PROJECTOR_TYPE_LFM2,              "lfm2"},
     { PROJECTOR_TYPE_D1OMNI_V,          "d1omni_v"},
