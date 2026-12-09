@@ -4967,6 +4967,10 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     return ctx->get_memory();
 }
 
+bool llama_memory_can_seq_rm_partial(llama_memory_t mem) {
+    return mem && mem->can_seq_rm_partial();
+}
+
 float * llama_get_embeddings_nextn(llama_context * ctx) {
     ctx->synchronize();
 

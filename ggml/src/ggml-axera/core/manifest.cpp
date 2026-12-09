@@ -642,6 +642,20 @@ static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel
                (d.out[i].bytes > UINT32_MAX || d.out[i].bytes == k->info->pOutputs[i].nSize);
     }
     if (!same) {
+        fprintf(stderr, "axera: kernel %s: engine in=%u out=%u, manifest in=%zu out=%zu\n",
+                d.role.c_str(), k->info->nInputSize, k->info->nOutputSize, d.in.size(), d.out.size());
+        for (uint32_t i = 0; i < k->info->nInputSize; ++i) {
+            const char * mn = i < d.in.size() ? d.in[i].name.c_str() : "<none>";
+            const uint64_t mb = i < d.in.size() ? d.in[i].bytes : 0;
+            fprintf(stderr, "axera: in[%u] engine %s %u | manifest %s %llu\n", i,
+                    k->info->pInputs[i].pName, k->info->pInputs[i].nSize, mn, (unsigned long long) mb);
+        }
+        for (uint32_t i = 0; i < k->info->nOutputSize; ++i) {
+            const char * mn = i < d.out.size() ? d.out[i].name.c_str() : "<none>";
+            const uint64_t mb = i < d.out.size() ? d.out[i].bytes : 0;
+            fprintf(stderr, "axera: out[%u] engine %s %u | manifest %s %llu\n", i,
+                    k->info->pOutputs[i].pName, k->info->pOutputs[i].nSize, mn, (unsigned long long) mb);
+        }
         GGML_ABORT("axera: kernel %s (%s): its IO is not the manifest's\n", d.role.c_str(), path.c_str());
     }
     return k;

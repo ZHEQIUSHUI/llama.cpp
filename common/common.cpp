@@ -1615,6 +1615,14 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
     }
 
+    // A recurrent state without snapshots cannot move back, so any partial
+    // removal of a non-empty sequence fails.  Do not evaluate two dummy tokens
+    // (a full prefill for models like qwen4exp) just to learn that.
+    if (!llama_memory_can_seq_rm_partial(mem)) {
+        COM_TRC("%s", "partial sequence removal is impossible with this memory\n");
+        return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    }
+
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
 
     llama_memory_clear(mem, true);
