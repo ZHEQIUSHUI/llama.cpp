@@ -885,6 +885,7 @@ void llama_context::sched_reserve() {
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+    ggml_cgraph * gf_prewarm = nullptr;
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
@@ -904,6 +905,7 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+        gf_prewarm = gf;
     }
 
     // A whole-graph backend gets one more plan with the topology of a runtime prompt: fewer output rows than tokens,
@@ -913,6 +915,19 @@ void llama_context::sched_reserve() {
         ggml_cgraph * gf = graph_reserve(n_tokens, n_seqs, (uint32_t) runtime_outputs, mctx.get(), model.hparams.no_alloc);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute prompt buffers");
+        }
+        gf_prewarm = gf;
+    }
+
+    if (!model.hparams.no_alloc && gf_prewarm) {
+        for (ggml_backend_t backend : backend_ptrs) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            auto fn = (void (*)(ggml_backend_t, ggml_cgraph *))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_prewarm_graph");
+            if (fn) {
+                fn(backend, gf_prewarm);
+                break;
+            }
         }
     }
 
@@ -1498,6 +1513,16 @@ void llama_context::set_warmup(bool value) {
 
 void llama_context::set_dummy_batch(bool value) {
     cparams.dummy_batch = value;
+
+    // the adapter skips its model-specific decode work for a probe/dummy batch whose outputs and recurrent state are
+    // discarded (common_context_can_seq_rm() probes a context this way)
+    for (const auto & dev : model.devices) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+        auto fn = (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_set_dummy");
+        if (fn) {
+            fn(value);
+        }
+    }
 }
 
 void llama_context::set_prebuild_decode(bool value) {
@@ -4189,8 +4214,26 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     return io.n_bytes();
 }
 
+// a backend may keep an adapter's state outside the llama.cpp caches (ggml-axera: private CMM pools). The state stream
+// appends one blob per backend instance that reports a size, tagged with the context's backend index.
+static void * llama_backend_state_proc(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+}
+
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        const llama_pos pmax = memory->seq_pos_max(seq_id);
+        if (pmax >= 0) {
+            const int64_t live_cells = (int64_t) pmax + 1;
+            for (auto & backend : backends) {
+                auto * commit_fn = (void (*)(ggml_backend_t, int64_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_commit");
+                if (commit_fn) {
+                    commit_fn(backend.get(), live_cells);
+                }
+            }
+        }
         memory->state_write(io, seq_id, flags);
     }
 
@@ -4207,14 +4250,6 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     state_read_backends(io, flags);
 
     return io.n_bytes();
-}
-
-// a backend may keep an adapter's state outside the llama.cpp caches (ggml-axera: private CMM pools). The state stream
-// appends one blob per backend instance that reports a size, tagged with the context's backend index.
-static void * llama_backend_state_proc(ggml_backend_t backend, const char * name) {
-    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
 // a backend that keeps its sequence state outside llama.cpp's caches can report why the last graph failed

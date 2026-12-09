@@ -22,8 +22,12 @@ static const char * ggml_backend_axera_get_name(ggml_backend_t backend) {
 static bool axera_warmup = false;
 static void axera_set_warmup(bool value) { axera_warmup = value; }
 
+static bool axera_dummy = false;
+static void axera_set_dummy(bool value) { axera_dummy = value; }
+
 namespace axera {
 bool warmup_active() { return axera_warmup; }
+bool dummy_active() { return axera_dummy; }
 }
 
 // every llama.cpp context of a model (the target and a speculative draft context) shares one adapter, and therefore
@@ -369,6 +373,13 @@ static void ggml_backend_axera_state_flush(ggml_backend_t backend) {
     }
 }
 
+static void ggml_backend_axera_state_commit(ggml_backend_t backend, int64_t n_cells) {
+    auto * ctx = (ggml_backend_axera_context *) backend->context;
+    if (ctx && ctx->model) {
+        ctx->model->state_commit(n_cells);
+    }
+}
+
 // llama.cpp asks after a failed graph whether the failure was a sequence-state miss (a prompt whose page-start image
 // is gone). The server turns that into "discard the slot's cache and replay the prompt", not an HTTP 500.
 static int ggml_backend_axera_last_state_status(ggml_backend_t backend) {
@@ -419,6 +430,15 @@ static int argmax_chain_take_c(int32_t * ids, float * logits, int max_n) {
     return axera::argmax_chain_take(ids, logits, max_n);
 }
 
+static int argmax_chain_direct_available_c(void) {
+    return axera::argmax_chain_direct_available() ? 1 : 0;
+}
+
+static int argmax_chain_run_direct_c(int32_t first_id, int32_t pos0, const float * h_in,
+                                     int n_chain, int32_t * out_ids) {
+    return axera::argmax_chain_run_direct(first_id, pos0, h_in, n_chain, out_ids) ? 1 : 0;
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -427,6 +447,8 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .chain_set_n = */ argmax_chain_set_n_c,
     /* .chain_available = */ argmax_chain_available_c,
     /* .chain_take = */ argmax_chain_take_c,
+    /* .chain_direct_available = */ argmax_chain_direct_available_c,
+    /* .chain_run_direct = */ argmax_chain_run_direct_c,
 };
 
 uint32_t axera_n_seq_max() {
@@ -517,9 +539,14 @@ static bool ggml_backend_axera_host_visible_output() {
     return axera::argmax_published() > 0;
 }
 
+static bool ggml_backend_axera_sched_whole_graph(const struct ggml_cgraph * g);
+
 // llama.cpp built a graph it will compute next (a decode graph at the end of a prompt's call): let the adapter do its
 // one-time host setup now instead of inside the first token's compute
 static void ggml_backend_axera_prewarm_graph(ggml_backend_t backend, struct ggml_cgraph * g) {
+    if (!ggml_backend_axera_sched_whole_graph(g) || !axera::kernels()) {
+        return;
+    }
     auto * ctx = (ggml_backend_axera_context *) backend->context;
     if (!ctx->model) {
         ctx->model = axera::make_model(*axera::kernels());
@@ -602,6 +629,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     if (strcmp(name, "ggml_backend_state_flush") == 0) {
         return (void *) ggml_backend_axera_state_flush;
     }
+    if (strcmp(name, "ggml_backend_state_commit") == 0) {
+        return (void *) ggml_backend_axera_state_commit;
+    }
     if (strcmp(name, "ggml_backend_last_state_status") == 0) {
         return (void *) ggml_backend_axera_last_state_status;
     }
@@ -631,6 +661,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_axera_set_warmup") == 0) {
         return (void *) axera_set_warmup;
+    }
+    if (strcmp(name, "ggml_backend_axera_set_dummy") == 0) {
+        return (void *) axera_set_dummy;
     }
     if (strcmp(name, "ggml_backend_axera_kv_buffer_type") == 0) {
         return (void *) ggml_backend_axera_kv_buffer_type;

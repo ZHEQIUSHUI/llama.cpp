@@ -63,6 +63,9 @@ typedef struct ggml_axera_argmax {
     void (*chain_set_n)(int n);
     int  (*chain_available)(void);
     int  (*chain_take)(int32_t * ids, float * logits, int max_n);
+    // direct draft chain: runs n_chain MTP steps on the adapter without a ctx_dft graph
+    int  (*chain_direct_available)(void);
+    int  (*chain_run_direct)(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids);
 } ggml_axera_argmax;
 
 #ifdef  __cplusplus

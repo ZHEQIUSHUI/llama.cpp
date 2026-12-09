@@ -29,5 +29,11 @@ bool argmax_chain_available();
 int  argmax_chain_n();
 void argmax_chain_publish(const int32_t * ids, const float * logits, int n);
 int  argmax_chain_take(int32_t * ids, float * logits, int max_n);
+using argmax_chain_direct_fn = bool (*)(int32_t first_id, int32_t pos0, const float * h_in,
+                                        int n_chain, int32_t * out_ids, void * user);
+void argmax_chain_set_direct(argmax_chain_direct_fn fn, void * user);
+bool argmax_chain_direct_available();
+bool argmax_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in,
+                             int n_chain, int32_t * out_ids);
 
 }  // namespace axera

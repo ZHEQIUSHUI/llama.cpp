@@ -26,6 +26,7 @@
 
 namespace axera {
 bool warmup_active();
+bool dummy_active();
 }
 
 bool ggml_backend_buffer_is_axera(ggml_backend_buffer_t buffer);

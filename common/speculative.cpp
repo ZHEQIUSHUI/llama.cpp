@@ -100,6 +100,23 @@ static int spec_chain_take(int32_t * ids, float * logits, int max_n) {
     const ggml_axera_argmax * api = spec_axera_api();
     return api && api->chain_take ? api->chain_take(ids, logits, max_n) : 0;
 }
+
+static bool spec_chain_direct_available() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_AXERA_MTP_DIRECT_CHAIN");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->chain_direct_available && api->chain_run_direct && api->chain_direct_available();
+}
+
+static bool spec_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->chain_run_direct && api->chain_run_direct(first_id, pos0, h_in, n_chain, out_ids) != 0;
+}
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
@@ -1671,7 +1688,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
-        if (pos_max < N - 1 && !is_mem_shared) {
+        if (pos_max < N - 1 && !is_mem_shared && !spec_chain_direct_available()) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / output flag on every prompt position?). "
@@ -1818,13 +1835,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 spec_timer tdft("spec process: dft");
+                static const bool skip_prompt_catchup = [] {
+                    const char * e = getenv("GGML_AXERA_MTP_SKIP_PROMPT_CATCHUP");
+                    return e == nullptr || atoi(e) != 0;
+                }();
                 const bool meta_only = no_catchup && n_tokens <= params.n_max + 1;
-                if (meta_only) {
-                    llama_set_process_meta_only(ctx_dft, true);
-                }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                if (meta_only) {
-                    llama_set_process_meta_only(ctx_dft, false);
+                const bool prompt_skip = skip_prompt_catchup && no_catchup && n_tokens > params.n_max + 1;
+                const bool skip_direct_meta = (meta_only || prompt_skip) && !chain_heads && n_seq == 1 &&
+                                              (prompt_skip || batch_in.tokens[k0].pos[0] > 0) &&
+                                              spec_chain_direct_available();
+                int32_t rc = 0;
+                if (!skip_direct_meta) {
+                    if (meta_only) {
+                        llama_set_process_meta_only(ctx_dft, true);
+                    }
+                    rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (meta_only) {
+                        llama_set_process_meta_only(ctx_dft, false);
+                    }
                 }
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
@@ -1940,6 +1968,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool run_chain(llama_seq_id seq_id, llama_token id_last, llama_pos pos0, int n_chain, llama_token * out) {
+        if (spec_chain_direct_available() && n_chain >= 1 && n_chain <= 4) {
+            int32_t ids[4] = {};
+            if (spec_chain_run_direct(id_last, pos0, pending_h[seq_id].data(), n_chain, ids)) {
+                for (int t = 0; t < n_chain; ++t) {
+                    out[t] = ids[t];
+                }
+                return true;
+            }
+        }
         auto & ctx_dft = params.ctx_dft;
         static const bool align = [] {
             const char * e = getenv("GGML_AXERA_MTP_ALIGN_BATCH");
@@ -2042,12 +2079,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (seq_id >= 0) {
                 auto &    dp      = dparams[seq_id];
                 const int n_chain = dp.n_max > 0 ? std::min<int>(params.n_max, dp.n_max) : params.n_max;
-                if (n_chain >= 2 && n_chain <= 4 && dp.result->empty() && spec_chain_available()) {
+                const bool direct_chain = spec_chain_direct_available();
+                if (n_chain >= (direct_chain ? 1 : 2) && n_chain <= 4 && dp.result->empty() &&
+                    (direct_chain || spec_chain_available())) {
                     // Fold the catch-up into the chain: the chain rewrites every draft cell from the first one.
                     // Dropping the stale tail is optional because a step only attends to its own prefix.
                     static const bool chain_rm = getenv("GGML_AXERA_MTP_CHAIN_RM") == nullptr ||
                                                  atoi(getenv("GGML_AXERA_MTP_CHAIN_RM")) != 0;
-                    if (chain_rm) {
+                    if (chain_rm && !direct_chain) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
                     }
                     spec_timer tdft("spec draft: chain dft");

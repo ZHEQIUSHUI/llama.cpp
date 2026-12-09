@@ -1613,7 +1613,9 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         common_batch batch = common_batch_get_one(ctx, tmp);
         std::vector<float> zeros;
         common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
+        llama_set_dummy_batch(ctx, true);
         ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_set_dummy_batch(ctx, false);
     }
     if (ret != 0) {
         COM_ERR("llama_process() failed: %d\n", ret);
