@@ -4402,6 +4402,20 @@ void qwen4exp::dflash_rowdec_compare(int64_t c0, int src_row, int n_valid, const
     const kernel & head = man.get("dec_head");
 
     if (!dflash_rowdec_ready) {
+        size_t state_total = 0;
+        for (const auto & [name, bytes] : state_dec_b) {
+            state_total += bytes;
+        }
+        const char * cap_env = std::getenv("GGML_AXERA_DFLASH_ROWDEC_MAX_MB");
+        const long cap_mb = cap_env && *cap_env ? std::atol(cap_env) : 1024;
+        if (cap_mb > 0 && state_total > (size_t) cap_mb * 1024u * 1024u) {
+            dflash_rowdec_unavailable = true;
+            fprintf(stderr,
+                    "DFLASHDBG rowdec unavailable (state snapshot %.1f MiB exceeds %ld MiB; "
+                    "set GGML_AXERA_DFLASH_ROWDEC_MAX_MB to raise)\n",
+                    state_total / 1048576.0, cap_mb);
+            return;
+        }
         for (const auto & [name, bytes] : state_dec_b) {
             dflash_rowdec_state[name] = axera_cmm_alloc_raw(bytes);
         }
@@ -4431,7 +4445,11 @@ void qwen4exp::dflash_rowdec_compare(int64_t c0, int src_row, int n_valid, const
         if (dflash_rowdec_mixed_b == 0) {
             GGML_ABORT("axera qwen4exp: df6 rowdec dec_head has no mixed input\n");
         }
-        dflash_rowdec_mixed = axera_cmm_alloc_raw(dflash_rowdec_mixed_b);
+        // The live decode head reads its ``mixed`` input from
+        // layered_dec_rt.scratch["head_mixed"].  Allocate zeroed rather than
+        // raw so a package without that scratch still gets a finite reference,
+        // and copy the live scratch on every snapshot below.
+        dflash_rowdec_mixed = axera_cmm_alloc(dflash_rowdec_mixed_b);
         dflash_rowdec_logits_b = 0;
         for (const io_desc & d : head.desc->out) {
             if (std::string(d.name) == "logits") {
@@ -4446,8 +4464,9 @@ void qwen4exp::dflash_rowdec_compare(int64_t c0, int src_row, int n_valid, const
         size_t sb = 0, xb = 0;
         for (const auto & [n, c] : dflash_rowdec_state) sb += state_dec_b.at(n);
         for (const auto & [n, c] : dflash_rowdec_scratch) xb += loop.desc->in.at((size_t) loop.find_input(n)).bytes;
-        GGML_LOG_INFO("axera qwen4exp: df6 rowdec reference ready (state %.1f MiB, scratch %.1f MiB)\n",
-                      sb / 1048576.0, xb / 1048576.0);
+        GGML_LOG_INFO("axera qwen4exp: df6 rowdec reference ready (state %.1f MiB, scratch %.1f MiB, "
+                      "head_mixed %.2f MiB)\n",
+                      sb / 1048576.0, xb / 1048576.0, dflash_rowdec_mixed_b / 1048576.0);
     }
 
     if (snapshot_only) {
@@ -4460,6 +4479,33 @@ void qwen4exp::dflash_rowdec_compare(int64_t c0, int src_row, int n_valid, const
             invalidate_range(src->second, src->second->vir, bytes);
             std::memcpy(dst->second->vir, src->second->vir, bytes);
             flush_range(dst->second, dst->second->vir, bytes);
+        }
+        // dec_loop40 carries three per-step intermediates as inout inputs
+        // (ple_tmp, gdn_state_sel, gdn_conv_sel).  Production leaves them in
+        // layered_dec_rt.scratch; snapshot those too so the single-row replay
+        // starts from exactly the live decode state instead of raw CMM.
+        for (const auto & [name, dst] : dflash_rowdec_scratch) {
+            auto src = layered_dec_rt.scratch.find(name);
+            if (src == layered_dec_rt.scratch.end()) {
+                continue;
+            }
+            if (src->second->size < dst->size) {
+                GGML_ABORT("axera qwen4exp: df6 rowdec live scratch %s is %zu bytes, need %zu\n",
+                           name.c_str(), src->second->size, dst->size);
+            }
+            invalidate_range(src->second, src->second->vir, dst->size);
+            std::memcpy(dst->vir, src->second->vir, dst->size);
+            flush_range(dst, dst->vir, dst->size);
+        }
+        auto live_mixed = layered_dec_rt.scratch.find("head_mixed");
+        if (live_mixed != layered_dec_rt.scratch.end()) {
+            if (live_mixed->second->size < dflash_rowdec_mixed_b) {
+                GGML_ABORT("axera qwen4exp: df6 rowdec live head_mixed is %zu bytes, need %zu\n",
+                           live_mixed->second->size, dflash_rowdec_mixed_b);
+            }
+            invalidate_range(live_mixed->second, live_mixed->second->vir, dflash_rowdec_mixed_b);
+            std::memcpy(dflash_rowdec_mixed->vir, live_mixed->second->vir, dflash_rowdec_mixed_b);
+            flush_range(dflash_rowdec_mixed, dflash_rowdec_mixed->vir, dflash_rowdec_mixed_b);
         }
         return;
     }
