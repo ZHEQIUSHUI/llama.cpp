@@ -40,6 +40,7 @@ static std::vector<int32_t>   g_chain_ids;
 static std::vector<float>     g_chain_logits;
 static argmax_chain_direct_fn g_chain_direct_fn = nullptr;
 static void *                 g_chain_direct_user = nullptr;
+static int                    g_chain_max = 0;
 
 }  // namespace
 
@@ -111,6 +112,16 @@ bool argmax_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in,
         user = g_chain_direct_user;
     }
     return fn ? fn(first_id, pos0, h_in, n_chain, out_ids, user) : false;
+}
+
+void argmax_chain_set_max(int n) {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    g_chain_max = n;
+}
+
+int argmax_chain_max() {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_chain_max;
 }
 
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {

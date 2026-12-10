@@ -1610,6 +1610,8 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     }
 
+    const bool seqrm_dbg = getenv("GGML_AXERA_SEQ_RM_DEBUG") != nullptr;
+
     if (llama_n_rs_seq(ctx) > 0) {
         COM_TRC("%s", "the context supports bounded partial sequence removal\n");
         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
@@ -1620,6 +1622,10 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     // (a full prefill for models like qwen4exp) just to learn that.
     if (!llama_memory_can_seq_rm_partial(mem)) {
         COM_TRC("%s", "partial sequence removal is impossible with this memory\n");
+        if (seqrm_dbg) {
+            fprintf(stderr, "qh3 seq_rm: ctx=%p n_rs_seq=%u can_partial=0 -> FULL (early)\n",
+                    (void *) ctx, llama_n_rs_seq(ctx));
+        }
         return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
     }
 
@@ -1657,6 +1663,11 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
 done:
     llama_memory_clear(mem, true);
     llama_synchronize(ctx);
+
+    if (seqrm_dbg) {
+        fprintf(stderr, "qh3 seq_rm: ctx=%p n_rs_seq=%u can_partial=1 -> type=%d\n",
+                (void *) ctx, llama_n_rs_seq(ctx), (int) res);
+    }
 
     return res;
 }

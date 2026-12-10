@@ -2194,6 +2194,11 @@ private:
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
+        if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+            fprintf(stderr, "qh3 spec types: tgt=%d dft=%d tgt_n_rs=%u dft_n_rs=%u\n",
+                    (int) ctx_tgt_seq_rm_type, (int) ctx_dft_seq_rm_type,
+                    llama_n_rs_seq(ctx_tgt), ctx_dft ? llama_n_rs_seq(ctx_dft) : 0u);
+        }
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
@@ -4732,6 +4737,12 @@ private:
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
+                    if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                        fprintf(stderr, "qh3 ckpt: slot=%d draft=%zu tgt_type=%d dft_type=%d use_dft=%d pos_max=%d\n",
+                                slot.id, draft.size(), (int) ctx_tgt_seq_rm_type, (int) ctx_dft_seq_rm_type,
+                                (int) use_ckpt_dft, ckpt.pos_max);
+                    }
+
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
 
@@ -5899,6 +5910,15 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
+                if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                    fprintf(stderr, "qh3 rollback: slot=%d prompt_n=%d drafts=%zu accepted=%zu n_rollback=%u "
+                            "tgt_type=%d dft_type=%d ckpt_pos_max=%d ckpt_n=%d draft_data=%zu\n",
+                            slot.id, slot.prompt.n_tokens(), slot.spec_draft.size(), accepted.size(), n_rollback,
+                            (int) ctx_tgt_seq_rm_type, (int) ctx_dft_seq_rm_type,
+                            slot.spec_ckpt.pos_max, (int) slot.spec_ckpt.n_tokens,
+                            slot.spec_ckpt.data_dft.size());
+                }
+
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rollback > llama_n_rs_seq(ctx_tgt));
@@ -5924,6 +5944,10 @@ private:
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
+                        if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                            fprintf(stderr, "qh3 seq_rm_apply: slot=%d path=ckpt range=[%d,-1) prompt_n=%d\n",
+                                    slot.id, ckpt.pos_max + 1, slot.prompt.n_tokens());
+                        }
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
@@ -5973,6 +5997,10 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
+            if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                fprintf(stderr, "qh3 seq_rm_apply: slot=%d path=partial range=[%d,-1) prompt_n=%d\n",
+                        slot.id, slot.prompt.tokens.pos_next(), slot.prompt.n_tokens());
+            }
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
             for (size_t i = 0; i < ids.size(); ++i) {

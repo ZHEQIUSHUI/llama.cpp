@@ -66,6 +66,8 @@ typedef struct ggml_axera_argmax {
     // direct draft chain: runs n_chain MTP steps on the adapter without a ctx_dft graph
     int  (*chain_direct_available)(void);
     int  (*chain_run_direct)(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids);
+    // qwen4exp: largest draft chain the target verify kernel can consume, i.e. ver4_rows - 1; 0 if unknown
+    int  (*chain_max_n)(void);
 } ggml_axera_argmax;
 
 #ifdef  __cplusplus

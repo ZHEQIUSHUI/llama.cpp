@@ -439,6 +439,10 @@ static int argmax_chain_run_direct_c(int32_t first_id, int32_t pos0, const float
     return axera::argmax_chain_run_direct(first_id, pos0, h_in, n_chain, out_ids) ? 1 : 0;
 }
 
+static int argmax_chain_max_n_c(void) {
+    return axera::argmax_chain_max();
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -449,6 +453,7 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .chain_take = */ argmax_chain_take_c,
     /* .chain_direct_available = */ argmax_chain_direct_available_c,
     /* .chain_run_direct = */ argmax_chain_run_direct_c,
+    /* .chain_max_n = */ argmax_chain_max_n_c,
 };
 
 uint32_t axera_n_seq_max() {

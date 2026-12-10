@@ -35,5 +35,8 @@ void argmax_chain_set_direct(argmax_chain_direct_fn fn, void * user);
 bool argmax_chain_direct_available();
 bool argmax_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in,
                              int n_chain, int32_t * out_ids);
+// largest chain the model's verify kernel can consume (rows - 1); 0 = unknown
+void argmax_chain_set_max(int n);
+int  argmax_chain_max();
 
 }  // namespace axera

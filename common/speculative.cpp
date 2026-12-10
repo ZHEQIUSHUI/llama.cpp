@@ -117,6 +117,11 @@ static bool spec_chain_run_direct(int32_t first_id, int32_t pos0, const float * 
     const ggml_axera_argmax * api = spec_axera_api();
     return api && api->chain_run_direct && api->chain_run_direct(first_id, pos0, h_in, n_chain, out_ids) != 0;
 }
+
+static int spec_chain_max_n() {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->chain_max_n ? api->chain_max_n() : 0;
+}
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
@@ -1650,6 +1655,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
+        // qwen4exp verifies one sampled token plus up to (verify_rows - 1)
+        // draft tokens.  Going past that makes the verify path fall back to a
+        // degraded per-row decode, so clamp once here and never take it.
+        const int chain_max = spec_chain_max_n();
+        if (chain_max > 0 && this->params.n_max > chain_max) {
+            SPC_WRN("draft-mtp: --spec-draft-n-max %d exceeds the %d-row verify kernel; clamping to %d\n",
+                    this->params.n_max, chain_max + 1, chain_max);
+            this->params.n_max = chain_max;
+            this->n_max = chain_max;
+        }
+
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
         obs.assign(n_seq, {});
@@ -2007,6 +2023,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool probe(llama_seq_id seq_id, llama_token id_last, llama_pos pos0, int n, llama_token * out) override {
+        const int chain_max = spec_chain_max_n();
+        if (chain_max > 0 && n > chain_max) {
+            static bool warned = false;
+            if (!warned) {
+                SPC_WRN("draft-mtp probe chain %d exceeds the verify kernel; clamping to %d\n", n, chain_max);
+                warned = true;
+            }
+            n = chain_max;
+        }
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n < 2 || n > 4 || !spec_chain_available()) {
             return false;
         }
@@ -2078,7 +2103,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (seq_id >= 0) {
                 auto &    dp      = dparams[seq_id];
-                const int n_chain = dp.n_max > 0 ? std::min<int>(params.n_max, dp.n_max) : params.n_max;
+                const int chain_max = spec_chain_max_n();
+                const int n_max_eff = chain_max > 0 ? std::min<int>(params.n_max, chain_max) : params.n_max;
+                const int n_chain = dp.n_max > 0 ? std::min<int>(n_max_eff, dp.n_max) : n_max_eff;
                 const bool direct_chain = spec_chain_direct_available();
                 if (n_chain >= (direct_chain ? 1 : 2) && n_chain <= 4 && dp.result->empty() &&
                     (direct_chain || spec_chain_available())) {

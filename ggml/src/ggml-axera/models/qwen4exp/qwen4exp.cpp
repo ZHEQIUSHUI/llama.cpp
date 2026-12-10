@@ -551,7 +551,21 @@ class qwen4exp final : public model {
     };
 
   public:
-    explicit qwen4exp(const manifest & m) : man(m) {}
+    explicit qwen4exp(const manifest & m) : man(m) {
+        // The target verifies one sampled token plus the draft chain, one row
+        // per token.  Advertise rows - 1 so the speculative layer never builds
+        // a batch that falls back to per-row decode.
+        int chain_max = 1;
+        auto it = m.kernels.find("ver_loop40");
+        if (it != m.kernels.end()) {
+            for (const io_desc & d : it->second.in) {
+                if (d.name == "res_in" && !d.shape.empty() && d.shape[0] >= 2) {
+                    chain_max = (int) d.shape[0] - 1;
+                }
+            }
+        }
+        axera::argmax_chain_set_max(chain_max);
+    }
     ~qwen4exp() override {
         axera::argmax_chain_set_direct(nullptr, nullptr);
         if (ple_pref_started) {
@@ -5457,6 +5471,17 @@ bool qwen4exp::run_mtp_chain_direct(int32_t first_id, int32_t pos0, const float 
         }
         invalidate_range(mtp_top_ids, mtp_top_ids->vir, sizeof(int32_t));
         const int32_t picked = *(const int32_t *) mtp_top_ids->vir;
+        {
+            static const bool mtp_dbg = std::getenv("GGML_AXERA_MTP_DEBUG") != nullptr;
+            if (mtp_dbg) {
+                std::fprintf(stderr, "qh3 mtp direct step=%d picked=%d cell=%lld base=%lld pos0=%d chain=%d\n",
+                             step, picked, (long long) step_cell, (long long) mtp_base_pos, pos0, n_chain);
+            }
+            if (picked < 0 || picked >= vocab) {
+                std::fprintf(stderr, "qh3 mtp direct BAD picked=%d vocab=%d step=%d cell=%lld base=%lld pos0=%d chain=%d\n",
+                             picked, vocab, step, (long long) step_cell, (long long) mtp_base_pos, pos0, n_chain);
+            }
+        }
         out_ids[step] = picked;
         if (mtp_ple_prefetch && !pref_tail.empty()) {
             pref_tail.push_back(picked);
@@ -5876,7 +5901,19 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
         }
     };
 
-    auto load_tok_bf16 = [&](int32_t tok_id) {
+    static const bool mtp_dbg = std::getenv("GGML_AXERA_MTP_DEBUG") != nullptr;
+    auto load_tok_bf16 = [&](int32_t tok_id, const char * tag) {
+        if (mtp_dbg) {
+            std::fprintf(stderr, "qh3 mtp load_tok tag=%s id=%d cell=%lld base=%lld c0=%lld ver_pending=%d ver_c0=%lld ver_rows=%d T=%d\n",
+                         tag, tok_id, (long long) mtp_cell, (long long) mtp_base_pos,
+                         (long long) c0, (int) ver_pending, (long long) ver_c0, ver_rows, T);
+        }
+        if (tok_id < 0 || tok_id >= vocab) {
+            std::fprintf(stderr, "qh3 mtp BAD tok tag=%s id=%d vocab=%d cell=%lld base=%lld c0=%lld "
+                         "ver_pending=%d ver_c0=%lld ver_rows=%d T=%d\n",
+                         tag, tok_id, vocab, (long long) mtp_cell, (long long) mtp_base_pos,
+                         (long long) c0, (int) ver_pending, (long long) ver_c0, ver_rows, T);
+        }
         GGML_ASSERT(tok_id >= 0 && tok_id < vocab);
         q8_row(tok_data + (size_t) tok_id * (size_t) tok_row_bytes, hidden, (ggml_bf16_t *) mtp_e_in->vir);
         flush_range(mtp_e_in, mtp_e_in->vir, mtp_e_b);
@@ -5911,7 +5948,7 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
             pref_tail.push_back(first_id);
             enqueue_ple_prefetch_tail(pref_tail);
         }
-        load_tok_bf16(first_id);
+        load_tok_bf16(first_id, "first");
         memcpy(mtp_h[0]->vir, hin->data, mtp_h_b);
         flush_range(mtp_h[0], mtp_h[0]->vir, mtp_h_b);
         const bool chain_hn = hn && hn->data != nullptr && (hn->flags & GGML_TENSOR_FLAG_COMPUTE);
@@ -5969,7 +6006,7 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
                 memcpy(hn_dst, mtp_h[cur_out]->vir, mtp_h_b);
             }
             if (step + 1 < chain_n) {
-                load_tok_bf16(cid[(size_t) step]);
+                load_tok_bf16(cid[(size_t) step], "chain_cid");
             }
             cur_in = cur_out;
             mtp_cell = step_cell + 1;
@@ -6018,7 +6055,7 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
         const int32_t step_pos  = pos_of_row(row_idx);
         fill_mtp_step_dyn(step_cell, step_pos);
         if (itok && itok->data) {
-            load_tok_bf16(((const int32_t *) itok->data)[row_idx]);
+            load_tok_bf16(((const int32_t *) itok->data)[row_idx], "row_itok");
         } else if (tok_embd_node && tok_embd_node->data) {
             const float * emb_f32 = (const float *) ((const uint8_t *) tok_embd_node->data + (size_t) row_idx * tok_embd_node->nb[1]);
             ggml_fp32_to_bf16_row(emb_f32, (ggml_bf16_t *) mtp_e_in->vir, hidden);
@@ -6087,6 +6124,10 @@ void qwen4exp::verify_rewind(int64_t c0) {
         };
         swap_state_bank("gdn_state", ver4_gdn_state_rows[accept]);
         swap_state_bank("gdn_conv", ver4_gdn_conv_rows[accept]);
+        // The loop kernel's bound IO vectors point at the previous state_dec
+        // buffers.  The swap above changes those pointers, so a cached bind
+        // would read stale GDN state on the next decode.
+        dec_loop_io.clear();
         auto & ple_rows = ver4_scratch.at("ple_state_rows_out");
         const size_t ple_off = (size_t) accept * ple_state_b;
         invalidate_range(ple_rows, (uint8_t *) ple_rows->vir + ple_off, ple_state_b);
