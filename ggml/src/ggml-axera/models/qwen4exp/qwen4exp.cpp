@@ -6128,6 +6128,9 @@ void qwen4exp::verify_rewind(int64_t c0) {
         // buffers.  The swap above changes those pointers, so a cached bind
         // would read stale GDN state on the next decode.
         dec_loop_io.clear();
+        // The prefill IO cache also holds state_pre bindings.  Drop it so a
+        // later prefill cannot reuse the buffers replaced by the swap.
+        prefill_io_cache.clear();
         auto & ple_rows = ver4_scratch.at("ple_state_rows_out");
         const size_t ple_off = (size_t) accept * ple_state_b;
         invalidate_range(ple_rows, (uint8_t *) ple_rows->vir + ple_off, ple_state_b);
