@@ -371,6 +371,23 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    // qwen4exp's layer-first prefill groups one MoE call across whole 256-row
+    // pages.  The manifest's 4096-row tier is the only one that covers two
+    // default 2048-row ubatches, so keep a 2048-row request from silently
+    // disabling it.  Smaller explicit values (for memory-limited runs) are
+    // left alone; prompts <= 2048 still produce the same single ubatch.
+    const char * q4e_ub_floor = getenv("GGML_AXERA_Q4E_UB_FLOOR");
+    const bool q4e_ub_floor_on = !q4e_ub_floor || !*q4e_ub_floor || atoi(q4e_ub_floor) != 0;
+    if (q4e_ub_floor_on && model.arch == LLM_ARCH_QWEN4EXP && cparams.n_batch >= 2048 && cparams.n_ubatch >= 2048) {
+        const uint32_t floor = std::min<uint32_t>(4096, cparams.n_ctx);
+        if (cparams.n_ubatch < floor) {
+            LLAMA_LOG_INFO("%s: qwen4exp prefill ubatch floor: %u -> %u (batch %u -> %u)\n",
+                    __func__, cparams.n_ubatch, floor, cparams.n_batch, std::max(cparams.n_batch, floor));
+            cparams.n_batch  = std::max(cparams.n_batch, floor);
+            cparams.n_ubatch = floor;
+        }
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);

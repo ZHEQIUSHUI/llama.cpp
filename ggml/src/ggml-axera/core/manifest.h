@@ -92,18 +92,26 @@ struct kernel {
 // are copied, the buffers must stay as they are until wait(); the host must not touch a call's buffers before then.
 class axera_npu_batch {
   public:
-    axera_npu_batch();
+    // force_async uses the Task-ID API even when GGML_AXERA_ASYNC is unset.
+    // Prefill submits a whole dependency chain, so its one wait amortizes the
+    // submission cost that made the per-call async path slower.
+    explicit axera_npu_batch(bool force_async = false);
     ~axera_npu_batch();  // waits
     axera_npu_batch(const axera_npu_batch &)             = delete;
     axera_npu_batch & operator=(const axera_npu_batch &) = delete;
     void   add(const kernel & k, std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_IO_BUFFER_T> & out,
                const char * what);
     void   wait();
+    // Wait for the n oldest calls and keep the rest in flight.  A prefill
+    // chain uses this to refill its submission window without letting the NPU
+    // drain while the host binds the next window.
+    void   wait_prefix(size_t n);
     size_t size() const;
 
   private:
     struct impl;
     impl * p;
+    static void worker_main(impl * p);
 };
 
 struct manifest {

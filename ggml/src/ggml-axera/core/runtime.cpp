@@ -61,8 +61,8 @@ void axera_thermal_guard() {
         return;
     }
     static std::mutex                                      mu;
-    static std::chrono::steady_clock::time_point           last;
-    static bool                                            hot = false;
+    static std::atomic<int64_t>                            last_ns{ 0 };
+    static std::atomic<bool>                               hot{ false };
     const auto                                             read = [] {
         int m = 0;
         for (const auto & p : sensors) {
@@ -74,25 +74,35 @@ void axera_thermal_guard() {
         }
         return m;
     };
-    std::lock_guard<std::mutex> lk(mu);
-    const auto                  now = std::chrono::steady_clock::now();
-    if (!hot && now - last < std::chrono::milliseconds(200)) {  // (a sensor read per kernel is too often)
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // A prefill submits dozens of kernels per second.  The throttled sensor read
+    // normally needs no mutex at all; keep the locked recheck for the rare tick
+    // and for the hot-pause path.
+    if (!hot.load(std::memory_order_relaxed) &&
+        now_ns - last_ns.load(std::memory_order_relaxed) < 200000000LL) {
         return;
     }
-    last  = now;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!hot.load(std::memory_order_relaxed) &&
+        now_ns - last_ns.load(std::memory_order_relaxed) < 200000000LL) {
+        return;
+    }
+    last_ns.store(now_ns, std::memory_order_relaxed);
     int t = read();
     if (t < limit) {
         return;
     }
     axera_timer tw("thermal pause");
     fprintf(stderr, "axera: NPU %d °C: pausing until %d °C (GGML_AXERA_TEMP_MAX=%d)\n", t, limit - 5, limit);
-    hot = true;
+    hot.store(true, std::memory_order_relaxed);
     while (t > limit - 5) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         t = read();
     }
-    hot  = false;
-    last = std::chrono::steady_clock::now();
+    hot.store(false, std::memory_order_relaxed);
+    last_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 }
 
 // AX_SYS / AX_ENGINE are process-wide; initialized once, never torn down while tensors may still live in CMM
