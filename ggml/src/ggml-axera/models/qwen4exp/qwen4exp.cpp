@@ -62,6 +62,10 @@
 #include <unistd.h>
 #include <vector>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace axera {
 namespace {
 
@@ -77,6 +81,76 @@ const std::set<std::string> state_names = {
     "qsa_cache", "qsa_raw", "qsa_pooled", "qsa_index_cache", "qsa_raw_tail",
     "gdn_state", "gdn_conv", "ple_state",
 };
+
+static bool dflash_env_on(const char * name, bool fallback) {
+    const char * e = std::getenv(name);
+    if (!e || !*e) {
+        return fallback;
+    }
+    return std::atoi(e) != 0;
+}
+
+// Keep the exact scalar accumulation order available for token-identity checks;
+// the NEON path is the default fast path for the selector projection.
+static float dflash_dot_f32(const float * a, const float * b, int n, bool neon) {
+#if defined(__aarch64__)
+    if (neon) {
+        float32x4_t s0 = vdupq_n_f32(0.0f);
+        float32x4_t s1 = vdupq_n_f32(0.0f);
+        float32x4_t s2 = vdupq_n_f32(0.0f);
+        float32x4_t s3 = vdupq_n_f32(0.0f);
+        int i = 0;
+        for (; i + 15 < n; i += 16) {
+            s0 = vfmaq_f32(s0, vld1q_f32(a + i +  0), vld1q_f32(b + i +  0));
+            s1 = vfmaq_f32(s1, vld1q_f32(a + i +  4), vld1q_f32(b + i +  4));
+            s2 = vfmaq_f32(s2, vld1q_f32(a + i +  8), vld1q_f32(b + i +  8));
+            s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+        }
+        float32x4_t s = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+        float sum = vaddvq_f32(s);
+        for (; i < n; ++i) {
+            sum += a[i] * b[i];
+        }
+        return sum;
+    }
+#else
+    GGML_UNUSED(neon);
+#endif
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+// One sequential pass over a logits row keeping the best 16 (descending).
+// partial_sort reads the row through random indices and is the dominant cost
+// of the old host selector.  This version touches each logit once.
+static void dflash_top16_scan(const float * row, int n, int32_t * ids, float * vals) {
+    int count = 0;
+    for (int c = 0; c < n; ++c) {
+        const float v = row[c];
+        if (count < 16) {
+            int pos = count++;
+            while (pos > 0 && v > vals[pos - 1]) {
+                vals[pos] = vals[pos - 1];
+                ids[pos] = ids[pos - 1];
+                --pos;
+            }
+            vals[pos] = v;
+            ids[pos] = c;
+        } else if (v > vals[15]) {
+            int pos = 15;
+            while (pos > 0 && v > vals[pos - 1]) {
+                vals[pos] = vals[pos - 1];
+                ids[pos] = ids[pos - 1];
+                --pos;
+            }
+            vals[pos] = v;
+            ids[pos] = c;
+        }
+    }
+}
 
 struct q4e_state_header {
     char     magic[8];
@@ -774,6 +848,8 @@ class qwen4exp final : public model {
     dflash_rt                          dflash_query_rt;
     dflash_rt                          dflash_ctx_rt;
     dflash_rt                          dflash_head_rt;
+    dflash_rt                          dflash_query_head_rt;
+    dflash_rt                          dflash_selector_rt;
     axera_cmm                          dflash_dk;
     axera_cmm                          dflash_dv;
     axera_cmm                          dflash_ctx_len_buf;
@@ -785,12 +861,16 @@ class qwen4exp final : public model {
     axera_cmm                          dflash_h7;
     axera_cmm                          dflash_logits;
     axera_cmm                          dflash_x;
+    axera_cmm                          dflash_first_id_buf;
+    axera_cmm                          dflash_sel_out_ids;
     size_t                             dflash_taps_b = 0;
     size_t                             dflash_h7_b = 0;
     size_t                             dflash_logits_b = 0;
     size_t                             dflash_dk_b = 0;
     int                                dflash_ctx_len = 0;
     int                                dflash_ctx_slots = 2048;
+    bool                               dflash_has_query_head = false;
+    bool                               dflash_has_selector = false;
     std::vector<int32_t>               dflash_ctx_pos;
     std::vector<float>                 dflash_rope_cos;
     std::vector<float>                 dflash_rope_sin;
@@ -800,7 +880,6 @@ class qwen4exp final : public model {
     // the host side of the draft step.
     std::vector<float>                 dflash_sel_proj;
     std::vector<float>                 dflash_h7f;
-    std::vector<int>                   dflash_top;
 
     struct ple_pref_range {
         size_t off;
@@ -5352,11 +5431,22 @@ void qwen4exp::init_dflash() {
                     GGML_ABORT("axera qwen4exp: DFlash2 h7 size mismatch\n");
                 }
                 b = axera_io(dflash_h7, nbytes);
+            } else if (name == "logits") {
+                // Standalone NPU selector: consume the head7 output buffer.
+                if (!dflash_logits || dflash_logits_b != nbytes) {
+                    GGML_ABORT("axera qwen4exp: DFlash2 selector logits buffer mismatch\n");
+                }
+                b = axera_io(dflash_logits, nbytes);
             } else if (name == "ctx_len") {
                 if (!dflash_ctx_len_buf) {
                     dflash_ctx_len_buf = axera_cmm_alloc_raw(nbytes);
                 }
                 b = axera_io(dflash_ctx_len_buf, nbytes);
+            } else if (name == "first_id") {
+                if (!dflash_first_id_buf) {
+                    dflash_first_id_buf = axera_cmm_alloc_raw(nbytes);
+                }
+                b = axera_io(dflash_first_id_buf, nbytes);
             } else if (name == "new_taps") {
                 if (!dflash_new_taps) {
                     dflash_taps_b = nbytes;
@@ -5400,6 +5490,11 @@ void qwen4exp::init_dflash() {
                 dflash_logits_b = nbytes;
                 dflash_logits = axera_cmm_alloc_raw(nbytes);
                 b = axera_io(dflash_logits, nbytes);
+            } else if (name == "out_ids") {
+                if (!dflash_sel_out_ids) {
+                    dflash_sel_out_ids = axera_cmm_alloc_raw(nbytes);
+                }
+                b = axera_io(dflash_sel_out_ids, nbytes);
             } else {
                 b = dyn(name, nbytes);
             }
@@ -5408,9 +5503,40 @@ void qwen4exp::init_dflash() {
         }
     };
 
+    auto manifest_file = [&](const char * role, const char * fallback) -> std::string {
+        if (j.contains("kernels") && j["kernels"].contains(role) &&
+            j["kernels"][role].contains("file")) {
+            return j["kernels"][role]["file"].get<std::string>();
+        }
+        return fallback;
+    };
+    // Optional single-launch draft path.  query_head_selector emits only the
+    // seven final ids (plus optional debug tensors), so the host never touches
+    // h7 or the 7x248320 logits buffer.
+    const std::string qhs_file = manifest_file("query_head_selector", "");
+    const std::string sel_file = manifest_file("selector", "");
+    // Keep both fused and NPU-selector paths runtime-switchable so one board
+    // package can A/B the old host path against the new one on identical input.
+    const bool allow_fused = dflash_env_on("GGML_AXERA_DFLASH_FUSED", true);
+    const bool allow_sel = dflash_env_on("GGML_AXERA_DFLASH_SELECTOR", true);
+    const bool have_qhs = allow_fused && allow_sel &&
+        !qhs_file.empty() && dflash_file_exists(dflash_dir + "/" + qhs_file);
+    const bool have_sel = allow_sel &&
+        !sel_file.empty() && dflash_file_exists(dflash_dir + "/" + sel_file);
+
     load_rt(dflash_ctx_rt, "dflash_ctx", "dflash_ctx_project.axmodel");
-    load_rt(dflash_query_rt, "dflash_query", "dflash_query.axmodel");
-    load_rt(dflash_head_rt, "dflash_head", "dflash_head7_256k.axmodel");
+    if (have_qhs) {
+        load_rt(dflash_query_head_rt, "dflash_query_head_selector", qhs_file.c_str());
+        dflash_has_query_head = true;
+        dflash_has_selector = true;
+    } else {
+        load_rt(dflash_query_rt, "dflash_query", "dflash_query.axmodel");
+        load_rt(dflash_head_rt, "dflash_head", "dflash_head7_256k.axmodel");
+        if (have_sel) {
+            load_rt(dflash_selector_rt, "dflash_selector", sel_file.c_str());
+            dflash_has_selector = true;
+        }
+    }
 
     // The compiled query kernel declares dk/dv as [5, KV_SLOTS, 2, 128]
     // (KV_SLOTS = 2048 for the df1/df2 package), so the per-layer stride must
@@ -5625,12 +5751,14 @@ bool qwen4exp::dflash_append_direct(const float * taps, const int32_t * position
         invalidate_range(dflash_vout, dflash_vout->vir, dflash_vout->size);
 
         int need = dflash_ctx_len + m;
+        bool shifted = false;
         if (need > ctx_slots) {
             const int drop = need - ctx_slots;
             const size_t row_b = 2 * 128 * sizeof(ggml_bf16_t);
             const size_t layer_b = (size_t) ctx_slots * row_b;
             const int remain = dflash_ctx_len - drop;
             if (remain > 0) {
+                shifted = true;
                 for (int layer = 0; layer < 5; ++layer) {
                     uint8_t * dk = (uint8_t *) dflash_dk->vir + (size_t) layer * layer_b;
                     uint8_t * dv = (uint8_t *) dflash_dv->vir + (size_t) layer * layer_b;
@@ -5642,6 +5770,7 @@ bool qwen4exp::dflash_append_direct(const float * taps, const int32_t * position
             }
             dflash_ctx_len = std::max(0, remain);
         }
+        const int append_pos = dflash_ctx_len;
         const size_t row_b = 2 * 128 * sizeof(ggml_bf16_t);
         const size_t layer_b = (size_t) ctx_slots * row_b;
         for (int layer = 0; layer < 5; ++layer) {
@@ -5656,8 +5785,16 @@ bool qwen4exp::dflash_append_direct(const float * taps, const int32_t * position
             dflash_ctx_pos[(size_t) (dflash_ctx_len + r)] = positions[base + r];
         }
         dflash_ctx_len += m;
-        flush_range(dflash_dk, dflash_dk->vir, dflash_dk->size);
-        flush_range(dflash_dv, dflash_dv->vir, dflash_dv->size);
+        // Only publish the rows that changed this call.  A ring shift moves
+        // every live row, so that (rare) case still flushes the live span.
+        const int flush_beg = shifted ? 0 : append_pos;
+        const int flush_end = dflash_ctx_len;
+        for (int layer = 0; layer < 5; ++layer) {
+            const size_t off = (size_t) layer * layer_b + (size_t) flush_beg * row_b;
+            const size_t len = (size_t) (flush_end - flush_beg) * row_b;
+            flush_range(dflash_dk, (uint8_t *) dflash_dk->vir + off, len);
+            flush_range(dflash_dv, (uint8_t *) dflash_dv->vir + off, len);
+        }
     }
     return true;
 }
@@ -5692,15 +5829,42 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
     flush_range(dflash_sin, dflash_sin->vir, 8 * 128 * sizeof(ggml_bf16_t));
     *(int32_t *) dflash_ctx_len_buf->vir = dflash_ctx_len;
     flush_range(dflash_ctx_len_buf, dflash_ctx_len_buf->vir, sizeof(int32_t));
+    // Only the fused/NPU-selector kernels declare a first_id input; the
+    // host-selector fallback (FUSED=0 SELECTOR=0) has no such buffer.
+    if (dflash_first_id_buf) {
+        *(int32_t *) dflash_first_id_buf->vir = first_id;
+        flush_range(dflash_first_id_buf, dflash_first_id_buf->vir, sizeof(int32_t));
+    }
+    static int dbg_draft_n = 0;
 
-    {
+    if (dflash_has_query_head) {
+        axera_timer tqh("qwen4exp dflash_query_head");
+        dflash_query_head_rt.k->run(
+            dflash_query_head_rt.in, dflash_query_head_rt.out,
+            "qwen4exp dflash query_head_selector");
+        invalidate_range(dflash_sel_out_ids, dflash_sel_out_ids->vir,
+                         dflash_sel_out_ids->size);
+        const int32_t * ids = (const int32_t *) dflash_sel_out_ids->vir;
+        for (int r = 0; r < n; ++r) {
+            out_ids[r] = ids[r];
+        }
+        if (getenv("GGML_AXERA_DFLASH_DEBUG") && dbg_draft_n < 8) {
+            ++dbg_draft_n;
+            fprintf(stderr, "DFLASHDBG draft pos0=%d first=%d ctx_len=%d ids=", pos0, first_id, dflash_ctx_len);
+            for (int r = 0; r < n; ++r) {
+                fprintf(stderr, "%d%s", out_ids[r], r + 1 == n ? "" : ",");
+            }
+            fprintf(stderr, "\n");
+            fflush(stderr);
+        }
+        return true;
+    } else {
         axera_timer tq("qwen4exp dflash_query");
         dflash_query_rt.k->run(dflash_query_rt.in, dflash_query_rt.out, "qwen4exp dflash query");
+        invalidate_range(dflash_h7, dflash_h7->vir, dflash_h7->size);
     }
-    invalidate_range(dflash_h7, dflash_h7->vir, dflash_h7->size);
-    static int dbg_draft_n = 0;
     const bool dbg = getenv("GGML_AXERA_DFLASH_DEBUG") && dbg_draft_n < 3;
-    if (dbg) {
+    if (dbg && dflash_h7) {
         std::vector<float> hf((size_t) 7 * hidden);
         ggml_bf16_to_fp32_row((const ggml_bf16_t *) dflash_h7->vir, hf.data(), (int64_t) 7 * hidden);
         double hn = 0.0;
@@ -5724,23 +5888,36 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
     {
         axera_timer th("qwen4exp dflash_head7");
         dflash_head_rt.k->run(dflash_head_rt.in, dflash_head_rt.out, "qwen4exp dflash head");
+        invalidate_range(dflash_logits, dflash_logits->vir, dflash_logits->size);
     }
-    invalidate_range(dflash_logits, dflash_logits->vir, dflash_logits->size);
 
+    if (dflash_has_selector) {
+        axera_timer tsel("qwen4exp dflash_selector");
+        dflash_selector_rt.k->run(
+            dflash_selector_rt.in, dflash_selector_rt.out,
+            "qwen4exp dflash selector");
+        invalidate_range(dflash_sel_out_ids, dflash_sel_out_ids->vir,
+                         dflash_sel_out_ids->size);
+        const int32_t * ids = (const int32_t *) dflash_sel_out_ids->vir;
+        for (int r = 0; r < n; ++r) {
+            out_ids[r] = ids[r];
+        }
+    } else {
     const float * logits = (const float *) dflash_logits->vir;
     const ggml_bf16_t * h7 = (const ggml_bf16_t *) dflash_h7->vir;
-    const axera_cmm & w_proj = dflash_weights.at("selector_proj");
     const axera_cmm & w_prev = dflash_weights.at("selector_prev");
     const axera_cmm & w_next = dflash_weights.at("selector_next");
     int32_t predecessor = first_id;
-    std::vector<float> gate(256);
+    std::vector<float> gate((size_t) 7 * 256);
     std::vector<float> cond(256);
     std::vector<float> nrowf(256);
     dflash_h7f.resize((size_t) 7 * hidden);
-    ggml_bf16_to_fp32_row(h7, dflash_h7f.data(), (int64_t) 7 * hidden);
-    if (dflash_top.size() != (size_t) vocab) {
-        dflash_top.resize((size_t) vocab);
+    {
+        axera_timer th7("qwen4exp dflash_sel_h7conv");
+        ggml_bf16_to_fp32_row(h7, dflash_h7f.data(), (int64_t) 7 * hidden);
     }
+    const bool sel_old  = dflash_env_on("GGML_AXERA_DFLASH_SEL_OLD", false);
+    const bool sel_neon = dflash_env_on("GGML_AXERA_DFLASH_SEL_NEON", true);
     axera_timer tsel("qwen4exp dflash_selector");
     if (dbg) {
         const float * lr0 = logits;
@@ -5758,44 +5935,71 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
                 best_id, best_v, lsum / (double) vocab, lmin, lmax, lr0[8]);
         fflush(stderr);
     }
-    for (int row = 0; row < 7 && row < n; ++row) {
-        const float * lr = logits + (size_t) row * vocab;
-        std::iota(dflash_top.begin(), dflash_top.end(), 0);
-        std::partial_sort(dflash_top.begin(), dflash_top.begin() + 16, dflash_top.end(), [&](int a, int b) {
-            return lr[a] > lr[b];
+    const int sel_rows = std::min(7, n);
+    int32_t top_ids[7][16];
+    float   top_vals[7][16];
+    {
+        axera_timer ttop("qwen4exp dflash_sel_top16");
+        axera_host_pool().run(sel_rows, [&](int64_t row) {
+            const float * lr = logits + (size_t) row * vocab;
+            if (sel_old) {
+                std::vector<int> idx((size_t) vocab);
+                std::iota(idx.begin(), idx.end(), 0);
+                std::partial_sort(idx.begin(), idx.begin() + 16, idx.end(), [&](int a, int b) {
+                    return lr[a] > lr[b];
+                });
+                for (int k = 0; k < 16; ++k) {
+                    top_ids[row][k] = idx[(size_t) k];
+                    top_vals[row][k] = lr[idx[(size_t) k]];
+                }
+            } else {
+                dflash_top16_scan(lr, vocab, top_ids[row], top_vals[row]);
+            }
         });
-        const float * hr = dflash_h7f.data() + (size_t) row * hidden;
-        for (int r = 0; r < 256; ++r) {
-            const float * wr = dflash_sel_proj.data() + (size_t) r * hidden;
-            float acc = 0.0f;
-            for (int c = 0; c < hidden; ++c) {
-                acc += wr[c] * hr[c];
+    }
+    {
+        axera_timer tgate("qwen4exp dflash_sel_gate");
+        axera_host_pool().run(sel_rows, [&](int64_t row) {
+            const float * hr = dflash_h7f.data() + (size_t) row * hidden;
+            float * gout = gate.data() + (size_t) row * 256;
+            for (int r = 0; r < 256; ++r) {
+                const float * wr = dflash_sel_proj.data() + (size_t) r * hidden;
+                gout[r] = dflash_dot_f32(wr, hr, hidden, sel_neon);
             }
-            gate[(size_t) r] = acc;
-        }
+        });
+    }
+    for (int row = 0; row < sel_rows; ++row) {
         const ggml_bf16_t * prow = (const ggml_bf16_t *) w_prev->vir + (size_t) predecessor * 256;
-        for (int c = 0; c < 256; ++c) {
-            cond[(size_t) c] = ggml_bf16_to_fp32(prow[c]) * gate[(size_t) c];
-        }
-        int best = dflash_top[0];
-        float best_score = -INFINITY;
-        for (int k = 0; k < 16; ++k) {
-            const int cand = dflash_top[(size_t) k];
-            const ggml_bf16_t * nrow = (const ggml_bf16_t *) w_next->vir + (size_t) cand * 256;
-            ggml_bf16_to_fp32_row(nrow, nrowf.data(), 256);
-            float score = lr[cand];
+        const float * grow = gate.data() + (size_t) row * 256;
+        {
+            axera_timer tcond("qwen4exp dflash_sel_cond");
             for (int c = 0; c < 256; ++c) {
-                score += nrowf[(size_t) c] * cond[(size_t) c];
+                cond[(size_t) c] = ggml_bf16_to_fp32(prow[c]) * grow[c];
             }
-            if (score > best_score) {
-                best_score = score;
-                best = cand;
+        }
+        int best = top_ids[row][0];
+        {
+            axera_timer tcand("qwen4exp dflash_sel_cand");
+            float best_score = -INFINITY;
+            for (int k = 0; k < 16; ++k) {
+                const int cand = top_ids[row][k];
+                const ggml_bf16_t * nrow = (const ggml_bf16_t *) w_next->vir + (size_t) cand * 256;
+                ggml_bf16_to_fp32_row(nrow, nrowf.data(), 256);
+                float score = top_vals[row][k];
+                for (int c = 0; c < 256; ++c) {
+                    score += nrowf[(size_t) c] * cond[(size_t) c];
+                }
+                if (score > best_score) {
+                    best_score = score;
+                    best = cand;
+                }
             }
         }
         out_ids[row] = best;
         predecessor = best;
     }
     tsel.stop();
+    }
     if (getenv("GGML_AXERA_DFLASH_DEBUG") && dbg_draft_n < 8) {
         ++dbg_draft_n;
         fprintf(stderr, "DFLASHDBG draft pos0=%d first=%d ctx_len=%d ids=", pos0, first_id, dflash_ctx_len);
