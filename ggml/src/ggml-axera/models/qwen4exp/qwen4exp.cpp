@@ -681,6 +681,22 @@ class qwen4exp final : public model {
     const kernel *                     ver4_loop_k = nullptr;
     const kernel *                     ver4_head_k = nullptr;
 
+    // df6 quality diagnostic: run the real single-row decode chain from the
+    // committed state of each verify round and compare every row's argmax.
+    // All buffers are private so the diagnostic never perturbs the live state.
+    bool                               dflash_decode_round = false;
+    bool                               dflash_rowdec_ready = false;
+    bool                               dflash_rowdec_unavailable = false;
+    std::map<std::string, axera_cmm>   dflash_rowdec_state;
+    std::map<std::string, axera_cmm>   dflash_rowdec_scratch;
+    axera_cmm                          dflash_rowdec_res[2];
+    axera_cmm                          dflash_rowdec_mixed;
+    axera_cmm                          dflash_rowdec_logits;
+    size_t                             dflash_rowdec_res_b = 0;
+    size_t                             dflash_rowdec_mixed_b = 0;
+    size_t                             dflash_rowdec_logits_b = 0;
+    uint64_t                           dflash_rowdec_mismatch_print = 0;
+
     bool                               has_mtp = false;
     std::map<std::string, size_t>      mtp_weight_bytes;
     std::map<std::string, axera_cmm>   mtp_weights;
@@ -987,6 +1003,8 @@ class qwen4exp final : public model {
     void run_layered_verify(int64_t c0, int src_row);
     void run_verify4_loop40(int64_t c0, int src_row, int n_valid, const int32_t * positions,
                             const int32_t * pos4, bool mrope);
+    void dflash_rowdec_compare(int64_t c0, int src_row, int n_valid, const int32_t * positions,
+                               bool snapshot_only = false);
     void reset_mtp_state();
     int64_t ensure_mtp_window(int64_t target_pos, int n_steps);
     void fill_mtp_step_dyn_fast(int64_t cell_pos, int32_t linear_pos);
@@ -4362,6 +4380,244 @@ void qwen4exp::export_ver4_taps_at(int rows, int src_base, int dst_base) {
     }
 }
 
+// df6 quality diagnostic.  It deliberately uses the released single-row
+// decode loop (and its full-logit head) as the reference, not the CPU model:
+// the acceptance question is whether the 8-row verify call preserves the
+// target model's own greedy decision at each prefix.  Called with the live
+// state still holding the committed prefix; the verify call may already have
+// mutated the live state, so the private snapshots are taken before verify.
+void qwen4exp::dflash_rowdec_compare(int64_t c0, int src_row, int n_valid, const int32_t * positions,
+                                    bool snapshot_only) {
+    const char * env = std::getenv("GGML_AXERA_DFLASH_ROWDEC");
+    if (!env || !*env || std::atoi(env) == 0 || dflash_rowdec_unavailable ||
+        !dflash_decode_round) {
+        return;
+    }
+    if (!man.has("dec_loop40") || !man.has("dec_head") || !layered_dec) {
+        dflash_rowdec_unavailable = true;
+        fprintf(stderr, "DFLASHDBG rowdec unavailable (dec_loop40/dec_head/layered_dec missing)\n");
+        return;
+    }
+    const kernel & loop = man.get("dec_loop40");
+    const kernel & head = man.get("dec_head");
+
+    if (!dflash_rowdec_ready) {
+        for (const auto & [name, bytes] : state_dec_b) {
+            dflash_rowdec_state[name] = axera_cmm_alloc_raw(bytes);
+        }
+        for (const io_desc & d : loop.desc->in) {
+            if (std::string(d.name) == "res_in" || state_names.count(d.name) ||
+                dynamic_names.count(d.name) || weights.count(d.name)) {
+                continue;
+            }
+            dflash_rowdec_scratch[d.name] = axera_cmm_alloc_raw(d.bytes);
+        }
+        dflash_rowdec_res_b = 0;
+        for (const io_desc & d : loop.desc->in) {
+            if (std::string(d.name) == "res_in") {
+                dflash_rowdec_res_b = std::max(dflash_rowdec_res_b, d.bytes);
+            }
+        }
+        if (dflash_rowdec_res_b == 0) {
+            GGML_ABORT("axera qwen4exp: df6 rowdec dec_loop40 has no res_in\n");
+        }
+        dflash_rowdec_res[0] = axera_cmm_alloc_raw(dflash_rowdec_res_b);
+        dflash_rowdec_res[1] = axera_cmm_alloc_raw(dflash_rowdec_res_b);
+        for (const io_desc & d : head.desc->in) {
+            if (std::string(d.name) == "mixed") {
+                dflash_rowdec_mixed_b = d.bytes;
+            }
+        }
+        if (dflash_rowdec_mixed_b == 0) {
+            GGML_ABORT("axera qwen4exp: df6 rowdec dec_head has no mixed input\n");
+        }
+        dflash_rowdec_mixed = axera_cmm_alloc_raw(dflash_rowdec_mixed_b);
+        dflash_rowdec_logits_b = 0;
+        for (const io_desc & d : head.desc->out) {
+            if (std::string(d.name) == "logits") {
+                dflash_rowdec_logits_b = d.bytes;
+            }
+        }
+        if (dflash_rowdec_logits_b == 0) {
+            GGML_ABORT("axera qwen4exp: df6 rowdec dec_head has no logits output\n");
+        }
+        dflash_rowdec_logits = axera_cmm_alloc_raw(dflash_rowdec_logits_b);
+        dflash_rowdec_ready = true;
+        size_t sb = 0, xb = 0;
+        for (const auto & [n, c] : dflash_rowdec_state) sb += state_dec_b.at(n);
+        for (const auto & [n, c] : dflash_rowdec_scratch) xb += loop.desc->in.at((size_t) loop.find_input(n)).bytes;
+        GGML_LOG_INFO("axera qwen4exp: df6 rowdec reference ready (state %.1f MiB, scratch %.1f MiB)\n",
+                      sb / 1048576.0, xb / 1048576.0);
+    }
+
+    if (snapshot_only) {
+        for (const auto & [name, bytes] : state_dec_b) {
+            auto src = state_dec.find(name);
+            auto dst = dflash_rowdec_state.find(name);
+            if (src == state_dec.end() || dst == dflash_rowdec_state.end()) {
+                GGML_ABORT("axera qwen4exp: df6 rowdec missing state %s\n", name.c_str());
+            }
+            invalidate_range(src->second, src->second->vir, bytes);
+            std::memcpy(dst->second->vir, src->second->vir, bytes);
+            flush_range(dst->second, dst->second->vir, bytes);
+        }
+        return;
+    }
+
+    const size_t vocab_sz = (size_t) vocab;
+    const axera_cmm & vlogc = ver4_segmented ? ver4_batch_logits : ver4_logits;
+    const axera_cmm & vidc  = ver4_segmented ? ver4_batch_top_ids : ver4_top_ids;
+    const size_t vlog_b = ver4_segmented ? ver4_batch_logits_b : ver4_logits_b;
+    if (vlog_b < (size_t) n_valid * vocab_sz * sizeof(float)) {
+        GGML_ABORT("axera qwen4exp: df6 rowdec verify logits too small\n");
+    }
+    invalidate_range(vlogc, vlogc->vir, (size_t) n_valid * vocab_sz * sizeof(float));
+    if (ver4_head_has_argmax) {
+        invalidate_range(vidc, vidc->vir, (size_t) n_valid * sizeof(int32_t));
+    }
+    const float * vlog = (const float *) vlogc->vir;
+    const int32_t * vids = ver4_head_has_argmax ? (const int32_t *) vidc->vir : nullptr;
+
+    auto top2 = [&](const float * row, int & t1, float & m1, int & t2, float & m2) {
+        t1 = t2 = -1;
+        m1 = m2 = -INFINITY;
+        for (size_t i = 0; i < vocab_sz; ++i) {
+            const float v = row[i];
+            if (v > m1) { m2 = m1; t2 = t1; m1 = v; t1 = (int) i; }
+            else if (v > m2) { m2 = v; t2 = (int) i; }
+        }
+    };
+
+    int match = 0, mismatch = 0, near = 0, near_ref = 0, near_ver = 0, swap = 0, bad = 0;
+    const size_t row_elems = (size_t) branches * (size_t) hidden;
+    GGML_ASSERT(dflash_rowdec_res_b >= row_elems * sizeof(float));
+    for (int r = 0; r < n_valid; ++r) {
+        const int32_t pos = positions ? positions[r] : (int32_t) (c0 + r);
+        fill_dynamic(false, c0 + r, 1, &pos, nullptr, false, false, src_row + r, &loop, false, 1);
+        if (dyn_dec.count("state_active")) {
+            const float active = qwen4exp_state::state_active(c0 + r);
+            std::memcpy(dyn_dec.at("state_active")->vir, &active, sizeof(active));
+            flush_range(dyn_dec.at("state_active"), dyn_dec.at("state_active")->vir, sizeof(active));
+        }
+        // Single-row decode seeds res_in with the fp32 view of the token
+        // embedding row; dec_loop40 does not derive it from dyn_dec["x"].
+        GGML_ASSERT((size_t) (src_row + r) * row_elems + row_elems <= xb.size());
+        {
+            float * seed = (float *) dflash_rowdec_res[0]->vir;
+            const ggml_bf16_t * src = xb.data() + (size_t) (src_row + r) * row_elems;
+            for (size_t j = 0; j < row_elems; ++j) {
+                seed[j] = ggml_bf16_to_fp32(src[j]);
+            }
+            flush_range(dflash_rowdec_res[0], seed, row_elems * sizeof(float));
+        }
+        std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+        in.reserve(loop.desc->in.size());
+        for (const io_desc & d : loop.desc->in) {
+            if (std::string(d.name) == "res_in") {
+                in.push_back(axera_io(dflash_rowdec_res[0], d.bytes));
+            } else if (state_names.count(d.name)) {
+                auto it = dflash_rowdec_state.find(d.name);
+                if (it == dflash_rowdec_state.end()) {
+                    GGML_ABORT("axera qwen4exp: df6 rowdec state slot %s\n", d.name.c_str());
+                }
+                in.push_back(axera_io(it->second, d.bytes));
+            } else if (dynamic_names.count(d.name)) {
+                in.push_back(axera_io(dyn_dec.at(d.name), d.bytes));
+            } else if (weights.count(d.name)) {
+                in.push_back(axera_io(weights.at(d.name), d.bytes));
+            } else {
+                auto it = dflash_rowdec_scratch.find(d.name);
+                if (it == dflash_rowdec_scratch.end()) {
+                    GGML_ABORT("axera qwen4exp: df6 rowdec scratch slot %s\n", d.name.c_str());
+                }
+                in.push_back(axera_io(it->second, d.bytes));
+            }
+        }
+        for (const io_desc & d : loop.desc->out) {
+            if (std::string(d.name) != "res_out") {
+                GGML_ABORT("axera qwen4exp: df6 rowdec dec_loop40 unexpected out %s\n", d.name.c_str());
+            }
+            out.push_back(axera_io(dflash_rowdec_res[1], d.bytes));
+        }
+        {
+            axera_timer t("qwen4exp rowdec_loop");
+            loop.run(in, out, "qwen4exp rowdec_loop");
+        }
+
+        std::vector<AX_ENGINE_IO_BUFFER_T> hin, hout;
+        hin.reserve(head.desc->in.size());
+        for (const io_desc & d : head.desc->in) {
+            if (std::string(d.name) == "res_in") {
+                hin.push_back(axera_io(dflash_rowdec_res[1], d.bytes));
+            } else if (std::string(d.name) == "mixed") {
+                hin.push_back(axera_io(dflash_rowdec_mixed, d.bytes));
+            } else if (state_names.count(d.name)) {
+                hin.push_back(axera_io(dflash_rowdec_state.at(d.name), d.bytes));
+            } else if (dynamic_names.count(d.name)) {
+                hin.push_back(axera_io(dyn_dec.at(d.name), d.bytes));
+            } else if (weights.count(d.name)) {
+                hin.push_back(axera_io(weights.at(d.name), d.bytes));
+            } else {
+                auto it = dflash_rowdec_scratch.find(d.name);
+                if (it == dflash_rowdec_scratch.end()) {
+                    GGML_ABORT("axera qwen4exp: df6 rowdec head scratch %s\n", d.name.c_str());
+                }
+                hin.push_back(axera_io(it->second, d.bytes));
+            }
+        }
+        for (const io_desc & d : head.desc->out) {
+            if (std::string(d.name) != "logits") {
+                GGML_ABORT("axera qwen4exp: df6 rowdec dec_head unexpected out %s\n", d.name.c_str());
+            }
+            hout.push_back(axera_io(dflash_rowdec_logits, d.bytes));
+        }
+        {
+            axera_timer t("qwen4exp rowdec_head");
+            head.run(hin, hout, "qwen4exp rowdec_head");
+        }
+        invalidate_range(dflash_rowdec_logits, dflash_rowdec_logits->vir, vocab_sz * sizeof(float));
+        const float * dlog = (const float *) dflash_rowdec_logits->vir;
+        const float * vrow = vlog + (size_t) r * vocab_sz;
+        int dt1, dt2, vt1, vt2;
+        float dm1, dm2, vm1, vm2;
+        top2(dlog, dt1, dm1, dt2, dm2);
+        top2(vrow, vt1, vm1, vt2, vm2);
+        if (vids && vids[r] >= 0 && vids[r] < vocab) {
+            vt1 = vids[r];
+            vm1 = vrow[vt1];
+        }
+        if (!std::isfinite(dm1) || !std::isfinite(dm2) || !std::isfinite(vm1) || !std::isfinite(vm2)) {
+            ++bad;
+        }
+        if (dt1 == vt1) {
+            ++match;
+        } else {
+            ++mismatch;
+            const bool sw = (dt1 == vt2 || vt1 == dt2);
+            const bool nr = dm1 - dm2 < 0.5f;
+            const bool nv = vm1 - vm2 < 0.5f;
+            const bool nt = nr || nv;
+            if (sw) ++swap;
+            if (nt) ++near;
+            if (nr) ++near_ref;
+            if (nv) ++near_ver;
+            if (dflash_rowdec_mismatch_print < 64) {
+                ++dflash_rowdec_mismatch_print;
+                fprintf(stderr,
+                        "DFLASHDBG rowdec_mis cell=%lld row=%d ref=%d:%.6f ref2=%d:%.6f refm=%.6f "
+                        "ver=%d:%.6f ver2=%d:%.6f verm=%.6f near=%d swap=%d\n",
+                        (long long) (c0 + r), r, dt1, dm1, dt2, dm2, dm1 - dm2,
+                        vt1, vm1, vt2, vm2, vm1 - vm2, (int) nt, (int) sw);
+            }
+        }
+    }
+    fprintf(stderr,
+            "DFLASHDBG rowdec c0=%lld rows=%d match=%d mismatch=%d near_ties=%d swap=%d bad=%d "
+            "near_ref=%d near_ver=%d\n",
+            (long long) c0, n_valid, match, mismatch, near, swap, bad, near_ref, near_ver);
+    fflush(stderr);
+}
+
 void qwen4exp::init_ver4_loop40(const kernel * loop_override, const kernel * head_override) {
     const kernel & loop = loop_override ? *loop_override : man.get("ver_loop40");
     const kernel & head = head_override ? *head_override : man.get("ver_head");
@@ -4398,6 +4654,20 @@ void qwen4exp::init_ver4_loop40(const kernel * loop_override, const kernel * hea
         ver4_segmented  = ver4_batch_rows > ver4_rows;
     }
     GGML_ASSERT(ver4_batch_rows >= ver4_rows && ver4_batch_rows <= 8);
+    // df6: the DFlash2 closed loop is validated with one 8-row verify call.
+    // A 3-row kernel + segment chaining remains available for compatibility,
+    // but a package that declares itself single-call must never silently fall
+    // back to 3+3+2 (the very path that pays the inter-segment state copies).
+    if (dflash_active) {
+        const char * single_env = std::getenv("GGML_AXERA_DFLASH_REQUIRE_SINGLE");
+        const bool require_single = single_env && *single_env && std::atoi(single_env) != 0;
+        if (require_single && ver4_segmented) {
+            GGML_ABORT("axera qwen4exp: GGML_AXERA_DFLASH_REQUIRE_SINGLE=1 but the loaded "
+                       "verify kernel has %d rows and the requested batch is %d; stage the "
+                       "single-call 8-row verify8 loop/head package\n",
+                       ver4_rows, ver4_batch_rows);
+        }
+    }
     const int row_banks = std::min<int>(ver4_batch_rows + (ver4_segmented ? ver4_rows : 0), 16);
     for (int row_idx = 0; row_idx < row_banks; ++row_idx) {
         ver4_gdn_state_rows[row_idx] = axera_cmm_alloc(gdn_state_full_b);
@@ -4569,9 +4839,10 @@ void qwen4exp::init_ver4_loop40(const kernel * loop_override, const kernel * hea
         }
     }
     const double snap_mib = (double) row_banks * (double) (gdn_state_full_b + gdn_conv_full_b) / 1048576.0;
-    GGML_LOG_INFO("axera qwen4exp: fused ver_loop40 ready (rows=%d, batch_rows=%d, segmented=%d, "
-                  "row_banks=%.1f MiB, scratch=%.2f MiB)\n",
-                  ver4_rows, ver4_batch_rows, (int) ver4_segmented, snap_mib, scratch_total / 1048576.0);
+    GGML_LOG_INFO("axera qwen4exp: fused ver_loop40 ready (rows=%d, batch_rows=%d, "
+                  "mode=%s, row_banks=%.1f MiB, scratch=%.2f MiB)\n",
+                  ver4_rows, ver4_batch_rows, ver4_segmented ? "segmented" : "single-call",
+                  snap_mib, scratch_total / 1048576.0);
 }
 
 void qwen4exp::load_mtp_weights() {
@@ -5352,6 +5623,7 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
     if (!out_ids || n < 1 || n > 7 || first_id < 0 || first_id >= vocab || pos0 < 0) {
         return false;
     }
+    dflash_decode_round = true;
     dflash_trim(pos0);
 
     ggml_bf16_t * x = (ggml_bf16_t *) dflash_x->vir;
@@ -5855,7 +6127,7 @@ void qwen4exp::run_verify4_segment(int64_t c0_seg, int src_row, int nseg, int ba
         ver4_loop_k->run(ver4_loop_in, ver4_loop_out, "qwen4exp ver_loop40");
     }
     {
-        axera_timer thead("qwen4exp ver_head");
+        axera_timer thead(dflash_decode_round ? "qwen4exp ver_head_dec" : "qwen4exp ver_head");
         ver4_head_k->run(ver4_head_in, ver4_head_out, "qwen4exp ver_head");
     }
 
@@ -5901,6 +6173,7 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
             ver4_loop_in[(size_t) ver4_slot_qsa_raw_tail].phyAddr = ver4_qsa_tail_chain->phy;
             ver4_loop_in[(size_t) ver4_slot_qsa_raw_tail].pVirAddr = ver4_qsa_tail_chain->vir;
         }
+        dflash_rowdec_compare(c0, src_row, 0, nullptr, true);
         for (int base = 0; base < n_valid; base += ver4_rows) {
             const int nseg = std::min(ver4_rows, n_valid - base);
             if (base > 0) {
@@ -5908,6 +6181,7 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
             }
             run_verify4_segment(c0 + base, src_row + base, nseg, base, positions + base, mrope);
         }
+        dflash_rowdec_compare(c0, src_row, n_valid, positions);
         ver_c0 = c0;
         ver_rows = n_valid;
         ver_pending = true;
@@ -5975,8 +6249,9 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
                 axera_io(it->second, (size_t) ver4_rows * ver4_tail_row_b);
         }
     }
+    dflash_rowdec_compare(c0, src_row, 0, nullptr, true);
     {
-        axera_timer tloop("qwen4exp ver_loop40");
+        axera_timer tloop(dflash_decode_round ? "qwen4exp ver_loop40_dec" : "qwen4exp ver_loop40");
         ver4_loop_k->run(ver4_loop_in, ver4_loop_out, "qwen4exp ver_loop40");
     }
     {
@@ -5986,7 +6261,12 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
 
     // Single-call mode also exports its taps here so compute() is identical
     // for both paths; export_ver4_taps() is a no-op outside DFlash.
-    export_ver4_taps(n_valid);
+    {
+        axera_timer ttap(dflash_decode_round ? "qwen4exp host_export_ver4_taps_dec"
+                                             : "qwen4exp host_export_ver4_taps");
+        export_ver4_taps(n_valid);
+    }
+    dflash_rowdec_compare(c0, src_row, n_valid, positions);
 
     ver_c0 = c0;
     ver_rows = n_valid;
@@ -6536,6 +6816,8 @@ void qwen4exp::verify_rewind(int64_t c0) {
                    (long long) c0, (long long) ver_c0, ver_rows, ver_rows);
     }
     if (ver_fused_mode) {
+        axera_timer trewind(dflash_decode_round ? "qwen4exp host_verify_rewind_dec"
+                                                : "qwen4exp host_verify_rewind");
         auto swap_state_bank = [&](const char * name, axera_cmm & row_bank) {
             if (state_shared) {
                 std::swap(state_pre.at(name), row_bank);
@@ -6572,6 +6854,7 @@ void qwen4exp::verify_rewind(int64_t c0) {
         cell = c0;
         ver_pending = false;
         ver_fused_mode = false;
+        dflash_decode_round = false;
         GGML_LOG_DEBUG("axera qwen4exp: fused verify4 rewind round %lld+%d -> cell %lld (accept %d)\n",
                        (long long) ver_c0, ver_rows, (long long) c0, accept);
         return;
@@ -6608,6 +6891,7 @@ void qwen4exp::verify_rewind(int64_t c0) {
     pos_hist.resize((size_t) c0 * 4);
     cell = c0;
     ver_pending = false;
+    dflash_decode_round = false;
     GGML_LOG_DEBUG("axera qwen4exp: verify rewind round %lld+%d -> cell %lld (accept %d)\n",
                    (long long) ver_c0, ver_rows, (long long) c0, accept);
 }
@@ -7026,7 +7310,8 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_
 void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * positions,
                             const int32_t * pos4, bool mrope, bool prefill_call, int64_t src_row,
                             const kernel * only, bool verify, int valid, int prefill_page) {
-    axera_timer timer("qwen4exp host_fill_dynamic");
+    axera_timer timer(verify && dflash_decode_round ? "qwen4exp host_fill_dynamic_dec"
+                                                    : "qwen4exp host_fill_dynamic");
     auto & dc = verify ? dyn_ver : (is_pre ? (prefill_page >= 0 ? dyn_pre_pages.at((size_t) prefill_page) : dyn_pre)
                                            : dyn_dec);
     auto & db = verify ? dyn_ver_b : (is_pre ? dyn_pre_b : dyn_dec_b);
@@ -7210,7 +7495,7 @@ static void logits_probe(int64_t cell, const float * s, int vocab) {
 }
 
 void qwen4exp::publish(const axera_cmm & out, int src_row, ggml_tensor * logits, int graph_row, int64_t cell) {
-    axera_timer timer("qwen4exp host_publish");
+    axera_timer timer(dflash_decode_round ? "qwen4exp host_publish_dec" : "qwen4exp host_publish");
     const float * s = (const float *) out->vir + (size_t) src_row * vocab;
     invalidate_range(out, (void *) s, (size_t) vocab * sizeof(float));
     float * d = (float *) ((char *) logits->data + (size_t) graph_row * logits->nb[1]);
@@ -7250,7 +7535,7 @@ void qwen4exp::publish_many(const axera_cmm & out, const int * src_rows, const i
     if (n <= 0) {
         return;
     }
-    axera_timer timer("qwen4exp host_publish");
+    axera_timer timer(dflash_decode_round ? "qwen4exp host_publish_dec" : "qwen4exp host_publish");
     const size_t row_b = (size_t) vocab * sizeof(float);
     const uint8_t * base = (const uint8_t *) out->vir;
 
@@ -7721,7 +8006,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             copy_prefill_to_decode(true);
         }
         state_owner = state_side::decode;
-        axera_timer tv4("qwen4exp verify4_fused");
+        axera_timer tv4(dflash_decode_round ? "qwen4exp verify4_fused_dec" : "qwen4exp verify4_fused");
         run_verify4_loop40(c0, 0, T, lin.data(), nullptr, false);
         tv4.stop();
         static int dbg_verify_n = 0;
@@ -7767,7 +8052,8 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 }
             }
             if (dst_seq) {
-                axera_timer pub_t("qwen4exp host_publish_argmax");
+                axera_timer pub_t(dflash_decode_round ? "qwen4exp host_publish_argmax_dec"
+                                                      : "qwen4exp host_publish_argmax");
                 invalidate_range(src_top_ids, src_top_ids->vir, ver4_segmented ? ver4_batch_top_ids_b : ver4_top_ids_b);
                 invalidate_range(src_top_vals, src_top_vals->vir, ver4_segmented ? ver4_batch_top_vals_b : ver4_top_vals_b);
                 const int32_t * raw_ids  = (const int32_t *) src_top_ids->vir;
@@ -7798,7 +8084,8 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         if (!fast_published) {
             publish_many(src_logits, src_rows, dst_rows, pub_n, logits, c0);
         }
-        if (getenv("GGML_AXERA_DFLASH_DEBUG")) {
+        if ((getenv("GGML_AXERA_DFLASH_DEBUG") || getenv("GGML_AXERA_DFLASH_VROW")) &&
+            (!dflash_active || dflash_decode_round)) {
             static int dbg_vrow_n = 0;
             const char * vrow_min_s = getenv("GGML_AXERA_DFLASH_VROW_MIN_CELL");
             const long long vrow_min = vrow_min_s ? atoll(vrow_min_s) : (long long) LLONG_MIN;
