@@ -1307,6 +1307,32 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         }
     }
 
+    // Qwen4 DFlash2 (native, kernels_dflash/) verifies one anchor + seven proposals.
+    // Default --spec-draft-n-max to 7 when it is requested without an explicit override.
+    {
+        char arch[64] = {};
+        const bool spec_dflash = std::find(params.speculative.types.begin(),
+                                           params.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
+        if (spec_dflash && !params.speculative.has_dft() &&
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) >= 0 &&
+            std::strcmp(arch, "qwen4exp") == 0) {
+            // The native drafter uses the target backend's 8-row verify kernel for
+            // every forward with at most 8 rows, including prompt chunks and the
+            // single-token decode.  Set this before llama_init_from_model so the
+            // backend's graph prewarm loads the DFlash package and tap outputs.
+            setenv("GGML_AXERA_DFLASH_ACTIVE", "1", 1);
+            if (!params.speculative.draft.n_max_explicit) {
+                params.speculative.draft.n_max = 7;
+                COM_INF("%s", "qwen4exp draft-dflash: defaulting --spec-draft-n-max to 7 (override with --spec-draft-n-max)\n");
+            }
+            // cparams was built before this default was applied.  The target must
+            // keep one recurrent snapshot per proposal for bounded rollback.
+            cparams.n_rs_seq = params.speculative.need_n_rs_seq();
+            COM_INF("%s", "qwen4exp draft-dflash: the native prompt path needs -b 8 -ub 8 (8-row verify tap kernel)\n");
+        }
+    }
+
     // Qwen3-TTS reads the backbone hidden state while generating; enable the embedding
     // output without requiring every server user to pass --embedding.
     {

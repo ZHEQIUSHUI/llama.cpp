@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -435,6 +436,54 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+// Collapse the [n_embd, hc, T] HC residual to a [n_embd, T] F32 tap.
+//
+// DFlash2 target_layer_ids name decoder-layer *outputs*; llama.cpp turns them
+// into "inputs to the next layer".  Qwen4 carries hc residual streams, while
+// the draft encoder (fc: 5*2048 -> 2048) expects one 2048-wide hidden state per
+// tap.  DF1_TAP_MODE selects the trained reduction; the default is the mean
+// used by the DeepSeek4 DSpark drafts.
+//
+//   mix     (default) layer's gated HC read (the SGLang aux capture point)
+//   mean              mean over the hc streams
+//   stream0           first HC stream
+static ggml_tensor * qwen4_hc_mean_f32(ggml_context * ctx0, ggml_tensor * x) {
+    const int64_t hc = x->ne[1];
+    const int64_t nt = x->ne[2];
+
+    ggml_tensor * acc = ggml_view_2d(ctx0, x, x->ne[0], nt, x->nb[2], 0);
+    for (int64_t s = 1; s < hc; ++s) {
+        acc = ggml_add(ctx0, acc, ggml_view_2d(ctx0, x, x->ne[0], nt, x->nb[2], s*x->nb[1]));
+    }
+    acc = ggml_scale(ctx0, acc, 1.0f/(float) hc);
+    return ggml_cast(ctx0, acc, GGML_TYPE_F32);
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_hc_tap(ggml_tensor * x, int il) {
+    static const char * mode = getenv("DF1_TAP_MODE");
+    const int64_t hc = hparams.dsv4_hc_mult;
+    const int64_t nt = x->ne[2];
+
+    if (mode && std::strcmp(mode, "stream0") == 0) {
+        ggml_tensor * v = ggml_view_2d(ctx0, x, n_embd, nt, x->nb[2], 0);
+        return ggml_cast(ctx0, ggml_cont(ctx0, v), GGML_TYPE_F32);
+    }
+
+    if (!mode || std::strcmp(mode, "mean") != 0) {
+        auto & L = model.layers[il];
+        ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), L.hc_attn_norm);
+        xn = ggml_reshape_2d(ctx0, xn, hc*n_embd, nt);
+        ggml_tensor * lo = build_lora_mm(L.hc_attn_down, xn, L.hc_attn_down_s);
+        lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f/(float) hc));
+        ggml_tensor * gate = build_lora_mm(L.hc_attn_up, lo, L.hc_attn_up_s);
+        ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
+        gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
+        return qwen4_hc_mean_f32(ctx0, gated);
+    }
+
+    return qwen4_hc_mean_f32(ctx0, x);
+}
+
 llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -486,7 +535,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        res->t_layer_inp[il] = res_hc;
+        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = build_hc_tap(res_hc, il);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
 
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);

@@ -582,6 +582,49 @@ kernel & manifest::load_memory(const std::string & role, std::vector<char> model
     if (ret != 0) {
         GGML_ABORT("axera: failed to load the in-memory kernel %s (0x%x)\n", role.c_str(), ret);
     }
+    // A kernel loaded from memory has no manifest entry, so its IO table only
+    // exists in the engine handle.  Copy it into the descriptor: init_ver4_loop40
+    // derives the verify row count and tap/argmax buffer sizes from desc->in/out.
+    //
+    // AX_ENGINE_IOMETA_T::nSize is 32-bit, so a tensor above 4 GiB wraps.  The
+    // main manifest already declares the full sizes; recover them for names that
+    // are shared with a resident kernel.  Only override a known >4 GiB entry:
+    // otherwise the engine's value is the one matching this kernel's shapes.
+    std::map<std::string, size_t> known_wide;
+    for (const auto & [role, kd] : kernels) {
+        (void) role;
+        for (const auto & ios : { &kd.in, &kd.out }) {
+            for (const io_desc & e : *ios) {
+                if (e.bytes > UINT32_MAX) {
+                    auto it2 = known_wide.find(e.name);
+                    if (it2 == known_wide.end() || it2->second < e.bytes) {
+                        known_wide[e.name] = e.bytes;
+                    }
+                }
+            }
+        }
+    }
+    auto copy_io = [&known_wide](const AX_ENGINE_IOMETA_T & m) {
+        io_desc e;
+        e.name  = m.pName ? m.pName : "";
+        e.bytes = m.nSize;
+        auto wide = known_wide.find(e.name);
+        if (wide != known_wide.end()) {
+            e.bytes = wide->second;
+        }
+        e.dtype = (int) m.eDataType;
+        e.shape.reserve(m.nShapeSize);
+        for (AX_U8 i = 0; i < m.nShapeSize; ++i) {
+            e.shape.push_back(m.pShape ? (int64_t) m.pShape[i] : 0);
+        }
+        return e;
+    };
+    for (AX_U32 i = 0; i < k->info->nInputSize; ++i) {
+        d->in.push_back(copy_io(k->info->pInputs[i]));
+    }
+    for (AX_U32 i = 0; i < k->info->nOutputSize; ++i) {
+        d->out.push_back(copy_io(k->info->pOutputs[i]));
+    }
     extra_desc.push_back(std::move(d));
     auto & out  = *k;
     loaded[role] = std::move(k);

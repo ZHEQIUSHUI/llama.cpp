@@ -66,6 +66,15 @@ typedef struct ggml_axera_argmax {
     // direct draft chain: runs n_chain MTP steps on the adapter without a ctx_dft graph
     int  (*chain_direct_available)(void);
     int  (*chain_run_direct)(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids);
+    // Qwen4 DFlash2 direct chain: draft kernels loaded from kernels_dflash/.
+    // taps are [n, 5*hidden] F32 target HC taps, positions are absolute token
+    // positions. The draft call returns up to n_max proposal tokens.
+    int  (*dflash_available)(void);
+    int  (*dflash_n_max)(void);
+    int  (*dflash_target_layers)(int32_t * out, int max_n);
+    int  (*dflash_reset)(void);
+    int  (*dflash_context)(const float * taps, const int32_t * positions, int n);
+    int  (*dflash_draft)(int32_t first_id, int32_t pos0, int n, int32_t * out_ids);
 } ggml_axera_argmax;
 
 #ifdef  __cplusplus

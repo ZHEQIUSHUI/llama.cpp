@@ -41,6 +41,14 @@ static std::vector<float>     g_chain_logits;
 static argmax_chain_direct_fn g_chain_direct_fn = nullptr;
 static void *                 g_chain_direct_user = nullptr;
 
+static dflash_direct_available_fn g_dflash_available = nullptr;
+static dflash_direct_n_max_fn     g_dflash_n_max = nullptr;
+static dflash_direct_layers_fn    g_dflash_layers = nullptr;
+static dflash_direct_reset_fn     g_dflash_reset = nullptr;
+static dflash_direct_context_fn   g_dflash_context = nullptr;
+static dflash_direct_draft_fn     g_dflash_draft = nullptr;
+static void *                     g_dflash_user = nullptr;
+
 }  // namespace
 
 void argmax_draft_scope(bool on) {
@@ -113,6 +121,75 @@ bool argmax_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in,
     return fn ? fn(first_id, pos0, h_in, n_chain, out_ids, user) : false;
 }
 
+void argmax_dflash_set_direct(
+        dflash_direct_available_fn available,
+        dflash_direct_n_max_fn     n_max,
+        dflash_direct_layers_fn    target_layers,
+        dflash_direct_reset_fn     reset,
+        dflash_direct_context_fn   context,
+        dflash_direct_draft_fn     draft,
+        void *                     user) {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    // As with the MTP direct chain, the target context initializes first.
+    if (g_dflash_available == nullptr) {
+        g_dflash_available = available;
+        g_dflash_n_max     = n_max;
+        g_dflash_layers    = target_layers;
+        g_dflash_reset     = reset;
+        g_dflash_context   = context;
+        g_dflash_draft     = draft;
+        g_dflash_user      = user;
+    }
+}
+
+bool argmax_dflash_available() {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_dflash_available && g_dflash_available(g_dflash_user);
+}
+
+int argmax_dflash_n_max() {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_dflash_n_max ? g_dflash_n_max(g_dflash_user) : 0;
+}
+
+int argmax_dflash_target_layers(int32_t * out, int max_n) {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_dflash_layers ? g_dflash_layers(out, max_n, g_dflash_user) : 0;
+}
+
+bool argmax_dflash_reset() {
+    dflash_direct_reset_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn = g_dflash_reset;
+        user = g_dflash_user;
+    }
+    return fn ? fn(user) : false;
+}
+
+bool argmax_dflash_context(const float * taps, const int32_t * positions, int n) {
+    dflash_direct_context_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn = g_dflash_context;
+        user = g_dflash_user;
+    }
+    return fn ? fn(taps, positions, n, user) : false;
+}
+
+bool argmax_dflash_draft(int32_t first_id, int32_t pos0, int n, int32_t * out_ids) {
+    dflash_direct_draft_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn = g_dflash_draft;
+        user = g_dflash_user;
+    }
+    return fn ? fn(first_id, pos0, n, out_ids, user) : false;
+}
+
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
@@ -120,7 +197,7 @@ int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 4;
+    v.R = 8;  // DFlash verifies one anchor plus seven proposals
     v.pubs.clear();
     v.suppress.clear();
     if (ids && n > 0) {
@@ -145,7 +222,7 @@ void argmax_reset() {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 4;
+    v.R = 8;  // DFlash verifies one anchor plus seven proposals
     v.pubs.clear();
     v.suppress.clear();
 }

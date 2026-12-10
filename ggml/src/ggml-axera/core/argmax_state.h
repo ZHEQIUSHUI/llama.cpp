@@ -36,4 +36,28 @@ bool argmax_chain_direct_available();
 bool argmax_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in,
                              int n_chain, int32_t * out_ids);
 
+using dflash_direct_available_fn = bool (*)(void * user);
+using dflash_direct_n_max_fn = int (*)(void * user);
+using dflash_direct_layers_fn = int (*)(int32_t * out, int max_n, void * user);
+using dflash_direct_reset_fn = bool (*)(void * user);
+using dflash_direct_context_fn = bool (*)(const float * taps, const int32_t * positions,
+                                          int n, void * user);
+using dflash_direct_draft_fn = bool (*)(int32_t first_id, int32_t pos0, int n,
+                                        int32_t * out_ids, void * user);
+
+void argmax_dflash_set_direct(
+        dflash_direct_available_fn available,
+        dflash_direct_n_max_fn     n_max,
+        dflash_direct_layers_fn    target_layers,
+        dflash_direct_reset_fn     reset,
+        dflash_direct_context_fn   context,
+        dflash_direct_draft_fn     draft,
+        void *                     user);
+bool argmax_dflash_available();
+int  argmax_dflash_n_max();
+int  argmax_dflash_target_layers(int32_t * out, int max_n);
+bool argmax_dflash_reset();
+bool argmax_dflash_context(const float * taps, const int32_t * positions, int n);
+bool argmax_dflash_draft(int32_t first_id, int32_t pos0, int n, int32_t * out_ids);
+
 }  // namespace axera

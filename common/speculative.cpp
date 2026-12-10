@@ -117,6 +117,40 @@ static bool spec_chain_run_direct(int32_t first_id, int32_t pos0, const float * 
     const ggml_axera_argmax * api = spec_axera_api();
     return api && api->chain_run_direct && api->chain_run_direct(first_id, pos0, h_in, n_chain, out_ids) != 0;
 }
+
+static bool spec_dflash_available() {
+    const char * e = getenv("GGML_AXERA_DFLASH");
+    if (e && *e && atoi(e) == 0) {
+        return false;
+    }
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->dflash_available && api->dflash_available() != 0;
+}
+
+static int spec_dflash_n_max() {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->dflash_n_max ? api->dflash_n_max() : 0;
+}
+
+static int spec_dflash_target_layers(int32_t * out, int max_n) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->dflash_target_layers ? api->dflash_target_layers(out, max_n) : 0;
+}
+
+static bool spec_dflash_reset() {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->dflash_reset && api->dflash_reset() != 0;
+}
+
+static bool spec_dflash_context(const float * taps, const int32_t * positions, int n) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->dflash_context && api->dflash_context(taps, positions, n) != 0;
+}
+
+static bool spec_dflash_draft(int32_t first_id, int32_t pos0, int n, int32_t * out_ids) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->dflash_draft && api->dflash_draft(first_id, pos0, n, out_ids) != 0;
+}
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
@@ -1527,6 +1561,236 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
         // noop
+    }
+};
+
+// Qwen4 DFlash2 native drafter: the draft model's kernels and weights live on
+// the target's NPU backend (kernels_dflash/), so there is no draft GGUF and no
+// ctx_dft.  The adapter is driven through the dflash_* callbacks.
+//
+// The draft context is keyed by absolute position.  Every target batch whose
+// taps are complete appends its rows; the next draft trims anything at or past
+// its pos0, so rejected verify rows need no explicit rollback.  Whenever the
+// host cannot supply contiguous taps (multi-sequence batch, multimodal rows,
+// prompt ubatch wider than the 8-row verify kernel) drafting turns itself off
+// for the rest of the sequence: the target is unchanged and the output stays
+// exactly non-speculative.
+struct common_speculative_impl_draft_dflash_native : public common_speculative_impl {
+    common_params_speculative_draft params;
+
+    llama_context * ctx_tgt = nullptr;
+    int32_t n_embd = 0;
+    int32_t n_taps = 0;
+    int32_t backend_n_max = 0;
+    int32_t tap_layers[8] = {};
+
+    std::vector<float>   taps;
+    std::vector<int32_t> tap_positions;
+
+    llama_pos ctx_next = 0;      // first position not yet in the draft context
+    llama_pos verify_pos0 = 0;   // position of row 0 of the last tap batch
+    int32_t   verify_rows = 0;
+    bool      ctx_valid = false;
+    bool      warned_gap = false;
+    bool      warned_wide = false;
+    bool      warned_multiseq = false;
+
+    common_speculative_impl_draft_dflash_native(const common_params_speculative & spec, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, n_seq, spec.draft.n_max)
+        , params(spec.draft) {
+        ctx_tgt = params.ctx_tgt;
+        GGML_ASSERT(ctx_tgt && "native DFlash requires ctx_tgt");
+
+        const llama_model * model_tgt = llama_get_model(ctx_tgt);
+        n_embd = llama_model_n_embd(model_tgt);
+        backend_n_max = spec_dflash_n_max();
+        n_taps = spec_dflash_target_layers(tap_layers, 8);
+        if (backend_n_max <= 0 || n_taps <= 0) {
+            throw std::runtime_error("native DFlash backend did not report its draft width / target layers");
+        }
+
+        const int32_t want = params.n_max > 0 ? params.n_max : backend_n_max;
+        params.n_max = std::min(want, backend_n_max);
+        this->n_max = params.n_max;
+
+        for (int32_t i = 0; i < n_taps; ++i) {
+            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) tap_layers[i], true);
+        }
+
+        // Tell the backend that the 8-row verify kernel now also carries the
+        // draft taps: every target forward with <= 8 rows must go through it.
+        setenv("GGML_AXERA_DFLASH_ACTIVE", "1", 1);
+
+        spec_dflash_reset();
+        ctx_valid = n_seq == 1;
+
+        LOG_INF("%s: adding native DFlash2 drafter\n", __func__);
+        LOG_INF("%s: - n_max=%d, target layers (graph tap index) = [", __func__, this->n_max);
+        for (int32_t i = 0; i < n_taps; ++i) {
+            LOG_INF("%d%s", tap_layers[i], i + 1 == n_taps ? "]\n" : ",");
+        }
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id != 0 || n_seq != 1) {
+            ctx_valid = false;
+            spec_dflash_reset();
+            return;
+        }
+        // The server calls begin() when a prompt has finished, after the
+        // speculative process() hook has already appended that prompt's target
+        // taps.  Keep that context when it covers exactly this prompt.  A
+        // mismatching prompt was not covered by process() (e.g. a cache hit or
+        // an incompatible wide batch), so leave drafting off instead of
+        // drafting against a stale/empty context.
+        if (!ctx_valid) {
+            spec_dflash_reset();
+            ctx_next = 0;
+            verify_rows = 0;
+            return;
+        }
+        if (ctx_next != (llama_pos) prompt.size()) {
+            spec_dflash_reset();
+            ctx_next = 0;
+            verify_rows = 0;
+            ctx_valid = false;
+            return;
+        }
+        warned_gap = warned_wide = warned_multiseq = false;
+    }
+
+    bool process(const common_batch & batch) override {
+        if (batch.size() <= 0) {
+            return true;
+        }
+        if (n_seq != 1) {
+            if (!warned_multiseq) {
+                LOG_WRN("%s: native DFlash supports one sequence; drafting disabled\n", __func__);
+                warned_multiseq = true;
+            }
+            ctx_valid = false;
+            return true;
+        }
+        if (!batch.has_token()) {
+            // text-only adapter: a pure-embedding batch cannot provide token positions
+            ctx_valid = false;
+            return true;
+        }
+
+        const int32_t n = batch.size();
+        if (n > backend_n_max + 1) {
+            if (!warned_wide) {
+                LOG_WRN("%s: target batch of %d rows exceeds the %d-row tap kernel -- drafting stays off. "
+                        "Use -b/-ub <= %d while the DFlash prompt path has no tap output.\n",
+                        __func__, n, backend_n_max + 1, backend_n_max + 1);
+                warned_wide = true;
+            }
+            ctx_valid = false;
+            return true;
+        }
+
+        tap_positions.resize((size_t) n);
+        for (int32_t i = 0; i < n; ++i) {
+            if (batch.tokens[i].seq_id != 0) {
+                ctx_valid = false;
+                return true;
+            }
+            tap_positions[(size_t) i] = batch.tokens[i].pos[0];
+            if (i > 0 && tap_positions[(size_t) i] != tap_positions[(size_t) i - 1] + 1) {
+                ctx_valid = false;
+                return true;
+            }
+        }
+
+        if (tap_positions[0] == 0) {
+            spec_dflash_reset();
+            ctx_next = 0;
+            ctx_valid = true;
+        }
+        if (!ctx_valid) {
+            return true;
+        }
+        if (tap_positions[0] != ctx_next) {
+            if (!warned_gap) {
+                LOG_WRN("%s: draft context has a position gap (%d expected, %d seen); drafting disabled\n",
+                        __func__, (int) ctx_next, (int) tap_positions[0]);
+                warned_gap = true;
+            }
+            ctx_valid = false;
+            return true;
+        }
+
+        const size_t row_taps = (size_t) n_taps * (size_t) n_embd;
+        taps.resize((size_t) n * row_taps);
+        for (int32_t k = 0; k < n_taps; ++k) {
+            const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) tap_layers[k]);
+            if (!layer) {
+                LOG_WRN("%s: target tap layer %d was not extracted; drafting disabled\n", __func__, tap_layers[k]);
+                ctx_valid = false;
+                return true;
+            }
+            for (int32_t r = 0; r < n; ++r) {
+                std::memcpy(taps.data() + (size_t) r * row_taps + (size_t) k * n_embd,
+                            layer + (size_t) r * n_embd,
+                            (size_t) n_embd * sizeof(float));
+            }
+        }
+
+        if (!spec_dflash_context(taps.data(), tap_positions.data(), n)) {
+            LOG_WRN("%s: dflash_context failed; drafting disabled\n", __func__);
+            ctx_valid = false;
+            return true;
+        }
+        ctx_next = tap_positions.back() + 1;
+        verify_pos0 = tap_positions[0];
+        verify_rows = n;
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            dp.result->clear();
+        }
+        if (!ctx_valid || n_seq != 1) {
+            return;
+        }
+
+        auto & dp = dparams[0];
+        if (!dp.drafting || dp.result_q != nullptr || dp.pos0 != ctx_next) {
+            return;
+        }
+
+        const int32_t n = dp.n_max > 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
+        if (n <= 0 || dp.id_last < 0) {
+            return;
+        }
+
+        int32_t ids[8] = {};
+        if (!spec_dflash_draft(dp.id_last, dp.pos0, n, ids)) {
+            return;
+        }
+        for (int32_t i = 0; i < n; ++i) {
+            dp.result->push_back((llama_token) ids[i]);
+        }
+        if (dp.result->size() < (size_t) params.n_min) {
+            dp.result->clear();
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (seq_id != 0 || !ctx_valid || verify_rows <= 0) {
+            return;
+        }
+        const int32_t committed = std::min<int32_t>(n_accepted, verify_rows);
+        // verify_pos0 is the anchor row.  n_accepted counts accepted proposals after
+        // it, so the first position missing from the committed context is one past
+        // the last accepted row.
+        ctx_next = verify_pos0 + committed + 1;
+        verify_rows = 0;
     }
 };
 
@@ -3132,7 +3396,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,    params.draft.ctx_dft != nullptr);
-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,
+                params.draft.ctx_dft != nullptr || spec_dflash_available());
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
     }
 
@@ -3155,7 +3420,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH: {
-                impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));
+                if (config.params.draft.ctx_dft == nullptr) {
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_dflash_native>(
+                            config.params, n_seq));
+                } else {
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {

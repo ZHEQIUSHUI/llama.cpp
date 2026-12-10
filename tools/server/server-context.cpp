@@ -167,8 +167,17 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
+    int32_t n_max = common_speculative_n_max(&params.speculative);
+    // The native Qwen4 DFlash2 drafter verifies one anchor + seven proposals,
+    // and this limit is computed before common_init applies the DFlash default.
+    const bool native_dflash = !params.speculative.has_dft() &&
+            std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                      COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params.speculative.types.end();
+    if (native_dflash && !params.speculative.draft.n_max_explicit) {
+        n_max = std::max<int32_t>(n_max, 7);
+    }
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+            params.n_batch, params.n_parallel, n_max);
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -1893,7 +1902,10 @@ private:
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-        const bool has_spec = has_draft || spec_mtp;
+        const bool spec_dflash_native = !has_draft && !spec_mtp &&
+                std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
+        const bool has_spec = has_draft || spec_mtp || spec_dflash_native;
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -2039,7 +2051,7 @@ private:
                     return false;
                 }
 
-                if (ctx_dft == nullptr) {
+                if ((has_draft || spec_mtp) && ctx_dft == nullptr) {
                     SRV_ERR("%s", "failed to create MTP context\n");
                     return false;
                 }

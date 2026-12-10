@@ -439,6 +439,30 @@ static int argmax_chain_run_direct_c(int32_t first_id, int32_t pos0, const float
     return axera::argmax_chain_run_direct(first_id, pos0, h_in, n_chain, out_ids) ? 1 : 0;
 }
 
+static int argmax_dflash_available_c(void) {
+    return axera::argmax_dflash_available() ? 1 : 0;
+}
+
+static int argmax_dflash_n_max_c(void) {
+    return axera::argmax_dflash_n_max();
+}
+
+static int argmax_dflash_target_layers_c(int32_t * out, int max_n) {
+    return axera::argmax_dflash_target_layers(out, max_n);
+}
+
+static int argmax_dflash_reset_c(void) {
+    return axera::argmax_dflash_reset() ? 1 : 0;
+}
+
+static int argmax_dflash_context_c(const float * taps, const int32_t * positions, int n) {
+    return axera::argmax_dflash_context(taps, positions, n) ? 1 : 0;
+}
+
+static int argmax_dflash_draft_c(int32_t first_id, int32_t pos0, int n, int32_t * out_ids) {
+    return axera::argmax_dflash_draft(first_id, pos0, n, out_ids) ? 1 : 0;
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -449,6 +473,12 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .chain_take = */ argmax_chain_take_c,
     /* .chain_direct_available = */ argmax_chain_direct_available_c,
     /* .chain_run_direct = */ argmax_chain_run_direct_c,
+    /* .dflash_available = */ argmax_dflash_available_c,
+    /* .dflash_n_max = */ argmax_dflash_n_max_c,
+    /* .dflash_target_layers = */ argmax_dflash_target_layers_c,
+    /* .dflash_reset = */ argmax_dflash_reset_c,
+    /* .dflash_context = */ argmax_dflash_context_c,
+    /* .dflash_draft = */ argmax_dflash_draft_c,
 };
 
 uint32_t axera_n_seq_max() {

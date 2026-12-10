@@ -2628,6 +2628,12 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // DFlash2 target taps: collapse the HC residual [n_embd, hc, T] to a
+        // [n_embd, T] F32 stream.  DF1_TAP_MODE selects the reduction.
+        ggml_tensor * build_hc_tap(
+                    ggml_tensor * x,
+                            int   il);
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
