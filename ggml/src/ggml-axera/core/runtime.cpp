@@ -61,8 +61,8 @@ void axera_thermal_guard() {
         return;
     }
     static std::mutex                                      mu;
-    static std::chrono::steady_clock::time_point           last;
-    static bool                                            hot = false;
+    static std::atomic<int64_t>                            last_ns{ 0 };
+    static std::atomic<bool>                               hot{ false };
     const auto                                             read = [] {
         int m = 0;
         for (const auto & p : sensors) {
@@ -74,25 +74,35 @@ void axera_thermal_guard() {
         }
         return m;
     };
-    std::lock_guard<std::mutex> lk(mu);
-    const auto                  now = std::chrono::steady_clock::now();
-    if (!hot && now - last < std::chrono::milliseconds(200)) {  // (a sensor read per kernel is too often)
+    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // A prefill submits dozens of kernels per second.  The throttled sensor read
+    // normally needs no mutex at all; keep the locked recheck for the rare tick
+    // and for the hot-pause path.
+    if (!hot.load(std::memory_order_relaxed) &&
+        now_ns - last_ns.load(std::memory_order_relaxed) < 200000000LL) {
         return;
     }
-    last  = now;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!hot.load(std::memory_order_relaxed) &&
+        now_ns - last_ns.load(std::memory_order_relaxed) < 200000000LL) {
+        return;
+    }
+    last_ns.store(now_ns, std::memory_order_relaxed);
     int t = read();
     if (t < limit) {
         return;
     }
     axera_timer tw("thermal pause");
     fprintf(stderr, "axera: NPU %d °C: pausing until %d °C (GGML_AXERA_TEMP_MAX=%d)\n", t, limit - 5, limit);
-    hot = true;
+    hot.store(true, std::memory_order_relaxed);
     while (t > limit - 5) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         t = read();
     }
-    hot  = false;
-    last = std::chrono::steady_clock::now();
+    hot.store(false, std::memory_order_relaxed);
+    last_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
 }
 
 // AX_SYS / AX_ENGINE are process-wide; initialized once, never torn down while tensors may still live in CMM
@@ -387,6 +397,34 @@ void axera_drop_file_pages(const ggml_tensor * t) {
     }
 }
 
+void axera_drop_file_range(const ggml_tensor * t, size_t off, size_t bytes) {
+    if (!t || !t->data || bytes == 0 || off > ggml_nbytes(t) || bytes > ggml_nbytes(t) - off) {
+        return;
+    }
+    static const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t        lo = (uintptr_t) t->data;
+    off_t                  file_off = 0;
+    int                    fd       = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_file_mappings_mu);
+        const axera_file_mapping * m = axera_find_file_mapping(lo);
+        if (!m || lo >= m->end) {
+            return;
+        }
+        file_off = m->off + (off_t) (lo - m->start) + (off_t) off;
+        fd       = axera_file_fd(m->path);
+    }
+    if (fd < 0) {
+        return;
+    }
+    off_t end = file_off + (off_t) bytes;
+    file_off &= ~(off_t) (pg - 1);
+    end       = (end + (off_t) pg - 1) & ~(off_t) (pg - 1);
+    axera_bg().push([fd, file_off, end] {
+        posix_fadvise(fd, file_off, end - file_off, POSIX_FADV_DONTNEED);
+    });
+}
+
 void axera_flush_file_pages() {
     std::vector<axera_file_range> ranges;
     {
@@ -627,4 +665,8 @@ axera_pool & axera_host_pool() {
         return n > 0 ? n : std::min(15, std::max(1, (int) std::thread::hardware_concurrency() - 1));
     }());
     return *pool;
+}
+
+int axera_host_pool_threads() {
+    return axera_host_pool().threads();
 }

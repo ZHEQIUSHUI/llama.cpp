@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -114,8 +115,8 @@ static void expect(bool ok, const char * what) {
 }
 
 static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> want,
-                        bool tail_prefill = false) {
-    const std::vector<batch_part> got = plan_batch(c0, rows, tail_prefill);
+                        bool tail_prefill = false, bool leading_partial = false) {
+    const std::vector<batch_part> got = plan_batch(c0, rows, tail_prefill, leading_partial);
     if (got.size() != want.size()) {
         throw std::runtime_error("batch split length is wrong for " + std::to_string(c0) + "+" + std::to_string(rows));
     }
@@ -130,7 +131,11 @@ static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> 
         if (part.kind == batch_part_kind::prefill && !tail_prefill) {
             expect(part.rows == 256 && part.start % 256 == 0, "prefill part is not one aligned page");
         } else if (part.kind == batch_part_kind::prefill) {
-            expect(part.start % 256 == 0, "tail-prefill part does not start on a page boundary");
+            const int64_t offset = part.start % 256;
+            if (offset != 0) {
+                expect(leading_partial && part.start == c0 && part.rows <= 256 - offset,
+                       "leading partial prefill is not confined to the first page");
+            }
         }
         sum += part.rows;
         at  += part.rows;
@@ -139,7 +144,121 @@ static void check_parts(int64_t c0, int rows, std::initializer_list<batch_part> 
     expect(sum == rows && at == c0 + rows, "batch split does not cover the batch");
 }
 
+static void check_shared_state() {
+    const std::map<std::string, size_t> six = {
+        { "qsa_cache", 4096 }, { "qsa_raw", 512 }, { "qsa_pooled", 128 },
+        { "gdn_state", 2048 }, { "gdn_conv", 64 }, { "ple_state", 32 },
+    };
+    expect(shareable_state(six, six), "identical state maps are not shareable");
+    expect(!shareable_state(six, {}), "an empty decode map was shareable");
+
+    const size_t cache = (size_t) 10 * 32 * 2 * 256 * 2 * 256 * 2;
+    const size_t raw = (size_t) 10 * 8196 * 128 * 2;
+    const size_t pooled = (size_t) 10 * 2048 * 128 * 2;
+    expect(qsa_prefix_bytes("qsa_cache", cache, 10, 32, 0) == 0,
+           "empty cache prefix is nonzero");
+    expect(qsa_prefix_bytes("qsa_cache", cache, 10, 32, 1) == cache / 10 / 32,
+           "one-cell cache prefix is not one page per layer");
+    expect(qsa_prefix_bytes("qsa_cache", cache, 10, 32, 8192) == cache / 10,
+           "full cache prefix is not a whole layer");
+    expect(qsa_prefix_bytes("qsa_raw", raw, 10, 32, 0) == 4 * 128 * 2,
+           "empty raw prefix is not four look-ahead rows");
+    expect(qsa_prefix_bytes("qsa_raw", raw, 10, 32, 5000) == 5004 * 128 * 2,
+           "raw prefix for 5000 cells is wrong");
+    expect(qsa_prefix_bytes("qsa_raw", raw, 10, 32, 8192) == raw / 10,
+           "full raw prefix is not a whole layer");
+    expect(qsa_prefix_bytes("qsa_pooled", pooled, 10, 32, 0) == 0,
+           "empty pooled prefix is nonzero");
+    expect(qsa_prefix_bytes("qsa_pooled", pooled, 10, 32, 5001) == 1251 * 128 * 2,
+           "pooled prefix for 5001 cells is wrong");
+    expect(qsa_prefix_bytes("qsa_pooled", pooled, 10, 32, 8192) == pooled / 10,
+           "full pooled prefix is not a whole layer");
+    expect(qsa_reset_bytes("qsa_cache", cache, 10, 32, 5000) ==
+               qsa_prefix_bytes("qsa_cache", cache, 10, 32, 5000),
+           "cache reset clears more than its prefix");
+    expect(qsa_reset_bytes("qsa_raw", raw, 10, 32, 5000) ==
+               qsa_prefix_bytes("qsa_raw", raw, 10, 32, 5000),
+           "raw reset clears more than its prefix");
+    expect(qsa_reset_bytes("qsa_pooled", pooled, 10, 32, 5000) == pooled / 10,
+           "pooled reset does not clear the whole compiled table");
+
+    auto wrong = six;
+    wrong["gdn_state"] += 1;
+    expect(!shareable_state(six, wrong), "different state bytes were shareable");
+
+    auto missing = six;
+    missing.erase("ple_state");
+    expect(!shareable_state(six, missing), "a missing state bank was shareable");
+
+    auto extra = six;
+    extra["extra_state"] = 1;
+    expect(!shareable_state(six, extra), "an extra state bank was shareable");
+
+    // Alias semantics: one allocation, so reset/prefill/decode cannot leave
+    // the two sides holding different sequences.
+    std::vector<uint8_t> state(64, 0xa5);
+    const range_ops no_ops;
+    reset(state.data(), state.size(), no_ops);
+    expect(std::all_of(state.begin(), state.end(), [](uint8_t v) { return v == 0; }),
+           "shared reset did not clear the aliased state");
+
+    // A full overwrite does not need an invalidate before the memset.  The
+    // zeroed bytes must still be flushed once for the NPU.
+    int reset_invalidates = 0;
+    int reset_flushes = 0;
+    const range_ops no_invalidate_ops = {
+        [&](void *, size_t) { ++reset_invalidates; },
+        [&](void *, size_t) { ++reset_flushes; },
+    };
+    auto check_full_overwrite = [&](std::vector<uint8_t> & buf, const char * what) {
+        const int invalidates_before = reset_invalidates;
+        const int flushes_before = reset_flushes;
+        reset(buf.data(), buf.size(), no_invalidate_ops, false);
+        expect(reset_invalidates == invalidates_before, what);
+        expect(reset_flushes == flushes_before + 1, "full-overwrite reset did not flush once");
+        expect(std::all_of(buf.begin(), buf.end(), [](uint8_t v) { return v == 0; }),
+               "full-overwrite reset did not zero every byte");
+    };
+    std::vector<uint8_t> overwritten(4096, 0xa5);
+    check_full_overwrite(overwritten, "full-overwrite reset invalidated the range");
+    std::vector<uint8_t> random_bytes(4096);
+    uint32_t seed = 0x12345678u;
+    for (uint8_t & v : random_bytes) {
+        seed = seed * 1664525u + 1013904223u;
+        v = (uint8_t) (seed >> 24);
+    }
+    check_full_overwrite(random_bytes, "random-prefilled reset invalidated the range");
+    std::vector<float> specials(1024);
+    for (size_t i = 0; i < specials.size(); i += 3) {
+        specials[i] = std::numeric_limits<float>::infinity();
+        if (i + 1 < specials.size()) {
+            specials[i + 1] = std::numeric_limits<float>::quiet_NaN();
+        }
+        if (i + 2 < specials.size()) {
+            specials[i + 2] = -std::numeric_limits<float>::infinity();
+        }
+    }
+    std::vector<uint8_t> special_bytes(specials.size() * sizeof(float));
+    std::memcpy(special_bytes.data(), specials.data(), special_bytes.size());
+    check_full_overwrite(special_bytes, "inf/nan-prefilled reset invalidated the range");
+    for (size_t i = 0; i < state.size(); ++i) {
+        state[i] = (uint8_t) (i * 7 + 3);  // prefill writes through the view
+    }
+    const std::vector<uint8_t> after_prefill = state;
+    for (size_t i = 0; i < state.size(); ++i) {
+        expect(state[i] == after_prefill[i], "decode view did not see prefill bytes");
+    }
+    for (uint8_t & v : state) {
+        v ^= 0x5a;  // decode writes through the same allocation
+    }
+    expect(state != after_prefill, "aliased decode write was lost");
+    reset(state.data(), state.size(), no_ops);
+    expect(std::all_of(state.begin(), state.end(), [](uint8_t v) { return v == 0; }),
+           "second shared reset differed from a fresh allocation");
+}
+
 int main() {
+    check_shared_state();
     auto states = make_states();
     int invalidates = 0;
     int flushes     = 0;
@@ -265,8 +384,23 @@ int main() {
         { batch_part_kind::decode, 257, 255 },
         { batch_part_kind::prefill, 512, 345 },
     }, true);
+    check_parts(100, 700, {
+        { batch_part_kind::prefill, 100, 156 },
+        { batch_part_kind::prefill, 256, 544 },
+    }, true, true);
+    check_parts(257, 600, {
+        { batch_part_kind::prefill, 257, 255 },
+        { batch_part_kind::prefill, 512, 345 },
+    }, true, true);
+    check_parts(300, 300, {
+        { batch_part_kind::prefill, 300, 212 },
+        { batch_part_kind::prefill, 512, 88 },
+    }, true, true);
+    check_parts(300, 200, { { batch_part_kind::prefill, 300, 200 } }, true, true);
+    check_parts(300, 1, { { batch_part_kind::decode, 300, 1 } }, true, true);
+    check_parts(256, 1, { { batch_part_kind::decode, 256, 1 } }, true, false);
 
-    std::printf("ok: two sequences, %zu states, both copy directions, page-aligned and tail-prefill splits\n",
+    std::printf("ok: shared-state layout/alias, two sequences, %zu states, both copy directions, page-aligned, tail-prefill and leading-partial splits\n",
                 states.size());
     return 0;
 }

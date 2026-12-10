@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -898,12 +901,39 @@ void llama_prefetch(llama_memory_ranges mr) {
                 llama_format_win_err(GetLastError()).c_str());
     }
 #else
-    for (const auto & range : mr) {
-        // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
-        if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
-            LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
-            return;
+    // Random n-gram row gathers can produce thousands of disjoint small ranges.
+    // madvise() is a syscall (~25 us each on the board), so issue the disjoint
+    // hints from a small pool instead of serially walking every range.
+    const size_t n_hints = mr.size();
+    unsigned n_threads = std::thread::hardware_concurrency();
+    if (n_threads == 0) {
+        n_threads = 4;
+    }
+    n_threads = (unsigned) std::min<size_t>(std::min<unsigned>(n_threads, 8), n_hints);
+    std::atomic<bool> madvise_failed{false};
+    auto prefetch_shard = [&](unsigned tid) {
+        for (size_t i = tid; i < n_hints; i += n_threads) {
+            const auto & range = mr[i];
+            if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
+                madvise_failed.store(true, std::memory_order_relaxed);
+            }
         }
+    };
+    if (n_threads <= 1) {
+        prefetch_shard(0);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads - 1);
+        for (unsigned tid = 1; tid < n_threads; ++tid) {
+            workers.emplace_back(prefetch_shard, tid);
+        }
+        prefetch_shard(0);
+        for (auto & worker : workers) {
+            worker.join();
+        }
+    }
+    if (madvise_failed.load(std::memory_order_relaxed)) {
+        LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
     }
 #endif
 #else

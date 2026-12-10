@@ -745,6 +745,12 @@ bool llama_memory_recurrent::get_can_shift() const {
     return true;
 }
 
+bool llama_memory_recurrent::can_seq_rm_partial() const {
+    // snapshots can roll a layer state back; a filtered cache (no layer
+    // buffers, as in the MTP draft context) only moves its position back
+    return n_rs_seq > 0 || is_empty();
+}
+
 bool llama_memory_recurrent::is_empty() const {
     const bool res = ctxs_bufs.empty();
     assert(!res || total_size() == 0);

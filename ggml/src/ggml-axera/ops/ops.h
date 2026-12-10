@@ -40,6 +40,9 @@ struct graph_names {
 // the graph is llama.cpp's warmup: its state is not a sequence's
 bool warmup_active();
 
+// the graph is a probe/dummy decode whose outputs and recurrent state are discarded
+bool dummy_active();
+
 // the final norm rms_norm(h) * w (the MUL node): its weight and eps
 const float * final_norm(const ggml_tensor * mul, int H, float * eps);
 

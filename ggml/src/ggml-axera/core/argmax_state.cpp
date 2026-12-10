@@ -36,8 +36,11 @@ static thread_local bool t_draft = false;
 static thread_local int  t_chain = 0;
 static std::mutex        g_chain_mu;
 static bool              g_chain_available = false;
-static std::vector<int32_t> g_chain_ids;
-static std::vector<float>   g_chain_logits;
+static std::vector<int32_t>   g_chain_ids;
+static std::vector<float>     g_chain_logits;
+static argmax_chain_direct_fn g_chain_direct_fn = nullptr;
+static void *                 g_chain_direct_user = nullptr;
+static int                    g_chain_max = 0;
 
 }  // namespace
 
@@ -79,6 +82,46 @@ int argmax_chain_take(int32_t * ids, float * logits, int max_n) {
     g_chain_ids.clear();
     g_chain_logits.clear();
     return n;
+}
+
+void argmax_chain_set_direct(argmax_chain_direct_fn fn, void * user) {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    // MTP creates a separate draft context on the same model.  Both qwen4exp
+    // instances call this during init(), but the direct chain belongs to the
+    // target instance (it owns the sampled token and h_nextn hand-off).  The
+    // target context is initialized first; keep that registration rather than
+    // letting the draft context overwrite it with a different token table.
+    if (g_chain_direct_fn == nullptr) {
+        g_chain_direct_fn   = fn;
+        g_chain_direct_user = user;
+    }
+}
+
+bool argmax_chain_direct_available() {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_chain_direct_fn != nullptr;
+}
+
+bool argmax_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in,
+                             int n_chain, int32_t * out_ids) {
+    argmax_chain_direct_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_chain_direct_fn;
+        user = g_chain_direct_user;
+    }
+    return fn ? fn(first_id, pos0, h_in, n_chain, out_ids, user) : false;
+}
+
+void argmax_chain_set_max(int n) {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    g_chain_max = n;
+}
+
+int argmax_chain_max() {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_chain_max;
 }
 
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {

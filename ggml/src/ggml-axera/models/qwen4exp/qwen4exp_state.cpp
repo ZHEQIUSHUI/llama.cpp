@@ -21,6 +21,14 @@ void copy_layers(const extent & e, void * src, void * dst, size_t src_bytes, siz
         ops.invalidate(src, src_bytes);
     }
 
+    if (src_bytes == dst_bytes) {
+        std::memcpy(dst, src, src_bytes);
+        if (ops.flush) {
+            ops.flush(dst, dst_bytes);
+        }
+        return;
+    }
+
     const size_t sb = src_bytes / n_layers;
     const size_t db = dst_bytes / n_layers;
     const size_t copied = std::min(sb, db);
@@ -46,14 +54,72 @@ int layers(const std::string & name, const layout & model) {
     if (name == "gdn_state" || name == "gdn_conv") {
         return model.gdn;
     }
-    if (name == "ple_state") {
+    if (name == "ple_state" || name == "qsa_index_cache" || name == "qsa_raw_tail") {
         return 1;
     }
     return 0;
 }
 
-void reset(void * p, size_t bytes, const range_ops & ops) {
-    if (ops.invalidate) {
+bool shareable_state(const std::map<std::string, size_t> & prefill,
+                     const std::map<std::string, size_t> & decode) {
+    return !prefill.empty() && prefill == decode;
+}
+
+size_t qsa_prefix_bytes(const std::string & name, size_t bank_bytes, int layers, int pages,
+                        int64_t cells) {
+    if (layers <= 0 || pages <= 0 || cells < 0 || bank_bytes % (size_t) layers) {
+        throw std::invalid_argument("invalid QSA extent");
+    }
+    const size_t layer_bytes = bank_bytes / (size_t) layers;
+    auto round_up = [](int64_t n, int64_t d) { return (n + d - 1) / d; };
+    if (name == "qsa_cache") {
+        if (layer_bytes % (size_t) pages) {
+            throw std::invalid_argument("qsa_cache layer is not a whole number of pages");
+        }
+        const size_t page_bytes = layer_bytes / (size_t) pages;
+        const int64_t used_pages = std::min<int64_t>(pages, round_up(cells, 256));
+        return page_bytes * (size_t) used_pages;
+    }
+    constexpr size_t row_bytes = 128 * sizeof(uint16_t);
+    if (name == "qsa_raw") {
+        if (layer_bytes % row_bytes) {
+            throw std::invalid_argument("qsa_raw layer is not a whole number of rows");
+        }
+        const int64_t rows = (int64_t) (layer_bytes / row_bytes);
+        const int64_t used_rows = std::min<int64_t>(rows, 4 * round_up(cells, 4) + 4);
+        return (size_t) used_rows * row_bytes;
+    }
+    if (name == "qsa_pooled") {
+        if (layer_bytes % row_bytes) {
+            throw std::invalid_argument("qsa_pooled layer is not a whole number of rows");
+        }
+        const int64_t rows = (int64_t) (layer_bytes / row_bytes);
+        const int64_t used_rows = std::min<int64_t>(rows, round_up(cells, 4));
+        return (size_t) used_rows * row_bytes;
+    }
+    throw std::invalid_argument("not a QSA state bank: " + name);
+}
+
+size_t qsa_reset_bytes(const std::string & name, size_t bank_bytes, int layers, int pages,
+                       int64_t cells) {
+    const size_t used = qsa_prefix_bytes(name, bank_bytes, layers, pages, cells);
+    if (name != "qsa_pooled") {
+        return used;
+    }
+    return bank_bytes / (size_t) layers;
+}
+
+size_t qsa_paged_prefix_bytes(size_t bank_bytes, int pages, int64_t cells) {
+    if (pages <= 0 || cells < 0 || bank_bytes % (size_t) pages) {
+        throw std::invalid_argument("invalid paged QSA extent");
+    }
+    const size_t page_bytes = bank_bytes / (size_t) pages;
+    const int64_t used_pages = std::min<int64_t>(pages, (cells + 255) / 256);
+    return page_bytes * (size_t) used_pages;
+}
+
+void reset(void * p, size_t bytes, const range_ops & ops, bool invalidate) {
+    if (invalidate && ops.invalidate) {
         ops.invalidate(p, bytes);
     }
     std::memset(p, 0, bytes);
@@ -72,7 +138,8 @@ void copy_decode_to_prefill(const extent & e, void * dec, void * pre, bool inval
     copy_layers(e, dec, pre, e.dec_bytes, e.pre_bytes, invalidate_decode, ops);
 }
 
-std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill) {
+std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill,
+                                   bool leading_partial_prefill) {
     constexpr int page_rows = 256;
     constexpr int alignment = 256;
     static_assert(page_rows % alignment == 0, "prefill pages must be page aligned");
@@ -97,10 +164,15 @@ std::vector<batch_part> plan_batch(int64_t c0, int rows, bool tail_prefill) {
 
     if (pos % alignment != 0) {
         const int64_t next = pos + (alignment - pos % alignment);
-        push(batch_part_kind::decode, pos, std::min(end, next) - pos);
+        const int64_t count = std::min(end, next) - pos;
+        // A single-token batch is cheaper through decode; a real append can
+        // finish the current page in prefill form because the live state is
+        // already at ``pos`` and cache_location carries the row offset.
+        const bool partial = leading_partial_prefill && count > 1;
+        push(partial ? batch_part_kind::prefill : batch_part_kind::decode, pos, count);
         pos = std::min(end, next);
     }
-    if (tail_prefill) {
+    if (tail_prefill && end - pos > 1) {
         push(batch_part_kind::prefill, pos, end - pos);
         return out;
     }

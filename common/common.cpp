@@ -1291,6 +1291,22 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
+    // Qwen4-35B-A3B (qwen4exp) ships an N=3 fused verify kernel (1 target + 2 draft tokens).
+    // Default --spec-draft-n-max to 2 when draft-mtp is requested without an explicit override.
+    {
+        char arch[64] = {};
+        const bool spec_mtp = std::find(params.speculative.types.begin(),
+                                        params.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        if (spec_mtp && !params.speculative.draft.n_max_explicit &&
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) >= 0 &&
+            std::strcmp(arch, "qwen4exp") == 0) {
+            params.speculative.draft.n_max = 2;
+            cparams.n_rs_seq = params.speculative.need_n_rs_seq();
+            COM_INF("%s", "qwen4exp draft-mtp: defaulting --spec-draft-n-max to 2 (override with --spec-draft-n-max)\n");
+        }
+    }
+
     // Qwen3-TTS reads the backbone hidden state while generating; enable the embedding
     // output without requiring every server user to pass --embedding.
     {
@@ -1594,9 +1610,23 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     }
 
+    const bool seqrm_dbg = getenv("GGML_AXERA_SEQ_RM_DEBUG") != nullptr;
+
     if (llama_n_rs_seq(ctx) > 0) {
         COM_TRC("%s", "the context supports bounded partial sequence removal\n");
         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+    }
+
+    // A recurrent state without snapshots cannot move back, so any partial
+    // removal of a non-empty sequence fails.  Do not evaluate two dummy tokens
+    // (a full prefill for models like qwen4exp) just to learn that.
+    if (!llama_memory_can_seq_rm_partial(mem)) {
+        COM_TRC("%s", "partial sequence removal is impossible with this memory\n");
+        if (seqrm_dbg) {
+            fprintf(stderr, "qh3 seq_rm: ctx=%p n_rs_seq=%u can_partial=0 -> FULL (early)\n",
+                    (void *) ctx, llama_n_rs_seq(ctx));
+        }
+        return COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
     }
 
     common_context_seq_rm_type res = COMMON_CONTEXT_SEQ_RM_TYPE_PART;
@@ -1613,7 +1643,9 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
         common_batch batch = common_batch_get_one(ctx, tmp);
         std::vector<float> zeros;
         common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
+        llama_set_dummy_batch(ctx, true);
         ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_set_dummy_batch(ctx, false);
     }
     if (ret != 0) {
         COM_ERR("llama_process() failed: %d\n", ret);
@@ -1631,6 +1663,11 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
 done:
     llama_memory_clear(mem, true);
     llama_synchronize(ctx);
+
+    if (seqrm_dbg) {
+        fprintf(stderr, "qh3 seq_rm: ctx=%p n_rs_seq=%u can_partial=1 -> type=%d\n",
+                (void *) ctx, llama_n_rs_seq(ctx), (int) res);
+    }
 
     return res;
 }

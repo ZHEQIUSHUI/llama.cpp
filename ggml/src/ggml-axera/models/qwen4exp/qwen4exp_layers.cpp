@@ -571,6 +571,10 @@ plan parse_plan(const std::string & manifest_json, bool decode, bool verify = fa
             if (p.layer_first && (!decode) && std::string(role) == "layer_qsa") {
                 continue;
             }
+            if (decode && (!verify) && root.at("kernels").contains("dec_loop40") &&
+                (std::string(role) == "dec_gdn" || std::string(role) == "dec_qsa" || std::string(role) == "dec_ple")) {
+                continue;
+            }
             fail(section, "", std::string("manifest kernels has no ") + role);
         }
     }

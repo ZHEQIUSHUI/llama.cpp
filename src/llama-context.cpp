@@ -11,6 +11,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -370,6 +371,23 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    // qwen4exp's layer-first prefill groups one MoE call across whole 256-row
+    // pages.  The manifest's 4096-row tier is the only one that covers two
+    // default 2048-row ubatches, so keep a 2048-row request from silently
+    // disabling it.  Smaller explicit values (for memory-limited runs) are
+    // left alone; prompts <= 2048 still produce the same single ubatch.
+    const char * q4e_ub_floor = getenv("GGML_AXERA_Q4E_UB_FLOOR");
+    const bool q4e_ub_floor_on = !q4e_ub_floor || !*q4e_ub_floor || atoi(q4e_ub_floor) != 0;
+    if (q4e_ub_floor_on && model.arch == LLM_ARCH_QWEN4EXP && cparams.n_batch >= 2048 && cparams.n_ubatch >= 2048) {
+        const uint32_t floor = std::min<uint32_t>(4096, cparams.n_ctx);
+        if (cparams.n_ubatch < floor) {
+            LLAMA_LOG_INFO("%s: qwen4exp prefill ubatch floor: %u -> %u (batch %u -> %u)\n",
+                    __func__, cparams.n_ubatch, floor, cparams.n_batch, std::max(cparams.n_batch, floor));
+            cparams.n_batch  = std::max(cparams.n_batch, floor);
+            cparams.n_ubatch = floor;
+        }
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -438,6 +456,14 @@ llama_context::llama_context(
         auto * fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_seq_max");
         if (fn) {
             fn(cparams.n_seq_max);
+        }
+
+        // The Qwen4 adapter sizes its paged QSA state from this value.  Pass
+        // the per-sequence padded context so a -c below the package maximum
+        // does not allocate the maximum-sized bank.
+        auto * nctx_fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_ctx");
+        if (nctx_fn) {
+            nctx_fn(cparams.n_ctx_seq);
         }
 
         auto * limit_fn = (uint32_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_n_seq_max_limit");
@@ -876,6 +902,7 @@ void llama_context::sched_reserve() {
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+    ggml_cgraph * gf_prewarm = nullptr;
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
@@ -895,6 +922,7 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+        gf_prewarm = gf;
     }
 
     // A whole-graph backend gets one more plan with the topology of a runtime prompt: fewer output rows than tokens,
@@ -904,6 +932,19 @@ void llama_context::sched_reserve() {
         ggml_cgraph * gf = graph_reserve(n_tokens, n_seqs, (uint32_t) runtime_outputs, mctx.get(), model.hparams.no_alloc);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute prompt buffers");
+        }
+        gf_prewarm = gf;
+    }
+
+    if (!model.hparams.no_alloc && gf_prewarm) {
+        for (ggml_backend_t backend : backend_ptrs) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            auto fn = (void (*)(ggml_backend_t, ggml_cgraph *))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_prewarm_graph");
+            if (fn) {
+                fn(backend, gf_prewarm);
+                break;
+            }
         }
     }
 
@@ -1489,6 +1530,16 @@ void llama_context::set_warmup(bool value) {
 
 void llama_context::set_dummy_batch(bool value) {
     cparams.dummy_batch = value;
+
+    // the adapter skips its model-specific decode work for a probe/dummy batch whose outputs and recurrent state are
+    // discarded (common_context_can_seq_rm() probes a context this way)
+    for (const auto & dev : model.devices) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+        auto fn = (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_set_dummy");
+        if (fn) {
+            fn(value);
+        }
+    }
 }
 
 void llama_context::set_prebuild_decode(bool value) {
@@ -1883,12 +1934,19 @@ bool llama_context::graph_prebuild_decode(const llama_memory_context_i * mctx, u
         }
     }
 
-    // remove the dummy KV cell and put the recurrent allocator metadata back. The next real token continues this
+    // remove the dummy KV cells and put the recurrent allocator metadata back. The next real token continues this
     // sequence at the same position, so its apply() reproduces the placement the graph was built with.
     // The recurrent rollback can reject a partial range, which would also stop the hybrid wrapper from clearing the
-    // KV cell. The recurrent metadata is restored wholesale below, so only the attention cache needs the removal.
+    // KV cells. The recurrent metadata is restored wholesale below, so the attention and indexer caches need the
+    // removal (a sparse-attention model places the dummy token in both).
     if (mem_hybrid) {
-        mem_hybrid->get_mem_attn()->seq_rm(0, pos, pos + n_tokens);
+        // a sparse-attention model also placed the dummy token in its indexer cache
+        auto * mem_hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem_hybrid);
+        if (mem_hybrid_idx) {
+            mem_hybrid_idx->seq_rm_attn_idx(0, pos, pos + n_tokens);
+        } else {
+            mem_hybrid->get_mem_attn()->seq_rm(0, pos, pos + n_tokens);
+        }
     } else {
         memory->seq_rm(0, pos, pos + n_tokens);
     }
@@ -4173,8 +4231,26 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     return io.n_bytes();
 }
 
+// a backend may keep an adapter's state outside the llama.cpp caches (ggml-axera: private CMM pools). The state stream
+// appends one blob per backend instance that reports a size, tagged with the context's backend index.
+static void * llama_backend_state_proc(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+}
+
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        const llama_pos pmax = memory->seq_pos_max(seq_id);
+        if (pmax >= 0) {
+            const int64_t live_cells = (int64_t) pmax + 1;
+            for (auto & backend : backends) {
+                auto * commit_fn = (void (*)(ggml_backend_t, int64_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_commit");
+                if (commit_fn) {
+                    commit_fn(backend.get(), live_cells);
+                }
+            }
+        }
         memory->state_write(io, seq_id, flags);
     }
 
@@ -4191,14 +4267,6 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     state_read_backends(io, flags);
 
     return io.n_bytes();
-}
-
-// a backend may keep an adapter's state outside the llama.cpp caches (ggml-axera: private CMM pools). The state stream
-// appends one blob per backend instance that reports a size, tagged with the context's backend index.
-static void * llama_backend_state_proc(ggml_backend_t backend, const char * name) {
-    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
 // a backend that keeps its sequence state outside llama.cpp's caches can report why the last graph failed
@@ -4914,6 +4982,10 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     }
 
     return ctx->get_memory();
+}
+
+bool llama_memory_can_seq_rm_partial(llama_memory_t mem) {
+    return mem && mem->can_seq_rm_partial();
 }
 
 float * llama_get_embeddings_nextn(llama_context * ctx) {

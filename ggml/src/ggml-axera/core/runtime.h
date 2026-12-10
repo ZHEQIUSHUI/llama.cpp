@@ -55,6 +55,9 @@ void axera_drop_mapped(const struct ggml_tensor * t, bool force = false);
 void axera_keep_mapped(const struct ggml_tensor * t);
 // queue the same pages for release from the kernel page cache (posix_fadvise DONTNEED), not from the process mapping
 void axera_drop_file_pages(const struct ggml_tensor * t);
+// release one mapped tensor's byte range from the kernel page cache; the caller keeps the mapping and may fault it in
+// again.  The request runs on the background queue, so a page-cache trim does not stall a gather.
+void axera_drop_file_range(const struct ggml_tensor * t, size_t off, size_t bytes);
 // coalesce and release the queued file-page ranges: the backend calls it after the model's first graph (its init)
 void axera_flush_file_pages();
 // read a mapped tensor's file range into the page cache on the host pool, ahead of a conversion that reads it whole
@@ -79,6 +82,11 @@ struct axera_mapped_drop_guard {
 // the largest sequence count of any llama.cpp context made in this process (0: none told the backend): a padded
 // prefill chunk writes K / V into the cells after its batch's, which only one sequence leaves free
 uint32_t axera_n_seq_max();
+
+// The context length told by the most recently created llama.cpp context (0:
+// no context told the backend).  The qwen4exp adapter uses this to allocate
+// QSA state for the requested -c instead of the package maximum.
+uint32_t axera_n_ctx();
 
 // a CMM range: a ggml buffer's (the model's tensors), or the backend's own (axera_cmm)
 // GGML_AXERA_MEM_TRACE=1: every CMM block allocated or freed, with the call stack (resolve with nm)
@@ -215,6 +223,8 @@ class axera_pool {
         }
     }
 
+    int threads() const { return (int) workers.size(); }
+
     void run(int64_t n, const std::function<void(int64_t)> & fn) {
         if (n <= 1 || workers.empty() || in_job) {
             for (int64_t i = 0; i < n; ++i) {
@@ -290,6 +300,7 @@ class axera_pool {
 };
 
 axera_pool & axera_host_pool();
+int axera_host_pool_threads();
 
 // GGML_AXERA_BANK_SUM=1: print one checksum over these banks (in name order), to compare two builds or two thread
 // counts of a load

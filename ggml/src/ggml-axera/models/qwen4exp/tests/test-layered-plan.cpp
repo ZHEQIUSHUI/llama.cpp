@@ -282,6 +282,18 @@ static void check_prefill_policy() {
     if (tail255.size() != 1 || tail255[0].pages != 7 || tail255[0].valid_last != 255) {
         throw std::runtime_error("255-row tail lost its valid-row count");
     }
+    const std::vector<prefill_run> p3908_tail = plan_prefill_runs(p, 7 * 256 + 68);
+    if (p3908_tail.size() != 1 || p3908_tail[0].pages != 8 || p3908_tail[0].rows != 1860 ||
+        p3908_tail[0].valid_last != 68 ||
+        p.moe_tiers[(size_t) p3908_tail[0].tier].role != "pre_moe_2048") {
+        throw std::runtime_error("68-row tail was not merged into the preceding 2048-page group");
+    }
+    const std::vector<prefill_run> p1963_tail = plan_prefill_runs(p, 7 * 256 + 171);
+    if (p1963_tail.size() != 1 || p1963_tail[0].pages != 8 || p1963_tail[0].rows != 1963 ||
+        p1963_tail[0].valid_last != 171 ||
+        p.moe_tiers[(size_t) p1963_tail[0].tier].role != "pre_moe_2048") {
+        throw std::runtime_error("171-row tail was not merged into the preceding 2048-page group");
+    }
 
     plan expensive;
     expensive.layer_first = true;

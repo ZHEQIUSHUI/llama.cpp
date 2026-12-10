@@ -101,6 +101,12 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // true if seq_rm() can remove a suffix that ends at a recurrent state
+    // without a snapshot (n_rs_seq > 0) or if the memory has no such state.
+    // false means a partial seq_rm can only fail, so callers do not need to
+    // evaluate dummy tokens to find out.
+    virtual bool can_seq_rm_partial() const { return true; }
+
     //
     // ops
     //
