@@ -1383,6 +1383,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+static size_t spec_rows_masked = 0;
+size_t common_sampler_spec_rows_masked() { return spec_rows_masked; }
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
@@ -1406,9 +1409,27 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
+    // A budgeted multi-row verify kernel zeroes the rows whose routed experts were not all read; the fused
+    // argmax of such a row has a logit of exactly 0.  Stop before that row: the tokens already taken all matched
+    // the draft, and the row is verified again (as row 0, always exact) in the next round.
+    static const bool spec_row_mask = [] {
+        const char * e = getenv("LLAMA_SPEC_ROW_MASK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    // (all logits of a zeroed row are equal, so its greedy winner is token 0; a genuine token 0 only ends the
+    // round early and is produced by the exact row 0 of the next one)
+    auto row_invalid = [&](llama_token id) {
+        return spec_row_mask && id == 0;
+    };
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        if (i > 0 && row_invalid(id)) {
+            spec_rows_masked++;
+            return result;
+        }
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -1423,6 +1444,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     if (i == draft.size()) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        if (i > 0 && row_invalid(id)) {
+            spec_rows_masked++;
+            return result;
+        }
 
         common_sampler_accept(gsmpl, id, true);
 
