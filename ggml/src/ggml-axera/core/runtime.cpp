@@ -415,6 +415,21 @@ void axera_drop_file_range(const ggml_tensor * t, size_t off, size_t bytes) {
     });
 }
 
+bool axera_file_handle_for(const ggml_tensor * t, axera_file_handle * h) {
+    if (!t || !t->data || !h) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_file_mappings_mu);
+    const uintptr_t a = (uintptr_t) t->data;
+    const axera_file_mapping * m = axera_find_file_mapping(a);
+    if (!m || a >= m->end) {
+        return false;
+    }
+    h->fd  = axera_file_fd(m->path);
+    h->off = m->off + (int64_t) (a - m->start);
+    return h->fd >= 0;
+}
+
 void axera_flush_file_pages() {
     std::vector<axera_file_range> ranges;
     {

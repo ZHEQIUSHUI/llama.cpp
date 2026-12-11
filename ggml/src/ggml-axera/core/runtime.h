@@ -58,6 +58,13 @@ void axera_drop_file_pages(const struct ggml_tensor * t);
 // release one mapped tensor's byte range from the kernel page cache; the caller keeps the mapping and may fault it in
 // again.  The request runs on the background queue, so a page-cache trim does not stall a gather.
 void axera_drop_file_range(const struct ggml_tensor * t, size_t off, size_t bytes);
+// A read-only file handle for a mapped tensor.  Reads through pread use the page cache directly and do not take a
+// page fault per 136-byte row.
+struct axera_file_handle {
+    int     fd  = -1;
+    int64_t off = 0;
+};
+bool axera_file_handle_for(const struct ggml_tensor * t, axera_file_handle * h);
 // coalesce and release the queued file-page ranges: the backend calls it after the model's first graph (its init)
 void axera_flush_file_pages();
 // read a mapped tensor's file range into the page cache on the host pool, ahead of a conversion that reads it whole

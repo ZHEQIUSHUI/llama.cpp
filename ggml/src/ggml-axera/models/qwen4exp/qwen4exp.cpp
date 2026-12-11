@@ -37,6 +37,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -1002,6 +1003,25 @@ class qwen4exp final : public model {
     const uint8_t * ple_cache_base = nullptr;
     size_t         ple_cache_bytes = 0;
     qwen4exp_ple_pages::cache ple_cache;
+    // Bounded direct-mapped cache of converted PLE rows.  A verify step repeats
+    // the accepted prefix's densest context row; GNU/Linux page faults dominate
+    // the Q8 gather, so a hit avoids both the random page touch and 128 Q8
+    // values of NEON conversion.
+    struct ple_row_slot {
+        int64_t                    key = -1;
+        std::vector<ggml_bf16_t>   row;
+    };
+    std::vector<ple_row_slot>  ple_row_cache;
+    size_t                     ple_row_cache_mask = 0;
+    std::array<std::mutex, 64> ple_row_cache_mu;
+    bool                       ple_row_cache_enabled = false;
+    std::atomic<uint64_t>      ple_row_cache_hits{0};
+    std::atomic<uint64_t>      ple_row_cache_misses{0};
+    bool                       ple_bytecheck = false;
+    int                        ple_bytecheck_lines = 0;
+    bool                       ple_pread_enabled = false;
+    bool                       ple_pread_track = false;
+    axera_file_handle          ple_pread_handle;
     // mincore() snapshot of the PLE mapping, taken once per process the first
     // time a prefetch mode needs it.  Empty when the probe failed.
     std::vector<uint8_t> ple_resident;
@@ -1084,6 +1104,7 @@ class qwen4exp final : public model {
     void copy_prefill_to_decode(bool invalidate_prefill);
     void copy_decode_to_prefill(bool invalidate_decode);
     void init_ple_cache();
+    void init_ple_row_cache();
     void probe_ple_residency();
     void track_ple_pages(const std::vector<int64_t> & rows, int T, int heads,
                          std::vector<uint32_t> & cold);
@@ -1707,6 +1728,7 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         axera_drop_file_pages(ple_table);
     }
 
+    init_ple_row_cache();
     init_ple_cache();
 
     load_weights();
@@ -2373,6 +2395,35 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
     return size;
 }
 
+void qwen4exp::init_ple_row_cache() {
+    auto env_int = [](const char * name, int def) {
+        const char * e = std::getenv(name);
+        return e && *e ? std::atoi(e) : def;
+    };
+    const int mib = std::max(0, env_int("GGML_AXERA_Q4E_PLE_ROW_CACHE_MIB", 16));
+    ple_bytecheck = env_int("GGML_AXERA_Q4E_PLE_BYTE_CHECK", 0) != 0;
+    if (mib == 0 || index_row <= 0) {
+        GGML_LOG_INFO("axera qwen4exp: PLE row cache off bytecheck=%d\n", (int) ple_bytecheck);
+        return;
+    }
+    const size_t entry_bytes = (size_t) index_row * sizeof(ggml_bf16_t) + 64;
+    size_t entries = ((size_t) mib << 20) / entry_bytes;
+    entries = std::clamp<size_t>(entries, 1024, 1u << 20);
+    size_t pow2 = 1;
+    while (pow2 <= entries && pow2 < (1u << 20)) {
+        pow2 <<= 1;
+    }
+    entries = pow2 >> 1;
+    ple_row_cache.resize(entries);
+    for (auto & s : ple_row_cache) {
+        s.row.resize((size_t) index_row);
+    }
+    ple_row_cache_mask = entries - 1;
+    ple_row_cache_enabled = true;
+    GGML_LOG_INFO("axera qwen4exp: PLE row cache %.1f MiB entries=%zu row_elems=%d bytecheck=%d threads=%d\n",
+                  (double) mib, entries, index_row, (int) ple_bytecheck, axera_host_pool_threads());
+}
+
 void qwen4exp::init_ple_cache() {
     static const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
     auto env_int = [](const char * name, int def) {
@@ -2389,10 +2440,26 @@ void qwen4exp::init_ple_cache() {
     ple_cache_evict_fadvise = env_int("GGML_AXERA_Q4E_PLE_EVICT_FADVISE", 0) != 0;
     ple_cache_enabled = ple_keep_pages && mode != "off" &&
         ple_data == (const uint8_t *) ple_table->data;
+    // pread() bypasses the mapping: it copies the 136-byte rows straight out
+    // of the kernel page cache, so the per-row minor fault disappears.  The
+    // PTE tracker and the cap eviction only maintain the mmap path and are
+    // pure overhead here.  PREAD_TRACK=1 keeps the old combined behavior for
+    // A/B; PREAD works with the sparse cache as well as with PLE_CACHE=off.
+    if (env_int("GGML_AXERA_Q4E_PLE_PREAD", 1) != 0 &&
+        ple_data == (const uint8_t *) ple_table->data) {
+        ple_pread_enabled = axera_file_handle_for(ple_table, &ple_pread_handle);
+    }
+    ple_pread_track = env_int("GGML_AXERA_Q4E_PLE_PREAD_TRACK", 0) != 0;
+    if (ple_pread_enabled && env_int("GGML_AXERA_Q4E_PLE_PREAD_FADV_RANDOM", 1) != 0) {
+        // pread() of a 136-byte row must not pull in the neighbouring 128 KiB:
+        // rows are hash-random in a 21.8 GiB table and that readahead is pure
+        // extra SSD traffic.
+        (void) posix_fadvise(ple_pread_handle.fd, 0, 0, POSIX_FADV_RANDOM);
+    }
     if (!ple_cache_enabled) {
         ple_cache_populate = false;
-        GGML_LOG_INFO("axera qwen4exp: PLE page cache off willneed=%d\n",
-                      (int) ple_cache_willneed);
+        GGML_LOG_INFO("axera qwen4exp: PLE page cache off willneed=%d pread=%d\n",
+                      (int) ple_cache_willneed, (int) ple_pread_enabled);
         return;
     }
     const int cap_mib = std::max(0, env_int("GGML_AXERA_Q4E_PLE_CACHE_MIB", 2048));
@@ -2405,7 +2472,13 @@ void qwen4exp::init_ple_cache() {
     ple_cache_base = ple_data;
     ple_cache_bytes = ggml_nbytes(ple_table);
     ple_cache.init(ple_cache_bytes, pg, ple_cache_cap_bytes);
-
+    const bool ple_madv_random = env_int("GGML_AXERA_Q4E_PLE_MADV_RANDOM", 0) != 0;
+    if (ple_madv_random) {
+        // Every row is a hash-random address in a 21.8 GiB file.  Fault-around
+        // and readahead only add SSD traffic for the neighbouring rows that
+        // this gather will never touch.
+        (void) madvise((void *) ple_cache_base, ple_cache_bytes, MADV_RANDOM);
+    }
     int prefetch_mib = std::max(0, env_int("GGML_AXERA_Q4E_PLE_PREFETCH_MIB", 0));
     if (mode == "full" && std::getenv("GGML_AXERA_Q4E_PLE_PREFETCH_MIB") == nullptr) {
         prefetch_mib = (int) ((ple_cache_bytes + (1u << 20) - 1) >> 20);
@@ -2431,10 +2504,11 @@ void qwen4exp::init_ple_cache() {
         }).detach();
     }
     GGML_LOG_INFO("axera qwen4exp: PLE page cache mode=%s cap=%s populate=%d willneed=%d "
-                  "evict_fadvise=%d prefetch=%d MiB\n",
+                  "evict_fadvise=%d madv_random=%d pread=%d prefetch=%d MiB\n",
                   mode.c_str(), cap_mib > 0 ? (std::to_string(cap_mib) + " MiB").c_str() : "unlimited",
                   (int) ple_cache_populate, (int) ple_cache_willneed,
-                  (int) ple_cache_evict_fadvise, prefetch_mib);
+                  (int) ple_cache_evict_fadvise, (int) ple_madv_random,
+                  (int) ple_pread_enabled, prefetch_mib);
 }
 
 void qwen4exp::probe_ple_residency() {
@@ -5504,8 +5578,20 @@ void qwen4exp::init_dflash() {
                                name.c_str(), nbytes, dflash_bank_b.at(name));
                 }
                 b = axera_io(dflash_weights.at(name), nbytes);
-            } else if (name == "lm_head" || name == "lm_head_scale") {
-                b = axera_io(need_target_weight(name, nbytes), nbytes);
+            } else if (name == "lm_head" || name == "lm_head_scale" ||
+                       name == "lm_head_scale2") {
+                auto dit = dflash_weights.find(name);
+                if (dit != dflash_weights.end()) {
+                    if (dflash_bank_b.at(name) != nbytes) {
+                        GGML_ABORT("axera qwen4exp: DFlash2 input %s wants %zu B, bank has %zu\n",
+                                   name.c_str(), nbytes, dflash_bank_b.at(name));
+                    }
+                    b = axera_io(dit->second, nbytes);
+                } else if (name == "lm_head_scale2") {
+                    GGML_ABORT("axera qwen4exp: DFlash2 NVFP4 head needs lm_head_scale2\n");
+                } else {
+                    b = axera_io(need_target_weight(name, nbytes), nbytes);
+                }
             } else if (name == "dk" || name == "dv") {
                 axera_cmm & c = name == "dk" ? dflash_dk : dflash_dv;
                 if (!c) {
@@ -7430,6 +7516,19 @@ int32_t qwen4exp::pos_at(int64_t c, int axis, const int32_t * batch_pos4, int64_
                (long long) c, axis, pos_hist.size() / 4);
 }
 
+// The PLE gather is a random-I/O workload: a 24-worker pool keeps enough
+// 136-byte preads in flight to hide SSD latency, while larger pools only add
+// wake-up and CPU contention on the 16-core board.  Keep it separate from the
+// general host pool so the other host loops keep their 15-thread default.
+static axera_pool & qwen4exp_ple_pool() {
+    static axera_pool * pool = new axera_pool([] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_PLE_THREADS");
+        const int    n = e ? std::atoi(e) : 0;
+        return n > 0 ? n : 24;
+    }());
+    return *pool;
+}
+
 void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     axera_timer timer(df7_prof_gen ? "df7 ver prep: ngram gather" : "qwen4exp host_gather_ngram");
     const int heads = (ngram.ngram_size - 1) * ngram.heads_per_ngram;
@@ -7457,9 +7556,8 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     axera_timer hash_timer(df7_prof_gen ? "df7 ver prep: ngram hash" : "qwen4exp host_ngram_hash");
     qwen4exp_ngram::phase_probe hash_probe;
     if (ngram_trace) hash_probe.start();
-    auto do_hash = [&](int64_t i) {
-        thread_local std::vector<int64_t> ctx;
-        thread_local std::vector<int64_t> rows;
+    auto compute_token_rows = [&](int64_t i, std::vector<int64_t> & ctx,
+                                  std::vector<int64_t> & rows) {
         ctx.resize((size_t) ngram.ngram_size);
         rows.resize((size_t) heads);
         const int64_t p = c0 + i;
@@ -7488,13 +7586,37 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
                 GGML_ABORT("axera qwen4exp: n-gram row %lld outside [0, %lld)\n", (long long) row,
                            (long long) ple_table->ne[1]);
             }
-            rows_all[(size_t) i * heads + h] = row;
         }
     };
-    if (T <= 4) {
-        for (int i = 0; i < T; ++i) do_hash(i);
-    } else {
-        axera_host_pool().run(T, do_hash);
+    auto do_hash = [&](int64_t i) {
+        thread_local std::vector<int64_t> ctx;
+        thread_local std::vector<int64_t> rows;
+        compute_token_rows(i, ctx, rows);
+        for (int h = 0; h < heads; ++h) {
+            rows_all[(size_t) i * heads + h] = rows[h];
+        }
+    };
+    // The pread path is latency-bound: every row is a random 4 KiB page on
+    // SSD.  Fusing the hash into the 128 row jobs lets the first pread start
+    // immediately instead of after a separate 8-task hash dispatch.  Each
+    // worker memoizes one token (its k/heads sequence is non-decreasing), so
+    // the redundant hash work is a few microseconds spread over the pool.
+    // rows_all is still built whenever the mmap tracker or byte check uses
+    // it.
+    const bool ple_mmap_track = !ple_pread_enabled || ple_pread_track;
+    static const bool fuse_hash_env = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_FUSE_HASH");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    const bool fuse_hash = fuse_hash_env && ple_pread_enabled && !ple_mmap_track;
+    // The byte check still fills rows_all with the reference hash so the fused
+    // path can be verified row by row below.
+    if (!fuse_hash || ple_bytecheck) {
+        if (T <= 4) {
+            for (int i = 0; i < T; ++i) do_hash(i);
+        } else {
+            qwen4exp_ple_pool().run(T, do_hash);
+        }
     }
     hash_timer.stop();
     const double hash_ms = ngram_trace ? hash_probe.ms() : 0.0;
@@ -7504,7 +7626,29 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     if (ngram_trace) page_probe.start();
     std::vector<uint32_t> cold_pages;
     size_t io_page_count = 0;
-    track_ple_pages(rows_all, T, heads, cold_pages);
+    // The pread path never touches the mapping, so the PTE tracker, the
+    // POPULATE/WILLNEED prefault and the cap eviction do not affect the rows
+    // it reads.  Skip all three; the kernel page cache and its LRU own the
+    // file pages.  PREAD_TRACK=1 restores the combined mmap+pread behavior.
+    if (ple_mmap_track) {
+        track_ple_pages(rows_all, T, heads, cold_pages);
+    }
+    // Async WILLNEED on the file descriptor primes the kernel readahead for
+    // all 128 random pages without blocking on them; each pread then finds
+    // its page either resident or already in flight, which raises the I/O
+    // queue depth beyond the worker count.  Needs rows_all, so it is only
+    // used with the non-fused hash path.
+    static const bool pread_willneed = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_PLE_PREAD_WILLNEED");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    if (ple_pread_enabled && pread_willneed && !fuse_hash) {
+        qwen4exp_ple_pool().run((int64_t) rows_all.size(), [&](int64_t k) {
+            const int64_t off = ple_pread_handle.off + rows_all[(size_t) k] * ple_row_bytes;
+            (void) posix_fadvise(ple_pread_handle.fd, (off_t) off, (off_t) ple_row_bytes,
+                                 POSIX_FADV_WILLNEED);
+        });
+    }
     if (ple_cache_enabled && (ple_cache_populate || ple_cache_willneed) && !cold_pages.empty()) {
         // A hot page cache is the common second-request case: the tracker is
         // per process, so it calls every page "new".  mincore() tells us which
@@ -7516,7 +7660,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         const std::vector<qwen4exp_ple_pages::range> runs =
             qwen4exp_ple_pages::coalesce_pages(io_pages, ple_page_size, ple_cache_bytes);
         if (ple_cache_populate) {
-            axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
+            qwen4exp_ple_pool().run((int64_t) runs.size(), [&](int64_t i) {
                 const qwen4exp_ple_pages::range & r = runs[(size_t) i];
                 uint8_t * p = (uint8_t *) ple_cache_base + r.off;
                 if (madvise(p, r.bytes, MADV_POPULATE_READ) != 0) {
@@ -7525,7 +7669,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
                 }
             });
         } else {
-            axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
+            qwen4exp_ple_pool().run((int64_t) runs.size(), [&](int64_t i) {
                 const qwen4exp_ple_pages::range & r = runs[(size_t) i];
                 (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_WILLNEED);
             });
@@ -7547,7 +7691,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         io_page_count = pages.size();
         const std::vector<qwen4exp_ple_pages::range> runs =
             qwen4exp_ple_pages::coalesce_pages(pages, ple_page_size, ple_cache_bytes);
-        axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
+        qwen4exp_ple_pool().run((int64_t) runs.size(), [&](int64_t i) {
             const qwen4exp_ple_pages::range & r = runs[(size_t) i];
             (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_WILLNEED);
         });
@@ -7558,20 +7702,127 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     axera_timer convert_timer(df7_prof_gen ? "df7 ver prep: ngram convert" : "qwen4exp host_ngram_convert");
     qwen4exp_ngram::phase_probe convert_probe;
     if (ngram_trace) convert_probe.start();
-    axera_host_pool().run(T, [&](int64_t i) {
-        ggml_bf16_t * dst = pleb.data() + (size_t) i * heads * index_row;
-        const int64_t * rows = rows_all.data() + (size_t) i * heads;
-        for (int h = 0; h < heads; ++h) {
-            if (prefetch && h + PREFETCH_ROWS < heads) {
-                const uint8_t * src = ple_data + (size_t) rows[h + PREFETCH_ROWS] * ple_row_bytes;
+    static const bool parallel_rows = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_PARALLEL_ROWS");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    auto read_q8_row = [&](int64_t row, std::vector<uint8_t> & buf) -> const uint8_t * {
+        if (!ple_pread_enabled) {
+            return ple_data + (size_t) row * ple_row_bytes;
+        }
+        buf.resize((size_t) ple_row_bytes);
+        const int64_t off = ple_pread_handle.off + row * ple_row_bytes;
+        size_t got = 0;
+        while (got < buf.size()) {
+            const ssize_t n = pread(ple_pread_handle.fd, buf.data() + got, buf.size() - got,
+                                    (off_t) (off + (int64_t) got));
+            if (n <= 0) {
+                break;
+            }
+            got += (size_t) n;
+        }
+        return got == buf.size() ? buf.data() : ple_data + (size_t) row * ple_row_bytes;
+    };
+    static std::atomic<uint64_t> ple_call_seq{0};
+    const uint64_t ple_call_id = ple_call_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    auto fused_row = [&](int64_t i, int h) -> int64_t {
+        thread_local std::vector<int64_t> fctx;
+        thread_local std::vector<int64_t> frows;
+        thread_local int64_t last_i = -1;
+        thread_local uint64_t last_call = 0;
+        // The memo must not survive into the next gather: the row addresses
+        // depend on the token history at that call's c0.
+        if (last_call != ple_call_id || last_i != i) {
+            compute_token_rows(i, fctx, frows);
+            last_i = i;
+            last_call = ple_call_id;
+        }
+        return frows[(size_t) h];
+    };
+    std::atomic<size_t> fuse_row_mismatch{0};
+    auto cache_slot = [&](int64_t row) -> size_t {
+        uint64_t z = (uint64_t) row + 0x9e3779b97f4a7c15ull;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return (size_t) (z ^ (z >> 31)) & ple_row_cache_mask;
+    };
+    auto cache_lookup = [&](int64_t row, ggml_bf16_t * dst) -> bool {
+        if (!ple_row_cache_enabled) {
+            return false;
+        }
+        const size_t slot = cache_slot(row);
+        std::lock_guard<std::mutex> lock(ple_row_cache_mu[slot & 63]);
+        ple_row_slot & s = ple_row_cache[slot];
+        if (s.key != row) {
+            return false;
+        }
+        std::memcpy(dst, s.row.data(), (size_t) index_row * sizeof(ggml_bf16_t));
+        ple_row_cache_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+    auto cache_store = [&](int64_t row, const ggml_bf16_t * src) {
+        if (!ple_row_cache_enabled) {
+            return;
+        }
+        const size_t slot = cache_slot(row);
+        std::lock_guard<std::mutex> lock(ple_row_cache_mu[slot & 63]);
+        ple_row_slot & s = ple_row_cache[slot];
+        if (s.key != row) {
+            std::memcpy(s.row.data(), src, (size_t) index_row * sizeof(ggml_bf16_t));
+            s.key = row;
+        }
+        ple_row_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    };
+    auto convert_row = [&](int64_t k) {
+        const int64_t i = k / heads;
+        const int h = (int) (k % heads);
+        const int64_t row = fuse_hash ? fused_row(i, h) : rows_all[(size_t) k];
+        if (fuse_hash && ple_bytecheck && row != rows_all[(size_t) k]) {
+            fuse_row_mismatch.fetch_add(1, std::memory_order_relaxed);
+        }
+        ggml_bf16_t * dst = pleb.data() + (size_t) i * heads * index_row + (size_t) h * index_row;
+        if (!cache_lookup(row, dst)) {
+            if (prefetch && !ple_pread_enabled && h + PREFETCH_ROWS < heads) {
+                const uint8_t * src = ple_data + (size_t) rows_all[(size_t) k + PREFETCH_ROWS] * ple_row_bytes;
                 __builtin_prefetch(src, 0, 1);
                 __builtin_prefetch(src + 64, 0, 1);
                 __builtin_prefetch(src + 128, 0, 1);
             }
-            q8_row(ple_data + (size_t) rows[h] * ple_row_bytes, index_row,
-                   dst + (size_t) h * index_row);
+            thread_local std::vector<uint8_t> q8buf;
+            q8_row(read_q8_row(row, q8buf), index_row, dst);
+            cache_store(row, dst);
         }
-    });
+    };
+    if (parallel_rows) {
+        qwen4exp_ple_pool().run((int64_t) rows_all.size(), convert_row);
+    } else {
+        qwen4exp_ple_pool().run(T, [&](int64_t i) {
+            for (int h = 0; h < heads; ++h) {
+                convert_row((int64_t) i * heads + h);
+            }
+        });
+    }
+    if (ple_bytecheck) {
+        std::vector<ggml_bf16_t> check(pleb.size());
+        qwen4exp_ple_pool().run((int64_t) rows_all.size(), [&](int64_t k) {
+            thread_local std::vector<uint8_t> q8buf;
+            q8_row(read_q8_row(rows_all[(size_t) k], q8buf), index_row,
+                   check.data() + (size_t) k * index_row);
+        });
+        const size_t bytes = pleb.size() * sizeof(ggml_bf16_t);
+        size_t bad = 0;
+        const uint8_t * a = (const uint8_t *) pleb.data();
+        const uint8_t * b = (const uint8_t *) check.data();
+        for (size_t j = 0; j < bytes; ++j) {
+            bad += a[j] != b[j];
+        }
+        if (ple_bytecheck_lines < 8) {
+            std::fprintf(stderr, "qwen4exp ple bytecheck T=%d rows=%zu bytes=%zu bad=%zu fuse_row_bad=%zu\\n",
+                         T, rows_all.size(), bytes, bad,
+                         fuse_row_mismatch.load(std::memory_order_relaxed));
+            ++ple_bytecheck_lines;
+        }
+    }
     convert_timer.stop();
     const double convert_ms = ngram_trace ? convert_probe.ms() : 0.0;
     const long   convert_flt = ngram_trace ? convert_probe.faults() : 0;
@@ -7584,7 +7835,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     // we only drop the process's PTEs (MADV_DONTNEED); the kernel page cache
     // is left alone so the next process can reuse it.  PLE_EVICT_FADVISE=1
     // restores the old aggressive file-range trim.
-    if (ple_cache_enabled) {
+    if (ple_cache_enabled && ple_mmap_track) {
         std::vector<qwen4exp_ple_pages::range> evicted;
         ple_cache.evict_to_cap(evicted);
         for (const qwen4exp_ple_pages::range & r : evicted) {
@@ -7611,12 +7862,14 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
         std::fprintf(stderr,
                      "qwen4exp ngram: T=%d rows=%zu hash=%.3f ms/%ld flt pages=%.3f ms/%ld flt "
                      "(cold=%zu io=%zu) convert=%.3f ms/%ld flt(%s) evict=%.3f ms/%ld flt "
-                     "(pages=%zu) pop=%d will=%d\n",
+                     "(pages=%zu) pop=%d will=%d cache=%llu/%llu\n",
                      T, rows_all.size(), hash_ms, hash_flt, page_ms, page_flt, cold_pages.size(),
                      io_page_count, convert_ms, convert_flt,
                      qwen4exp_ngram::fault_owner(ple_cache_populate, ple_cache_willneed),
                      evict_ms, evict_flt, evicted_pages, (int) ple_cache_populate,
-                     (int) ple_cache_willneed);
+                     (int) ple_cache_willneed,
+                     (unsigned long long) ple_row_cache_hits.load(std::memory_order_relaxed),
+                     (unsigned long long) ple_row_cache_misses.load(std::memory_order_relaxed));
     }
     if (ple_cache_enabled && !ple_resident.empty()) {
         // These rows were just read through the mapping; remember that for

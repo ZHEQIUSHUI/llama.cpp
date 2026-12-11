@@ -29,6 +29,10 @@ extern "C" void axera_prof_df7_gen_set(int v) {
     g_axera_prof_df7_gen = v != 0;
 }
 
+extern "C" int axera_prof_df7_gen_active(void) {
+    return g_axera_prof_df7_gen ? 1 : 0;
+}
+
 // ---- the runtime's asynchronous Task-ID API (resolved at run time: the BSP's headers predate it) ----
 namespace {
 

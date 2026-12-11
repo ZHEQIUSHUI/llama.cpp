@@ -5613,12 +5613,18 @@ private:
         int ret = 0;
         {
             common_speculative_prof_timer tt(df7_gen_batch ? "df7 server: target llama_process" : nullptr);
+            common_speculative_prof_timer ty(df7_gen_batch ? "df11 server: yield_to_queue" : nullptr);
             if (df7_gen_batch) {
                 axera_prof_df7_gen_set(1);
             }
             queue_tasks.yield_to_queue([&]() {
-                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                ty.stop();
+                {
+                    common_speculative_prof_timer tp(df7_gen_batch ? "df11 server: llama_process" : nullptr);
+                    ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                }
                 if (ret == 0 && has_output) {
+                    common_speculative_prof_timer ts(df7_gen_batch ? "df11 server: llama_synchronize" : nullptr);
                     llama_synchronize(ctx_tgt);
                 }
             });

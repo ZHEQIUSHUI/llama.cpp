@@ -27,6 +27,8 @@
 #include <string>
 #include <unordered_map>
 
+extern "C" int axera_prof_df7_gen_active(void) __attribute__((weak));
+
 static int llama_backend_state_status(ggml_backend_t backend);
 
 //
@@ -2199,15 +2201,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    // LLAMA_GRAPH_PROF=1: where a single-token decode's host time goes outside the backend graph timer
-    static const bool dprof = getenv("LLAMA_GRAPH_PROF") != nullptr;
+    // LLAMA_GRAPH_PROF=1: where a 1..8-row decode's host time goes outside the backend graph timer.
+    // Only count generation decodes: the server marks them through the Axera backend
+    // (df7_gen_batch), so prompt chunks, whose 8-row ubatches would otherwise dominate
+    // the averages, are excluded.
+    static const bool dprof_env = getenv("LLAMA_GRAPH_PROF") != nullptr;
+    const bool dprof = dprof_env &&
+        (!axera_prof_df7_gen_active || axera_prof_df7_gen_active());
     struct dprof_acc {
         int64_t n = 0, batch = 0, reserve = 0, mem_update = 0, mem_init = 0, out_reserve = 0, ubatch = 0, tail = 0;
         int64_t between = 0;
     };
     static dprof_acc dp;
     static int64_t   dp_prev_exit = 0;
-    const int64_t    dp_t0 = dprof && batch_inp.tokens.size() == 1 ? ggml_time_us() : 0;
+    const int64_t    dp_t0 = dprof && batch_inp.tokens.size() <= 8 ? ggml_time_us() : 0;
     if (dprof && dp_t0 && dp_prev_exit) {
         dp.between += dp_t0 - dp_prev_exit;
     }
@@ -2439,7 +2446,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
-        dp_t6 = dprof && dp_t0 && n_tokens_all == 1 ? ggml_time_us() : 0;
+        dp_t6 = dprof && dp_t0 ? ggml_time_us() : 0;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2690,7 +2697,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
 
-    if (dprof && dp_t0 && n_tokens_all == 1) {
+    if (dprof && dp_t0) {
         const int64_t t7 = ggml_time_us();
         dp.n++;
         dp.batch       += dp_t1 - dp_t0;
@@ -2703,8 +2710,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         dp_prev_exit = t7;
         if (dp.n % 32 == 0) {
             fprintf(stderr,
-                    "decode prof: batch %.3f, reserve %.3f, mem update %.3f, mem init %.3f, out %.3f, "
-                    "ubatch %.3f, between %.3f, tail %.3f ms/token (%lld)\n",
+                    "decode prof: rows %u batch %.3f, reserve %.3f, mem update %.3f, mem init %.3f, out %.3f, "
+                    "ubatch %.3f, between %.3f, tail %.3f ms/step (%lld)\n",
+                    n_tokens_all,
                     dp.batch / 1e3 / dp.n, dp.reserve / 1e3 / dp.n, dp.mem_update / 1e3 / dp.n,
                     dp.mem_init / 1e3 / dp.n, dp.out_reserve / 1e3 / dp.n, dp.ubatch / 1e3 / dp.n,
                     dp.between / 1e3 / dp.n, dp.tail / 1e3 / dp.n, (long long) dp.n);
