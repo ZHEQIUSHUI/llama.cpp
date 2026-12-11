@@ -298,7 +298,12 @@ identical.  They must not be added.
 ## Delivery
 
 - Code commit: `a9aa0acef` (`qwen4exp: remove redundant DFlash host cache flushes`)
-- Report commit: HEAD after this file is committed
+- Report HEAD: the commit that adds this file
 - Server: `/data2/qsmall/q4a35/df9/build-aarch64/bin/llama-server`
-- md5: `c634e1f703a2db7e4254be3933cd217b` (aarch64 ELF, 17,948,072 B)
+- md5: `77cf79f9234c17e353468d7f4759ba1b` (aarch64 ELF, rebuilt from `a9aa0acef`)
+- Main board measurements used the pre-commit build of the same source,
+  md5 `c634e1f703a2db7e4254be3933cd217b`.  The only difference after the
+  commit is the git version string embedded by the build.  The deliverable
+  binary was smoke-tested as `df9_smoke`: df chat, `valid=1`, `step_ms=53.828`,
+  `tok/s=46.444`, accepted=153, drafts=102, AL=2.500.
 - Not pushed.
