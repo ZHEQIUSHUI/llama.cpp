@@ -1682,6 +1682,9 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
             verify_rows = 0;
             return;
         }
+        if (std::getenv("GGML_AXERA_DFTAIL_DEBUG")) {
+            fprintf(stderr, "DFTAIL begin ctx_next=%d prompt=%zu\n", (int) ctx_next, prompt.size());
+        }
         if (ctx_next != (llama_pos) prompt.size()) {
             spec_dflash_reset();
             ctx_next = 0;
@@ -1712,6 +1715,61 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
         }
 
         const int32_t n = batch.size();
+        static const int prompt_tail_env = [] {
+            const char * e = std::getenv("GGML_AXERA_DFLASH_PROMPT_TAIL");
+            return e && *e ? std::atoi(e) : 0;
+        }();
+        static const bool dbg_tail = std::getenv("GGML_AXERA_DFTAIL_DEBUG") != nullptr;
+        if (dbg_tail && n > backend_n_max + 1) {
+            fprintf(stderr, "DFTAIL process n=%d env=%d out_last=%d pos0=%d ctx_valid=%d\n", n, prompt_tail_env,
+                    (int) batch.tokens[(size_t) n - 1].output, (int) batch.tokens[0].pos[0], (int) ctx_valid);
+        }
+        if (n > backend_n_max + 1 && prompt_tail_env > 0 && batch.tokens[(size_t) n - 1].output) {
+            // Wide final prompt batch: the backend sent its last rows through the
+            // tap kernel.  Start the draft context from those rows.
+            const int32_t k_rows = std::min<int32_t>(prompt_tail_env, n - 1);
+            const int32_t r0     = n - k_rows;
+            tap_positions.resize((size_t) k_rows);
+            for (int32_t i = 0; i < k_rows; ++i) {
+                if (batch.tokens[(size_t) (r0 + i)].seq_id != 0) {
+                    ctx_valid = false;
+                    return true;
+                }
+                tap_positions[(size_t) i] = batch.tokens[(size_t) (r0 + i)].pos[0];
+                if (i > 0 && tap_positions[(size_t) i] != tap_positions[(size_t) i - 1] + 1) {
+                    ctx_valid = false;
+                    return true;
+                }
+            }
+            spec_dflash_reset();
+            const size_t row_taps_w = (size_t) n_taps * (size_t) n_embd;
+            taps.resize((size_t) k_rows * row_taps_w);
+            for (int32_t k = 0; k < n_taps; ++k) {
+                const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) tap_layers[k]);
+                if (!layer) {
+                    ctx_valid = false;
+                    return true;
+                }
+                for (int32_t r = 0; r < k_rows; ++r) {
+                    std::memcpy(taps.data() + (size_t) r * row_taps_w + (size_t) k * n_embd,
+                                layer + (size_t) (r0 + r) * n_embd,
+                                (size_t) n_embd * sizeof(float));
+                }
+            }
+            for (int32_t b = 0; b < k_rows; b += 8) {
+                const int32_t m = std::min<int32_t>(8, k_rows - b);
+                if (!spec_dflash_context(taps.data() + (size_t) b * row_taps_w, tap_positions.data() + b, m)) {
+                    LOG_WRN("%s: dflash_context failed on the prompt tail; drafting disabled\n", __func__);
+                    ctx_valid = false;
+                    return true;
+                }
+            }
+            ctx_valid   = true;
+            ctx_next    = tap_positions.back() + 1;
+            verify_pos0 = tap_positions[0];
+            verify_rows = k_rows;
+            return true;
+        }
         if (n > backend_n_max + 1) {
             if (!warned_wide) {
                 LOG_WRN("%s: target batch of %d rows exceeds the %d-row tap kernel -- drafting stays off. "
@@ -1801,6 +1859,13 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
                 continue;
             }
             dp.result->clear();
+        }
+        static int dbg_draft_n = 0;
+        if (std::getenv("GGML_AXERA_DFTAIL_DEBUG") && dbg_draft_n < 6) {
+            ++dbg_draft_n;
+            fprintf(stderr, "DFTAIL draft ctx_valid=%d n_seq=%d drafting=%d rq=%d pos0=%d ctx_next=%d n_max=%d id_last=%d\n",
+                    (int) ctx_valid, (int) n_seq, (int) dparams[0].drafting, (int) (dparams[0].result_q != nullptr),
+                    (int) dparams[0].pos0, (int) ctx_next, (int) dparams[0].n_max, (int) dparams[0].id_last);
         }
         if (!ctx_valid || n_seq != 1) {
             return;

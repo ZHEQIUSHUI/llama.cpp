@@ -2215,7 +2215,6 @@ void qwen4exp::state_commit(int64_t n_cells) {
 }
 
 size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
-    const_cast<qwen4exp *>(this)->gdn_pend_flush();
     (void) flags;
     const size_t total = state_size(0);
     if (!total || !dst || size < total) {
@@ -2227,6 +2226,7 @@ size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
     if (ver_pending && cell > ver_c0 && cell <= ver_c0 + ver_rows) {
         verify_rewind(cell);
     }
+    const_cast<qwen4exp *>(this)->gdn_pend_flush();
     const int64_t used_cells = cell;
     const int32_t qsa_pages = qsa_pages_for_context();
     uint8_t * o = (uint8_t *) dst;
@@ -7364,7 +7364,9 @@ void qwen4exp::gdn_pend_flush() {
         return;
     }
     if (gdn_pend_accept < 0 || gdn_pend_accept >= 8) {
-        gdn_pend_valid = false;
+        // The round is not resolved yet: gdn_state still is the pre-round state,
+        // which is what a snapshot taken now must see.  Keep the pending update
+        // so a later verify_rewind() can still commit it.
         return;
     }
     axera_timer tf(df7_prof_gen ? "df7 gdn pend: host flush" : nullptr);
@@ -8840,7 +8842,31 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         }
         state_owner = state_side::decode;
         axera_timer tv4(df7_prof_gen ? "df7 ver total: fused call" : nullptr);
-        run_verify4_loop40(c0, 0, T, lin.data(), nullptr, false);
+        // A prompt batch (only its last row is wanted) goes through the verify
+        // kernel one row at a time: row 0 always has its complete expert set, so
+        // the committed state is the lossless one, and the draft still gets the
+        // taps of every prompt token.
+        static const bool prompt_rowwise_env = [] {
+            const char * e = std::getenv("GGML_AXERA_DFLASH_PROMPT_ROWWISE");
+            return e && *e && std::atoi(e) != 0;
+        }();
+        const bool prompt_rowwise = prompt_rowwise_env && dflash_active && !ver4_segmented && T > 1 &&
+                                    (n_out == 0 || (n_out == 1 && graph_to_out[T - 1] >= 0));
+        const int  ver_row_base = prompt_rowwise ? T - 1 : 0;
+        if (prompt_rowwise) {
+            const size_t th_n = tok_hist.size();
+            const std::vector<int32_t> ph_keep = pos_hist;
+            for (int r = 0; r < T; ++r) {
+                run_verify4_loop40(c0 + r, r, 1, lin.data() + r, nullptr, false);
+                if (r + 1 < T) {
+                    verify_rewind(c0 + r + 1);
+                    tok_hist.resize(th_n);
+                    pos_hist = ph_keep;
+                }
+            }
+        } else {
+            run_verify4_loop40(c0, 0, T, lin.data(), nullptr, false);
+        }
         tv4.stop();
         static int dbg_verify_n = 0;
         if (getenv("GGML_AXERA_DFLASH_DEBUG") && dbg_verify_n < 8) {
@@ -8861,7 +8887,11 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         // run_verify4_loop40 exports taps per (possibly segmented) call.
         if (active_h_nextn && !ver4_segmented) {
             axera_timer th(df7_prof_gen ? "df7 ver readback: h_nextn export" : nullptr);
-            export_h_nextn_rows(ver4_res[1], 0, 0, T);
+            if (prompt_rowwise) {
+                export_h_nextn_rows(ver4_res[1], 0, T - 1, 1);
+            } else {
+                export_h_nextn_rows(ver4_res[1], 0, 0, T);
+            }
         }
         const axera_cmm & src_logits   = ver4_segmented ? ver4_batch_logits   : ver4_logits;
         const axera_cmm & src_top_ids  = ver4_segmented ? ver4_batch_top_ids  : ver4_top_ids;
@@ -8873,7 +8903,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             axera_timer tr(df7_prof_gen ? "df7 ver readback: row select" : nullptr);
             for (int row_idx = 0; row_idx < T; ++row_idx) {
                 if (graph_to_out[row_idx] >= 0) {
-                    src_rows[pub_n] = row_idx;
+                    src_rows[pub_n] = row_idx - ver_row_base;
                     dst_rows[pub_n] = graph_to_out[row_idx];
                     ++pub_n;
                 }
@@ -9027,9 +9057,26 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                          (long long) c0, T, (long long) lead_rows, (int) partial_prefill,
                          partial_env && *partial_env ? partial_env : "default");
         }
+        // DFlash needs the HC taps of the most recent prompt tokens as draft
+        // context.  A prompt batch wider than the verify kernel therefore sends
+        // its last rows through the verify kernel in 8-row chunks (exactly what
+        // an 8-token ubatch does) and everything before them through the
+        // normal prefill/decode plan.
+        static const int dflash_prompt_tail_env = [] {
+            const char * e = std::getenv("GGML_AXERA_DFLASH_PROMPT_TAIL");
+            return e && *e ? std::atoi(e) : 0;
+        }();
+        if (std::getenv("GGML_AXERA_DFTAIL_DEBUG") && T > ver4_batch_rows) {
+            std::fprintf(stderr, "DFTAIL plan c0=%lld T=%d env=%d dflash=%d loop40=%d seg=%d mrope=%d n_out=%d last_out=%d\n",
+                         (long long) c0, T, dflash_prompt_tail_env, (int) dflash_active, (int) has_ver4_loop40,
+                         (int) ver4_segmented, (int) mrope, n_out, graph_to_out[T - 1]);
+        }
+        const int hy_tail = (dflash_prompt_tail_env > 0 && dflash_active && has_ver4_loop40 && !ver4_segmented &&
+                             !mrope && T > ver4_batch_rows && n_out == 1 && graph_to_out[T - 1] == 0)
+            ? std::min(dflash_prompt_tail_env, T - 1) : 0;
         std::vector<qwen4exp_state::batch_part> parts;
         try {
-            parts = qwen4exp_state::plan_batch(c0, T, tail_prefill && layered_plan.layer_first,
+            parts = qwen4exp_state::plan_batch(c0, T - hy_tail, tail_prefill && layered_plan.layer_first,
                                                partial_prefill);
         } catch (const std::invalid_argument & err) {
             GGML_ABORT("axera qwen4exp: %s\n", err.what());
@@ -9118,6 +9165,63 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 prof_tail_decode_ms += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tail_t0).count();
             }
+        }
+        if (hy_tail > 0) {
+            if (state_owner == state_side::prefill) {
+                copy_prefill_to_decode(true);
+            }
+            state_owner = state_side::decode;
+            const size_t th_n = tok_hist.size();
+            const std::vector<int32_t> ph_keep = pos_hist;
+            const bool dbg_tail = std::getenv("GGML_AXERA_DFTAIL_DEBUG") != nullptr;
+            int n_last = 0;
+            for (int r = T - hy_tail; r < T; r += n_last) {
+                n_last = std::min(ver4_batch_rows, T - r);
+                run_verify4_loop40(c0 + r, r, n_last, lin.data() + r, nullptr, false);
+                // the call exported its taps to graph rows [0, n); the draft
+                // context reads them at the rows of this batch
+                export_ver4_taps_at(n_last, 0, r);
+                if (r + n_last < T) {
+                    verify_rewind(c0 + r + n_last);
+                    tok_hist.resize(th_n);
+                    pos_hist = ph_keep;
+                }
+                if (dbg_tail) {
+                    invalidate_range(ver4_top_ids, ver4_top_ids->vir, ver4_top_ids_b);
+                    invalidate_range(ver4_top_vals, ver4_top_vals->vir, ver4_top_vals_b);
+                    std::fprintf(stderr, "DFTAIL backend c0=%lld T=%d r=%d n=%d top0=%d:%.4f toplast=%d:%.4f\n",
+                                 (long long) c0, T, r, n_last, ((const int32_t *) ver4_top_ids->vir)[0],
+                                 ((const float *) ver4_top_vals->vir)[0],
+                                 ((const int32_t *) ver4_top_ids->vir)[n_last - 1],
+                                 ((const float *) ver4_top_vals->vir)[n_last - 1]);
+                }
+            }
+            int  src1[1] = { n_last - 1 };
+            int  dst1[1] = { 0 };
+            bool fast1   = false;
+            if (ver4_head_has_argmax && axera::argmax_wanted()) {
+                invalidate_range(ver4_top_ids, ver4_top_ids->vir, ver4_top_ids_b);
+                invalidate_range(ver4_top_vals, ver4_top_vals->vir, ver4_top_vals_b);
+                int32_t pid  = ((const int32_t *) ver4_top_ids->vir)[n_last - 1];
+                float   pval = ((const float *) ver4_top_vals->vir)[n_last - 1];
+                if (axera::argmax_publish(&pid, &pval, 1, logits->data, (size_t) logits->nb[1])) {
+                    float * d = (float *) logits->data;
+                    if (pid >= 0 && pid < vocab) {
+                        d[pid] = pval;
+                    }
+                    if (ggml_backend_buffer_is_axera(logits->buffer)) {
+                        auto * bctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
+                        bctx->clean_p     = logits->data;
+                        bctx->clean_n     = (size_t) logits->nb[1];
+                        bctx->clean_epoch = axera_graph_epoch;
+                    }
+                    fast1 = true;
+                }
+            }
+            if (!fast1) {
+                publish_many(ver4_logits, src1, dst1, 1, logits, c0 + T - n_last);
+            }
+            cell = c0 + T;
         }
         // Optional: pay the prefill -> decode state transition (per-layer
         // memcpy + CMM invalidate/flush) at the end of the prompt instead of
