@@ -835,6 +835,16 @@ class qwen4exp final : public model {
     // committed state of each verify round and compare every row's argmax.
     // All buffers are private so the diagnostic never perturbs the live state.
     bool                               dflash_decode_round = false;
+    // GDN deferred commit (verify kernel built with ME_GDN_PEND): the kernel keeps
+    // the 8-row update factors in gdn_state_row0 and applies the accepted prefix at
+    // the start of the next verify call; any other consumer of gdn_state first
+    // gets the pending update applied on the host.
+    bool                               gdn_pend_on = getenv("GGML_AXERA_Q4E_GDN_PEND") && atoi(getenv("GGML_AXERA_Q4E_GDN_PEND")) != 0;
+    bool                               gdn_pend_valid = false;
+    int                                gdn_pend_accept = -1;
+    void gdn_pend_prepare();
+    void gdn_pend_after();
+    void gdn_pend_flush();
     // df7 measurement-only: snapshot of dflash_decode_round at compute() entry
     // (i.e. before verify_rewind() clears it) and a per-request "generation has
     // started" latch so post-decode draft-context appends can exclude prompt work.
@@ -1988,6 +1998,8 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
 }
 
 void qwen4exp::reset_state() {
+    gdn_pend_valid = false;
+    gdn_pend_accept = -1;
     axera_timer reset_timer("qwen4exp host_reset_state");
     auto flag = [](const char * name, bool def) {
         const char * e = std::getenv(name);
@@ -2203,6 +2215,7 @@ void qwen4exp::state_commit(int64_t n_cells) {
 }
 
 size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
+    const_cast<qwen4exp *>(this)->gdn_pend_flush();
     (void) flags;
     const size_t total = state_size(0);
     if (!total || !dst || size < total) {
@@ -2280,6 +2293,8 @@ size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
 }
 
 size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
+    gdn_pend_valid = false;
+    gdn_pend_accept = -1;
     (void) flags;
     if (!src || size < sizeof(q4e_state_header) || state_pre.empty()) {
         return 0;
@@ -2744,6 +2759,7 @@ bool qwen4exp::nondet_compare_run(int run) {
 }
 
 void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
+    gdn_pend_flush();
     axera_timer timer("qwen4exp host_state_pre_to_dec");
     if (state_shared) {
         return;
@@ -2772,6 +2788,7 @@ void qwen4exp::copy_prefill_to_decode(bool invalidate_prefill) {
 }
 
 void qwen4exp::copy_decode_to_prefill(bool invalidate_decode) {
+    gdn_pend_flush();
     axera_timer timer("qwen4exp host_state_dec_to_pre");
     if (state_shared) {
         return;
@@ -3514,6 +3531,7 @@ void qwen4exp::run_layered_call(const qwen4exp_layers::plan & p, layered_runtime
 void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int32_t * positions,
                                    const int32_t * pos4, bool mrope, const int32_t * out_rows,
                                    ggml_tensor * logits) {
+    gdn_pend_flush();
     if (c0 % PAGE != 0 && T > PAGE - c0 % PAGE) {
         GGML_ABORT("axera qwen4exp: unaligned layered prefill at cell %lld spans %d rows past its page\n",
                    (long long) c0, T);
@@ -4027,6 +4045,7 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
 }
 
 void qwen4exp::run_layered_decode(int64_t c0, int src_row) {
+    gdn_pend_flush();
     auto set_i32 = [&](const char * name, int32_t v) {
         auto it = dyn_dec.find(name);
         if (it != dyn_dec.end()) {
@@ -4325,6 +4344,7 @@ bool qwen4exp::run_dec_head_topk() {
 }
 
 void qwen4exp::run_layered_loop40_kernel(int64_t c0) {
+    gdn_pend_flush();
     if (c0 < 0 || c0 >= context) {
         GGML_ABORT("axera qwen4exp: decode cell %lld outside -c %lld\n",
                    (long long) c0, (long long) context);
@@ -4494,6 +4514,7 @@ void qwen4exp::run_layered_decode_selfcheck(int64_t c0) {
 }
 
 void qwen4exp::run_layered_verify(int64_t c0, int src_row) {
+    gdn_pend_flush();
     GGML_ASSERT(layered_ver);
     const int rows = layered_ver_plan.rows;
     auto set_i32 = [&](const char * name, int32_t v) {
@@ -6605,7 +6626,9 @@ void qwen4exp::run_verify4_segment(int64_t c0_seg, int src_row, int nseg, int ba
 
     {
         axera_timer tloop("qwen4exp ver_loop40");
+        gdn_pend_prepare();
         ver4_loop_k->run(ver4_loop_in, ver4_loop_out, "qwen4exp ver_loop40");
+        gdn_pend_after();
     }
     {
         axera_timer thead(df7_prof_gen ? "qwen4exp ver_head_dec" : nullptr);
@@ -6743,7 +6766,9 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
     }
     {
         axera_timer tloop(df7_prof_gen ? "df7 ver kernel: loop submit-return" : nullptr);
+        gdn_pend_prepare();
         ver4_loop_k->run(ver4_loop_in, ver4_loop_out, "qwen4exp ver_loop40");
+        gdn_pend_after();
     }
     {
         axera_timer tgap(df7_prof_gen ? "df7 ver host: loop-to-head gap" : nullptr);
@@ -6888,6 +6913,7 @@ void qwen4exp::enqueue_ple_prefetch_tail(const std::vector<int64_t> & tail) {
 }
 
 ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
+    gdn_pend_flush();
     if (!inited || dummy_active()) {
         const char * mtp_env = std::getenv("GGML_AXERA_Q4E_MTP");
         const bool mtp_on = !mtp_env || !*mtp_env || std::atoi(mtp_env) != 0;
@@ -7305,6 +7331,102 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
     return GGML_STATUS_SUCCESS;
 }
 
+void qwen4exp::gdn_pend_prepare() {
+    if (!gdn_pend_on) {
+        return;
+    }
+    auto it = ver4_scratch.find("gdn_state_sel");
+    if (it == ver4_scratch.end()) {
+        GGML_ABORT("axera qwen4exp: GDN_PEND needs the gdn_state_sel scratch input\n");
+    }
+    float * p = (float *) it->second->vir;
+    memset(p, 0, 16 * sizeof(float));
+    // A round that was never rewound leaves gdn_state at its pre-round value,
+    // exactly as the row-bank path did: its pending update is simply dropped.
+    if (gdn_pend_valid && gdn_pend_accept >= 0 && gdn_pend_accept < 8) {
+        p[gdn_pend_accept] = 1.0f;
+    } else {
+        p[8] = 1.0f;
+    }
+    flush_range(it->second, p, 16 * sizeof(float));
+}
+
+void qwen4exp::gdn_pend_after() {
+    if (!gdn_pend_on) {
+        return;
+    }
+    gdn_pend_valid  = true;
+    gdn_pend_accept = -1;
+}
+
+void qwen4exp::gdn_pend_flush() {
+    if (!gdn_pend_on || !gdn_pend_valid) {
+        return;
+    }
+    if (gdn_pend_accept < 0 || gdn_pend_accept >= 8) {
+        gdn_pend_valid = false;
+        return;
+    }
+    axera_timer tf(df7_prof_gen ? "df7 gdn pend: host flush" : nullptr);
+    const int    H = 4, C = 8, KD = 128, VD = 128;
+    const size_t chunk = (size_t) H * KD * VD;
+    const auto & sb = state_dec.at("gdn_state");
+    const auto & pb = ver4_gdn_state_rows[0];
+    const size_t bytes  = state_dec_b.at("gdn_state");
+    const size_t chunks = bytes / (chunk * sizeof(float));
+    invalidate_range(sb, sb->vir, bytes);
+    invalidate_range(pb, pb->vir, bytes);
+    float *       S = (float *) sb->vir;
+    const float * P = (const float *) pb->vir;
+    const int     a = gdn_pend_accept;
+    auto work = [&](size_t g0, size_t g1) {
+        float vw[128];
+        for (size_t g = g0; g < g1; ++g) {
+            const float * K = P + g * chunk;
+            const float * V = K + (size_t) H * C * KD;
+            const float * D = V + (size_t) H * C * VD;
+            const float * E = D + (size_t) H * C * C;
+            for (int h = 0; h < H; ++h) {
+                float *     Sh = S + g * chunk + (size_t) h * KD * VD;
+                const float e  = E[h * C + a];
+                for (size_t x = 0; x < (size_t) KD * VD; ++x) {
+                    Sh[x] *= e;
+                }
+                for (int i = 0; i <= a; ++i) {
+                    const float w = D[(h * C + a) * C + i];
+                    if (w == 0.0f) {
+                        continue;
+                    }
+                    const float * vi = V + (size_t) (h * C + i) * VD;
+                    const float * ki = K + (size_t) (h * C + i) * KD;
+                    for (int v = 0; v < VD; ++v) {
+                        vw[v] = ggml_bf16_to_fp32(ggml_fp32_to_bf16(vi[v] * w));
+                    }
+                    for (int k = 0; k < KD; ++k) {
+                        const float kk = ki[k];
+                        float *     row = Sh + (size_t) k * VD;
+                        for (int v = 0; v < VD; ++v) {
+                            row[v] += kk * vw[v];
+                        }
+                    }
+                }
+            }
+        }
+    };
+    const int nt = 4;
+    std::vector<std::thread> th;
+    for (int t = 1; t < nt; ++t) {
+        th.emplace_back(work, chunks * t / nt, chunks * (t + 1) / nt);
+    }
+    work(0, chunks / nt);
+    for (auto & t : th) {
+        t.join();
+    }
+    flush_range(sb, sb->vir, bytes);
+    gdn_pend_valid  = false;
+    gdn_pend_accept = -1;
+}
+
 void qwen4exp::verify_rewind(int64_t c0) {
     if (!ver_pending) {
         return;
@@ -7326,7 +7448,11 @@ void qwen4exp::verify_rewind(int64_t c0) {
         };
         {
             axera_timer tswap(df7_prof_gen ? "df7 ver rewind: gdn bank swap" : nullptr);
-            swap_state_bank("gdn_state", ver4_gdn_state_rows[accept]);
+            if (gdn_pend_on) {
+                gdn_pend_accept = accept;
+            } else {
+                swap_state_bank("gdn_state", ver4_gdn_state_rows[accept]);
+            }
             swap_state_bank("gdn_conv", ver4_gdn_conv_rows[accept]);
         }
         {
