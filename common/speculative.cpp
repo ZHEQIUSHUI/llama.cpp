@@ -48,6 +48,39 @@ struct spec_prof {
     }
 };
 static spec_prof g_spec_prof;
+
+common_speculative_prof_timer::common_speculative_prof_timer(const char * w)
+    : what(g_spec_prof.on ? w : nullptr) {
+    if (what) {
+        t0 = std::chrono::steady_clock::now();
+    }
+}
+
+common_speculative_prof_timer::~common_speculative_prof_timer() {
+    stop();
+}
+
+void common_speculative_prof_timer::stop() {
+    if (!what) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_spec_prof.mu);
+    auto & e = g_spec_prof.t[what];
+    e.first += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    e.second++;
+    what = nullptr;
+}
+
+void common_speculative_prof_add_ms(const char * what, double ms, int64_t calls) {
+    if (!g_spec_prof.on || !what || calls <= 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_spec_prof.mu);
+    auto & e = g_spec_prof.t[what];
+    e.first += ms;
+    e.second += calls;
+}
+
 struct spec_timer {
     const char * what;
     std::chrono::steady_clock::time_point t0;
@@ -1663,6 +1696,7 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
         if (batch.size() <= 0) {
             return true;
         }
+        common_speculative_prof_timer prof("df7 spec process: native");
         if (n_seq != 1) {
             if (!warned_multiseq) {
                 LOG_WRN("%s: native DFlash supports one sequence; drafting disabled\n", __func__);
@@ -1689,16 +1723,19 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
             return true;
         }
 
-        tap_positions.resize((size_t) n);
-        for (int32_t i = 0; i < n; ++i) {
-            if (batch.tokens[i].seq_id != 0) {
-                ctx_valid = false;
-                return true;
-            }
-            tap_positions[(size_t) i] = batch.tokens[i].pos[0];
-            if (i > 0 && tap_positions[(size_t) i] != tap_positions[(size_t) i - 1] + 1) {
-                ctx_valid = false;
-                return true;
+        {
+            common_speculative_prof_timer t("df7 spec process: native positions");
+            tap_positions.resize((size_t) n);
+            for (int32_t i = 0; i < n; ++i) {
+                if (batch.tokens[i].seq_id != 0) {
+                    ctx_valid = false;
+                    return true;
+                }
+                tap_positions[(size_t) i] = batch.tokens[i].pos[0];
+                if (i > 0 && tap_positions[(size_t) i] != tap_positions[(size_t) i - 1] + 1) {
+                    ctx_valid = false;
+                    return true;
+                }
             }
         }
 
@@ -1722,7 +1759,14 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
 
         const size_t row_taps = (size_t) n_taps * (size_t) n_embd;
         taps.resize((size_t) n * row_taps);
+        static const char * const tap_prof[8] = {
+            "df7 spec process: target tap 0", "df7 spec process: target tap 1",
+            "df7 spec process: target tap 2", "df7 spec process: target tap 3",
+            "df7 spec process: target tap 4", "df7 spec process: target tap 5",
+            "df7 spec process: target tap 6", "df7 spec process: target tap 7",
+        };
         for (int32_t k = 0; k < n_taps; ++k) {
+            common_speculative_prof_timer t(tap_prof[std::min<int32_t>(k, 7)]);
             const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) tap_layers[k]);
             if (!layer) {
                 LOG_WRN("%s: target tap layer %d was not extracted; drafting disabled\n", __func__, tap_layers[k]);
@@ -1736,10 +1780,13 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
             }
         }
 
-        if (!spec_dflash_context(taps.data(), tap_positions.data(), n)) {
-            LOG_WRN("%s: dflash_context failed; drafting disabled\n", __func__);
-            ctx_valid = false;
-            return true;
+        {
+            common_speculative_prof_timer t("df7 spec process: dflash ctx call");
+            if (!spec_dflash_context(taps.data(), tap_positions.data(), n)) {
+                LOG_WRN("%s: dflash_context failed; drafting disabled\n", __func__);
+                ctx_valid = false;
+                return true;
+            }
         }
         ctx_next = tap_positions.back() + 1;
         verify_pos0 = tap_positions[0];
@@ -1770,8 +1817,11 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
         }
 
         int32_t ids[8] = {};
-        if (!spec_dflash_draft(dp.id_last, dp.pos0, n, ids)) {
-            return;
+        {
+            common_speculative_prof_timer t("df7 spec draft: dflash call");
+            if (!spec_dflash_draft(dp.id_last, dp.pos0, n, ids)) {
+                return;
+            }
         }
         for (int32_t i = 0; i < n; ++i) {
             dp.result->push_back((llama_token) ids[i]);
@@ -3557,6 +3607,7 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
         return result;
     }
 
+    common_speculative_prof_timer prof("df7 spec process: total");
     for (auto & impl : spec->impls) {
         result = result && impl->process(batch);
     }
@@ -3602,6 +3653,7 @@ void common_speculative_draft(common_speculative * spec) {
         return;
     }
 
+    common_speculative_prof_timer prof("df7 spec draft: total");
     auto & dparams = spec->dparams;
 
     {
@@ -3695,6 +3747,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         return;
     }
 
+    common_speculative_prof_timer prof("df7 spec accept: total");
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
 

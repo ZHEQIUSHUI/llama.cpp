@@ -23,6 +23,12 @@
 
 namespace axera {
 
+// df7 measurement-only: server marks a generation decode so kernel::run() can
+// attribute per-role host-pre/runtime to generation for the base path too.
+extern "C" void axera_prof_df7_gen_set(int v) {
+    g_axera_prof_df7_gen = v != 0;
+}
+
 // ---- the runtime's asynchronous Task-ID API (resolved at run time: the BSP's headers predate it) ----
 namespace {
 
@@ -266,7 +272,20 @@ int kernel::output(const std::string & name) const {
 void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_IO_BUFFER_T> & out,
                  const char * what) const {
     GGML_ASSERT(in.size() == info->nInputSize && out.size() == info->nOutputSize);
-    axera_timer tpre("kernel: host pre");
+    char        prof_pre_name[192];
+    char        prof_run_name[192];
+    const char * prof_pre = nullptr;
+    const char * prof_run = nullptr;
+    if (g_axera_prof.on && g_axera_prof_df7_gen) {
+        std::snprintf(prof_pre_name, sizeof(prof_pre_name), "df7 kernel %s: host pre", desc->role.c_str());
+        std::snprintf(prof_run_name, sizeof(prof_run_name), "df7 kernel %s: runtime", desc->role.c_str());
+        prof_pre = prof_pre_name;
+        prof_run = prof_run_name;
+    } else if (g_axera_prof.on) {
+        prof_pre = "kernel: host pre";
+        prof_run = "kernel: runtime";
+    }
+    axera_timer tpre(prof_pre);
     AX_ENGINE_IO_T io;
     memset(&io, 0, sizeof(io));
     io.pInputs     = in.data();
@@ -426,7 +445,7 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
     tpre.stop();
     bool done = false;
     if (axera_npu_async() && !async_refused) {
-        axera_timer trun("kernel: RunAsync");
+        axera_timer trun(prof_run);
         async_call  c;
         c.k    = this;
         c.what = what;
@@ -438,7 +457,7 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
         }
     }
     if (!done) {
-        axera_timer trun("kernel: RunSync");
+        axera_timer trun(prof_run);
         const int   ret = AX_ENGINE_RunSync(handle, &io);
         trun.stop();
         if (ret != 0) {

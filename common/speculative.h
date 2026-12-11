@@ -3,7 +3,24 @@
 #include "llama.h"
 #include "common.h"
 
+#include <chrono>
+#include <cstdint>
+
 struct common_speculative;
+
+// LLAMA_SPEC_PROF=1: cumulative wall-time counters for host-side speculative work.
+struct common_speculative_prof_timer {
+    const char *                          what = nullptr;
+    std::chrono::steady_clock::time_point t0;
+
+    explicit common_speculative_prof_timer(const char * w);
+    ~common_speculative_prof_timer();
+
+    void stop();
+};
+
+// Add an already measured interval to the same LLAMA_SPEC_PROF table.
+void common_speculative_prof_add_ms(const char * what, double ms, int64_t calls = 1);
 
 // comma separated list the provided types
 std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);

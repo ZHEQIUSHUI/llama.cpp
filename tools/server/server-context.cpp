@@ -10,6 +10,10 @@
 #include "server-queue.h"
 #include "server-schema.h"
 #include "server-stream.h"
+
+// df7 measurement-only: defined by the axera backend.  Marks a generation
+// decode so per-role kernel host-pre/runtime timings exclude prompt work.
+extern "C" void axera_prof_df7_gen_set(int v);
 #include "voxcpm2_runtime.h"
 #include "voxcpm2_wav.h"
 
@@ -4421,6 +4425,7 @@ private:
     void update_slots() {
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
+        const int64_t df7_t_start = ggml_time_us();
         if (server_timings() && t_start - t_prev > 100 * 1000) { // every 0.1 seconds
             t_prev = t_start;
             SRV_INF("n_pre_decode      = %" PRId64 "\n", n_pre_decode);
@@ -4467,6 +4472,10 @@ private:
             // the batch is half-built and not rendered, skip now to avoid UB
             return;
         }
+        const int64_t df7_t_pre = ggml_time_us();
+        const bool df7_gen_step = batch.slot_batched &&
+            batch.slot_batched->state == SLOT_STATE_GENERATING &&
+            batch.view.size() <= 8 && !batch.has_embd();
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
 
@@ -4491,6 +4500,8 @@ private:
 
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
+        int64_t df7_decode_us = 0;
+        int64_t df7_post_us = 0;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
             try {
@@ -4498,7 +4509,9 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
+                const int64_t df7_t_decode = ggml_time_us();
                 const decode_result res = decode(n_batch, off);
+                df7_decode_us += ggml_time_us() - df7_t_decode;
                 if (res == decode_result::replay) {
                     batch.clear();
                     return;
@@ -4525,12 +4538,23 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                const int64_t df7_t_post = ggml_time_us();
                 post_decode(n_tokens, off);
+                df7_post_us += ggml_time_us() - df7_t_post;
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
+        }
+        const int64_t df7_t_end = ggml_time_us();
+        if (df7_gen_step) {
+            common_speculative_prof_add_ms("df7 server: gen step total", (df7_t_end - df7_t_start) / 1000.0);
+            common_speculative_prof_add_ms("df7 server: pre_decode", (df7_t_pre - df7_t_start) / 1000.0);
+            common_speculative_prof_add_ms("df7 server: decode", df7_decode_us / 1000.0);
+            common_speculative_prof_add_ms("df7 server: post_decode", df7_post_us / 1000.0);
+            common_speculative_prof_add_ms("df7 server: update other",
+                (df7_t_end - df7_t_start - (df7_t_pre - df7_t_start) - df7_decode_us - df7_post_us) / 1000.0);
         }
     }
 
@@ -5580,16 +5604,28 @@ private:
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
         }
+        const bool df7_gen_batch = batch.slot_batched &&
+            batch.slot_batched->state == SLOT_STATE_GENERATING &&
+            batch.view.size() <= 8 && !batch.has_embd();
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
+        {
+            common_speculative_prof_timer tt(df7_gen_batch ? "df7 server: target llama_process" : nullptr);
+            if (df7_gen_batch) {
+                axera_prof_df7_gen_set(1);
             }
-        });
+            queue_tasks.yield_to_queue([&]() {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                if (ret == 0 && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
+            });
+            if (df7_gen_batch) {
+                axera_prof_df7_gen_set(0);
+            }
+        }
 
         if (ret != 0) {
             {
@@ -5701,6 +5737,7 @@ private:
             }
             bool ok = true;
             if (!dormant_skip) {
+                common_speculative_prof_timer ts(df7_gen_batch ? "df7 server: spec process call" : nullptr);
                 queue_tasks.yield_to_queue([&]() {
                     ok = common_speculative_process(spec.get(), batch.view);
                 });

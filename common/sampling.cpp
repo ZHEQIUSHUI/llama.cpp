@@ -4,6 +4,7 @@
 #include "fit.h"
 #include "log.h"
 #include "reasoning-budget.h"
+#include "speculative.h"
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -1388,6 +1389,7 @@ size_t common_sampler_spec_rows_masked() { return spec_rows_masked; }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    common_speculative_prof_timer prof_all("df7 sampler: spec accept total");
 
     // A multi-row verification head is not bit-identical to the one-row decode head, so a near-tied argmax can
     // differ.  The default takes the fused row left by the same kernel: it is the argmax the draft is matched
@@ -1424,14 +1426,21 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        llama_token id;
+        {
+            common_speculative_prof_timer t("df7 sampler: verify sample row");
+            id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        }
 
         if (i > 0 && row_invalid(id)) {
             spec_rows_masked++;
             return result;
         }
 
-        common_sampler_accept(gsmpl, id, true);
+        {
+            common_speculative_prof_timer t("df7 sampler: verify accept token");
+            common_sampler_accept(gsmpl, id, true);
+        }
 
         result.push_back(id);
 
@@ -1443,14 +1452,21 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     if (i == draft.size()) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        llama_token id;
+        {
+            common_speculative_prof_timer t("df7 sampler: verify sample row");
+            id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        }
 
         if (i > 0 && row_invalid(id)) {
             spec_rows_masked++;
             return result;
         }
 
-        common_sampler_accept(gsmpl, id, true);
+        {
+            common_speculative_prof_timer t("df7 sampler: verify accept token");
+            common_sampler_accept(gsmpl, id, true);
+        }
 
         result.push_back(id);
     }

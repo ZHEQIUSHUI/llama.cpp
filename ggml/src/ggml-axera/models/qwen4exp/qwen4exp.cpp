@@ -115,6 +115,14 @@ struct df9_sync_stats {
 
 static df9_sync_stats g_df9_sync;
 
+// df7 measurement-only: scope a bool for the duration of compute().
+struct df7_bool_scope {
+    bool & v;
+    bool   prev;
+    df7_bool_scope(bool & v_, bool nv) : v(v_), prev(v_) { v = nv; }
+    ~df7_bool_scope() { v = prev; }
+};
+
 #ifndef MADV_POPULATE_READ
 #define MADV_POPULATE_READ 22
 #endif
@@ -277,6 +285,7 @@ struct mapped_file {
 };
 
 static void df9_flush_range(const axera_cmm & c, void * p, size_t n, const char * tag) {
+    axera_timer prof("df7 sync: flush range");
     if (!n || c->nc) {
         return;
     }
@@ -297,6 +306,7 @@ static void df9_flush_range(const axera_cmm & c, void * p, size_t n, const char 
 }
 
 static void df9_invalidate_range(const axera_cmm & c, void * p, size_t n, const char * tag) {
+    axera_timer prof("df7 sync: invalidate range");
     if (!n || c->nc) {
         return;
     }
@@ -824,6 +834,11 @@ class qwen4exp final : public model {
     // committed state of each verify round and compare every row's argmax.
     // All buffers are private so the diagnostic never perturbs the live state.
     bool                               dflash_decode_round = false;
+    // df7 measurement-only: snapshot of dflash_decode_round at compute() entry
+    // (i.e. before verify_rewind() clears it) and a per-request "generation has
+    // started" latch so post-decode draft-context appends can exclude prompt work.
+    bool                               df7_prof_gen = false;
+    bool                               dflash_gen_started = false;
     bool                               dflash_rowdec_ready = false;
     bool                               dflash_rowdec_unavailable = false;
     std::map<std::string, axera_cmm>   dflash_rowdec_state;
@@ -2106,6 +2121,8 @@ void qwen4exp::reset_state() {
     ver_fused_mode = false;
     ver_c0 = -1;
     ver_rows = 0;
+    df7_prof_gen = false;
+    dflash_gen_started = false;
     mtp_spec_active = false;
     reset_mtp_state();
     dump_group = false;
@@ -2346,6 +2363,8 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
     ver_fused_mode = false;
     ver_c0 = -1;
     ver_rows = 0;
+    df7_prof_gen = false;
+    dflash_gen_started = false;
     mtp_spec_active = false;
     reset_mtp_state();
     sequence_decode_dumped = false;
@@ -4500,12 +4519,14 @@ void qwen4exp::export_ver4_taps_at(int rows, int src_base, int dst_base) {
     const size_t first_block = 5;
     const size_t last_block  = std::min<size_t>(first_block + 5, blocks);
     if (last_block > first_block) {
+        axera_timer ti(df7_prof_gen ? "df7 ver readback: tap invalidate" : nullptr);
         const size_t block_b = (size_t) ver4_rows * row_b;
         invalidate_range(ver4_tap,
                          (uint8_t *) ver4_tap->vir + first_block * block_b,
                          (last_block - first_block) * block_b);
     }
     for (int i = 0; i < 5; ++i) {
+        axera_timer tc(df7_prof_gen ? "df7 ver readback: tap copy+flush" : nullptr);
         const size_t block = 5 + (size_t) i;
         if (block >= blocks) {
             break;
@@ -5786,41 +5807,58 @@ bool qwen4exp::dflash_append_direct(const float * taps, const int32_t * position
             return false;
         }
     }
+    const bool df7_gen = dflash_gen_started;
+    axera_prof_df7_gen_guard df7_gen_guard(df7_gen);
     dflash_trim(positions[0]);
     const int ctx_slots = dflash_ctx_slots;
     int begin = std::max(0, n - ctx_slots);
     for (int base = begin; base < n; base += 8) {
         const int m = std::min(8, n - base);
-        ggml_bf16_t * dst_taps = (ggml_bf16_t *) dflash_new_taps->vir;
-        std::memset(dst_taps, 0, dflash_taps_b);
-        for (int r = 0; r < m; ++r) {
-            const float * src = taps + (size_t) (base + r) * 10240;
-            ggml_bf16_t * row = dst_taps + (size_t) r * 10240;
-            for (int c = 0; c < 10240; ++c) {
-                row[c] = ggml_fp32_to_bf16(src[c]);
+        {
+            axera_timer tt(df7_gen ? "df7 draft ctx prep: tap convert" : nullptr);
+            ggml_bf16_t * dst_taps = (ggml_bf16_t *) dflash_new_taps->vir;
+            std::memset(dst_taps, 0, dflash_taps_b);
+            for (int r = 0; r < m; ++r) {
+                const float * src = taps + (size_t) (base + r) * 10240;
+                ggml_bf16_t * row = dst_taps + (size_t) r * 10240;
+                for (int c = 0; c < 10240; ++c) {
+                    row[c] = ggml_fp32_to_bf16(src[c]);
+                }
             }
         }
-        flush_range(dflash_new_taps, dflash_new_taps->vir, dflash_taps_b);
+        {
+            axera_timer tf(df7_gen ? "df7 draft ctx prep: tap cache flush" : nullptr);
+            flush_range(dflash_new_taps, dflash_new_taps->vir, dflash_taps_b);
+        }
 
-        ggml_bf16_t * dc = (ggml_bf16_t *) dflash_cos->vir;
-        ggml_bf16_t * ds = (ggml_bf16_t *) dflash_sin->vir;
-        std::memset(dc, 0, 8 * 128 * sizeof(ggml_bf16_t));
-        std::memset(ds, 0, 8 * 128 * sizeof(ggml_bf16_t));
-        for (int r = 0; r < m; ++r) {
-            const int64_t p = std::clamp<int64_t>(positions[base + r], 0, dflash_rope_context - 1);
-            for (int c = 0; c < 128; ++c) {
-                dc[(size_t) r * 128 + c] = ggml_fp32_to_bf16(dflash_rope_cos[(size_t) p * 128 + c]);
-                ds[(size_t) r * 128 + c] = ggml_fp32_to_bf16(dflash_rope_sin[(size_t) p * 128 + c]);
+        {
+            axera_timer tr(df7_gen ? "df7 draft ctx prep: rope" : nullptr);
+            ggml_bf16_t * dc = (ggml_bf16_t *) dflash_cos->vir;
+            ggml_bf16_t * ds = (ggml_bf16_t *) dflash_sin->vir;
+            std::memset(dc, 0, 8 * 128 * sizeof(ggml_bf16_t));
+            std::memset(ds, 0, 8 * 128 * sizeof(ggml_bf16_t));
+            for (int r = 0; r < m; ++r) {
+                const int64_t p = std::clamp<int64_t>(positions[base + r], 0, dflash_rope_context - 1);
+                for (int c = 0; c < 128; ++c) {
+                    dc[(size_t) r * 128 + c] = ggml_fp32_to_bf16(dflash_rope_cos[(size_t) p * 128 + c]);
+                    ds[(size_t) r * 128 + c] = ggml_fp32_to_bf16(dflash_rope_sin[(size_t) p * 128 + c]);
+                }
             }
         }
-        flush_range(dflash_cos, dflash_cos->vir, 8 * 128 * sizeof(ggml_bf16_t));
-        flush_range(dflash_sin, dflash_sin->vir, 8 * 128 * sizeof(ggml_bf16_t));
+        {
+            axera_timer tf(df7_gen ? "df7 draft ctx prep: rope cache flush" : nullptr);
+            flush_range(dflash_cos, dflash_cos->vir, 8 * 128 * sizeof(ggml_bf16_t));
+            flush_range(dflash_sin, dflash_sin->vir, 8 * 128 * sizeof(ggml_bf16_t));
+        }
 
-        axera_timer tctx("qwen4exp dflash_ctx");
+        axera_timer tctx(df7_gen ? "df7 draft ctx kernel: submit-return" : nullptr);
         dflash_ctx_rt.k->run(dflash_ctx_rt.in, dflash_ctx_rt.out, "qwen4exp dflash ctx");
         tctx.stop();
-        invalidate_range(dflash_kout, dflash_kout->vir, dflash_kout->size);
-        invalidate_range(dflash_vout, dflash_vout->vir, dflash_vout->size);
+        {
+            axera_timer ti(df7_gen ? "df7 draft ctx readback: k/v invalidate" : nullptr);
+            invalidate_range(dflash_kout, dflash_kout->vir, dflash_kout->size);
+            invalidate_range(dflash_vout, dflash_vout->vir, dflash_vout->size);
+        }
 
         int need = dflash_ctx_len + m;
         bool shifted = false;
@@ -5830,6 +5868,7 @@ bool qwen4exp::dflash_append_direct(const float * taps, const int32_t * position
             const size_t layer_b = (size_t) ctx_slots * row_b;
             const int remain = dflash_ctx_len - drop;
             if (remain > 0) {
+                axera_timer tshift(df7_gen ? "df7 draft ctx copy: ring shift" : nullptr);
                 shifted = true;
                 for (int layer = 0; layer < 5; ++layer) {
                     uint8_t * dk = (uint8_t *) dflash_dk->vir + (size_t) layer * layer_b;
@@ -5845,13 +5884,16 @@ bool qwen4exp::dflash_append_direct(const float * taps, const int32_t * position
         const int append_pos = dflash_ctx_len;
         const size_t row_b = 2 * 128 * sizeof(ggml_bf16_t);
         const size_t layer_b = (size_t) ctx_slots * row_b;
-        for (int layer = 0; layer < 5; ++layer) {
-            uint8_t * dk = (uint8_t *) dflash_dk->vir + (size_t) layer * layer_b + (size_t) dflash_ctx_len * row_b;
-            uint8_t * dv = (uint8_t *) dflash_dv->vir + (size_t) layer * layer_b + (size_t) dflash_ctx_len * row_b;
-            const uint8_t * sk = (const uint8_t *) dflash_kout->vir + (size_t) layer * 8 * row_b;
-            const uint8_t * sv = (const uint8_t *) dflash_vout->vir + (size_t) layer * 8 * row_b;
-            std::memcpy(dk, sk, (size_t) m * row_b);
-            std::memcpy(dv, sv, (size_t) m * row_b);
+        {
+            axera_timer tk(df7_gen ? "df7 draft ctx copy: kv append" : nullptr);
+            for (int layer = 0; layer < 5; ++layer) {
+                uint8_t * dk = (uint8_t *) dflash_dk->vir + (size_t) layer * layer_b + (size_t) dflash_ctx_len * row_b;
+                uint8_t * dv = (uint8_t *) dflash_dv->vir + (size_t) layer * layer_b + (size_t) dflash_ctx_len * row_b;
+                const uint8_t * sk = (const uint8_t *) dflash_kout->vir + (size_t) layer * 8 * row_b;
+                const uint8_t * sv = (const uint8_t *) dflash_vout->vir + (size_t) layer * 8 * row_b;
+                std::memcpy(dk, sk, (size_t) m * row_b);
+                std::memcpy(dv, sv, (size_t) m * row_b);
+            }
         }
         for (int r = 0; r < m; ++r) {
             dflash_ctx_pos[(size_t) (dflash_ctx_len + r)] = positions[base + r];
@@ -5861,11 +5903,14 @@ bool qwen4exp::dflash_append_direct(const float * taps, const int32_t * position
         // every live row, so that (rare) case still flushes the live span.
         const int flush_beg = shifted ? 0 : append_pos;
         const int flush_end = dflash_ctx_len;
-        for (int layer = 0; layer < 5; ++layer) {
-            const size_t off = (size_t) layer * layer_b + (size_t) flush_beg * row_b;
-            const size_t len = (size_t) (flush_end - flush_beg) * row_b;
-            flush_range(dflash_dk, (uint8_t *) dflash_dk->vir + off, len);
-            flush_range(dflash_dv, (uint8_t *) dflash_dv->vir + off, len);
+        {
+            axera_timer tf(df7_gen ? "df7 draft ctx copy: kv flush" : nullptr);
+            for (int layer = 0; layer < 5; ++layer) {
+                const size_t off = (size_t) layer * layer_b + (size_t) flush_beg * row_b;
+                const size_t len = (size_t) (flush_end - flush_beg) * row_b;
+                flush_range(dflash_dk, (uint8_t *) dflash_dk->vir + off, len);
+                flush_range(dflash_dv, (uint8_t *) dflash_dv->vir + off, len);
+            }
         }
     }
     return true;
@@ -5878,43 +5923,58 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
     if (!out_ids || n < 1 || n > 7 || first_id < 0 || first_id >= vocab || pos0 < 0) {
         return false;
     }
+    // df7: a draft call only happens after the prompt, so this latches the
+    // request into "generation" for the per-role kernel and append timers.
+    dflash_gen_started = true;
+    axera_prof_df7_gen_guard df7_gen_guard(true);
     dflash_decode_round = true;
     dflash_trim(pos0);
 
-    ggml_bf16_t * x = (ggml_bf16_t *) dflash_x->vir;
-    q8_row(tok_data + (size_t) first_id * (size_t) tok_row_bytes, hidden, x);
-    for (int r = 1; r < 8; ++r) {
-        q8_row(tok_data + (size_t) 248077 * (size_t) tok_row_bytes, hidden, x + (size_t) r * hidden);
-    }
-    flush_range(dflash_x, dflash_x->vir, dflash_x->size);
-
-    ggml_bf16_t * dc = (ggml_bf16_t *) dflash_cos->vir;
-    ggml_bf16_t * ds = (ggml_bf16_t *) dflash_sin->vir;
-    for (int r = 0; r < 8; ++r) {
-        const int64_t p = std::clamp<int64_t>((int64_t) pos0 + r, 0, dflash_rope_context - 1);
-        for (int c = 0; c < 128; ++c) {
-            dc[(size_t) r * 128 + c] = ggml_fp32_to_bf16(dflash_rope_cos[(size_t) p * 128 + c]);
-            ds[(size_t) r * 128 + c] = ggml_fp32_to_bf16(dflash_rope_sin[(size_t) p * 128 + c]);
+    {
+        axera_timer te("df7 draft query prep: embedding");
+        ggml_bf16_t * x = (ggml_bf16_t *) dflash_x->vir;
+        q8_row(tok_data + (size_t) first_id * (size_t) tok_row_bytes, hidden, x);
+        for (int r = 1; r < 8; ++r) {
+            q8_row(tok_data + (size_t) 248077 * (size_t) tok_row_bytes, hidden, x + (size_t) r * hidden);
         }
+        flush_range(dflash_x, dflash_x->vir, dflash_x->size);
     }
-    flush_range(dflash_cos, dflash_cos->vir, 8 * 128 * sizeof(ggml_bf16_t));
-    flush_range(dflash_sin, dflash_sin->vir, 8 * 128 * sizeof(ggml_bf16_t));
-    *(int32_t *) dflash_ctx_len_buf->vir = dflash_ctx_len;
-    flush_range(dflash_ctx_len_buf, dflash_ctx_len_buf->vir, sizeof(int32_t));
-    // Only the fused/NPU-selector kernels declare a first_id input; the
-    // host-selector fallback (FUSED=0 SELECTOR=0) has no such buffer.
-    if (dflash_first_id_buf) {
-        *(int32_t *) dflash_first_id_buf->vir = first_id;
-        flush_range(dflash_first_id_buf, dflash_first_id_buf->vir, sizeof(int32_t));
+
+    {
+        axera_timer tr("df7 draft query prep: rope");
+        ggml_bf16_t * dc = (ggml_bf16_t *) dflash_cos->vir;
+        ggml_bf16_t * ds = (ggml_bf16_t *) dflash_sin->vir;
+        for (int r = 0; r < 8; ++r) {
+            const int64_t p = std::clamp<int64_t>((int64_t) pos0 + r, 0, dflash_rope_context - 1);
+            for (int c = 0; c < 128; ++c) {
+                dc[(size_t) r * 128 + c] = ggml_fp32_to_bf16(dflash_rope_cos[(size_t) p * 128 + c]);
+                ds[(size_t) r * 128 + c] = ggml_fp32_to_bf16(dflash_rope_sin[(size_t) p * 128 + c]);
+            }
+        }
+        flush_range(dflash_cos, dflash_cos->vir, 8 * 128 * sizeof(ggml_bf16_t));
+        flush_range(dflash_sin, dflash_sin->vir, 8 * 128 * sizeof(ggml_bf16_t));
+    }
+    {
+        axera_timer ts("df7 draft query prep: scalars+flush");
+        *(int32_t *) dflash_ctx_len_buf->vir = dflash_ctx_len;
+        flush_range(dflash_ctx_len_buf, dflash_ctx_len_buf->vir, sizeof(int32_t));
+        // Only the fused/NPU-selector kernels declare a first_id input; the
+        // host-selector fallback (FUSED=0 SELECTOR=0) has no such buffer.
+        if (dflash_first_id_buf) {
+            *(int32_t *) dflash_first_id_buf->vir = first_id;
+            flush_range(dflash_first_id_buf, dflash_first_id_buf->vir, sizeof(int32_t));
+        }
     }
     static int dbg_draft_n = 0;
     const bool dbg = getenv("GGML_AXERA_DFLASH_DEBUG") && dbg_draft_n < 3;
 
     if (dflash_has_query_head) {
-        axera_timer tqh("qwen4exp dflash_query_head");
+        axera_timer tqh("df7 draft query_head kernel: submit-return");
         dflash_query_head_rt.k->run(
             dflash_query_head_rt.in, dflash_query_head_rt.out,
             "qwen4exp dflash query_head_selector");
+        tqh.stop();
+        axera_timer trh("df7 draft query_head readback: ids");
         invalidate_range(dflash_sel_out_ids, dflash_sel_out_ids->vir,
                          (size_t) n * sizeof(int32_t));
         const int32_t * ids = (const int32_t *) dflash_sel_out_ids->vir;
@@ -5932,11 +5992,13 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
         }
         return true;
     } else {
-        axera_timer tq("qwen4exp dflash_query");
+        axera_timer tq("df7 draft query kernel: submit-return");
         dflash_query_rt.k->run(dflash_query_rt.in, dflash_query_rt.out, "qwen4exp dflash query");
+        tq.stop();
         // The head7 kernel and the NPU selector read h7 directly from CMM.  Only
         // the host-selector fallback and the debug dump read it on the CPU.
         if (!dflash_has_selector || dbg) {
+            axera_timer tr("df7 draft query readback: h7 invalidate");
             invalidate_range(dflash_h7, dflash_h7->vir, dflash_h7->size);
         }
     }
@@ -5962,16 +6024,19 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
         fflush(stderr);
     }
     {
-        axera_timer th("qwen4exp dflash_head7");
+        axera_timer th("df7 draft head7 kernel: submit-return");
         dflash_head_rt.k->run(dflash_head_rt.in, dflash_head_rt.out, "qwen4exp dflash head");
+        th.stop();
     }
 
     if (dflash_has_selector) {
         // The NPU selector consumes logits from CMM; the CPU never reads them.
-        axera_timer tsel("qwen4exp dflash_selector");
+        axera_timer tsel("df7 draft selector kernel: submit-return");
         dflash_selector_rt.k->run(
             dflash_selector_rt.in, dflash_selector_rt.out,
             "qwen4exp dflash selector");
+        tsel.stop();
+        axera_timer trs("df7 draft selector readback: ids");
         invalidate_range(dflash_sel_out_ids, dflash_sel_out_ids->vir,
                          (size_t) n * sizeof(int32_t));
         const int32_t * ids = (const int32_t *) dflash_sel_out_ids->vir;
@@ -5979,7 +6044,10 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
             out_ids[r] = ids[r];
         }
     } else {
-    invalidate_range(dflash_logits, dflash_logits->vir, dflash_logits->size);
+    {
+        axera_timer tr("df7 draft head7 readback: logits invalidate");
+        invalidate_range(dflash_logits, dflash_logits->vir, dflash_logits->size);
+    }
     const float * logits = (const float *) dflash_logits->vir;
     const ggml_bf16_t * h7 = (const ggml_bf16_t *) dflash_h7->vir;
     const axera_cmm & w_prev = dflash_weights.at("selector_prev");
@@ -5990,12 +6058,12 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
     std::vector<float> nrowf(256);
     dflash_h7f.resize((size_t) 7 * hidden);
     {
-        axera_timer th7("qwen4exp dflash_sel_h7conv");
+        axera_timer th7("df7 draft selector prep: h7 convert");
         ggml_bf16_to_fp32_row(h7, dflash_h7f.data(), (int64_t) 7 * hidden);
     }
     const bool sel_old  = dflash_env_on("GGML_AXERA_DFLASH_SEL_OLD", false);
     const bool sel_neon = dflash_env_on("GGML_AXERA_DFLASH_SEL_NEON", true);
-    axera_timer tsel("qwen4exp dflash_selector");
+    axera_timer tsel("df7 draft selector host: total");
     if (dbg) {
         const float * lr0 = logits;
         int best_id = -1;
@@ -6016,7 +6084,7 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
     int32_t top_ids[7][16];
     float   top_vals[7][16];
     {
-        axera_timer ttop("qwen4exp dflash_sel_top16");
+        axera_timer ttop("df7 draft selector host: top16");
         axera_host_pool().run(sel_rows, [&](int64_t row) {
             const float * lr = logits + (size_t) row * vocab;
             if (sel_old) {
@@ -6035,7 +6103,7 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
         });
     }
     {
-        axera_timer tgate("qwen4exp dflash_sel_gate");
+        axera_timer tgate("df7 draft selector host: gate");
         axera_host_pool().run(sel_rows, [&](int64_t row) {
             const float * hr = dflash_h7f.data() + (size_t) row * hidden;
             float * gout = gate.data() + (size_t) row * 256;
@@ -6049,14 +6117,14 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
         const ggml_bf16_t * prow = (const ggml_bf16_t *) w_prev->vir + (size_t) predecessor * 256;
         const float * grow = gate.data() + (size_t) row * 256;
         {
-            axera_timer tcond("qwen4exp dflash_sel_cond");
+            axera_timer tcond("df7 draft selector host: cond");
             for (int c = 0; c < 256; ++c) {
                 cond[(size_t) c] = ggml_bf16_to_fp32(prow[c]) * grow[c];
             }
         }
         int best = top_ids[row][0];
         {
-            axera_timer tcand("qwen4exp dflash_sel_cand");
+            axera_timer tcand("df7 draft selector host: cand");
             float best_score = -INFINITY;
             for (int k = 0; k < 16; ++k) {
                 const int cand = top_ids[row][k];
@@ -6454,7 +6522,7 @@ void qwen4exp::run_verify4_segment(int64_t c0_seg, int src_row, int nseg, int ba
         ver4_loop_k->run(ver4_loop_in, ver4_loop_out, "qwen4exp ver_loop40");
     }
     {
-        axera_timer thead(dflash_decode_round ? "qwen4exp ver_head_dec" : "qwen4exp ver_head");
+        axera_timer thead(df7_prof_gen ? "qwen4exp ver_head_dec" : nullptr);
         ver4_head_k->run(ver4_head_in, ver4_head_out, "qwen4exp ver_head");
     }
 
@@ -6523,6 +6591,7 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
     }
     fill_dynamic(false, c0, ver4_rows, pos_pad.data(), pos4, mrope, false, src_row, nullptr, true, n_valid);
     if (dyn_ver.count("state_active")) {
+        axera_timer ta(df7_prof_gen ? "df7 ver prep: state_active" : nullptr);
         const float active = qwen4exp_state::state_active(c0);
         memcpy(dyn_ver.at("state_active")->vir, &active, sizeof(active));
         flush_range(dyn_ver.at("state_active"), dyn_ver.at("state_active")->vir, sizeof(active));
@@ -6530,75 +6599,92 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
 
     float * seed = (float *) ver4_res[0]->vir;
     const size_t row_elems = (size_t) branches * (size_t) hidden;
-    for (int row_idx = 0; row_idx < ver4_rows; ++row_idx) {
-        const int src_r = src_row + std::min(row_idx, n_valid - 1);
-        const ggml_bf16_t * src_ptr = xb.data() + (size_t) src_r * row_elems;
-        float * dst_ptr = seed + (size_t) row_idx * row_elems;
-        for (size_t col = 0; col < row_elems; ++col) {
-            dst_ptr[col] = ggml_bf16_to_fp32(src_ptr[col]);
-        }
-    }
-    flush_range(ver4_res[0], seed, ver4_res_b);
-
-    if (ver4_slot_gdn_state >= 0) {
-        const auto & c = state_dec.at("gdn_state");
-        ver4_loop_in[(size_t) ver4_slot_gdn_state].phyAddr = c->phy;
-        ver4_loop_in[(size_t) ver4_slot_gdn_state].pVirAddr = c->vir;
-    }
-    if (ver4_slot_gdn_conv >= 0) {
-        const auto & c = state_dec.at("gdn_conv");
-        ver4_loop_in[(size_t) ver4_slot_gdn_conv].phyAddr = c->phy;
-        ver4_loop_in[(size_t) ver4_slot_gdn_conv].pVirAddr = c->vir;
-    }
-    for (int row_slot = 0; row_slot < ver4_rows; ++row_slot) {
-        if (ver4_slot_gdn_state_row[row_slot] >= 0) {
-            const auto & c = ver4_gdn_state_rows[row_slot];
-            ver4_loop_in[(size_t) ver4_slot_gdn_state_row[row_slot]].phyAddr = c->phy;
-            ver4_loop_in[(size_t) ver4_slot_gdn_state_row[row_slot]].pVirAddr = c->vir;
-        }
-        if (ver4_slot_gdn_conv_row[row_slot] >= 0) {
-            const auto & c = ver4_gdn_conv_rows[row_slot];
-            ver4_loop_in[(size_t) ver4_slot_gdn_conv_row[row_slot]].phyAddr = c->phy;
-            ver4_loop_in[(size_t) ver4_slot_gdn_conv_row[row_slot]].pVirAddr = c->vir;
-        }
-    }
-    if (ver4_slot_ple_rows_out >= 0) {
-        auto it = ver4_scratch.find("ple_state_rows_out");
-        if (it != ver4_scratch.end()) {
-            ver4_loop_in[(size_t) ver4_slot_ple_rows_out] =
-                axera_io(it->second, (size_t) ver4_rows * ver4_ple_row_b);
-        }
-    }
-    if (ver4_slot_tail_rows_out >= 0) {
-        auto it = ver4_scratch.find("qsa_tail_rows_out");
-        if (it != ver4_scratch.end()) {
-            ver4_loop_in[(size_t) ver4_slot_tail_rows_out] =
-                axera_io(it->second, (size_t) ver4_rows * ver4_tail_row_b);
-        }
-    }
-    dflash_rowdec_compare(c0, src_row, 0, nullptr, true);
     {
-        axera_timer tloop(dflash_decode_round ? "qwen4exp ver_loop40_dec" : "qwen4exp ver_loop40");
+        axera_timer ts(df7_prof_gen ? "df7 ver prep: residual seed" : nullptr);
+        for (int row_idx = 0; row_idx < ver4_rows; ++row_idx) {
+            const int src_r = src_row + std::min(row_idx, n_valid - 1);
+            const ggml_bf16_t * src_ptr = xb.data() + (size_t) src_r * row_elems;
+            float * dst_ptr = seed + (size_t) row_idx * row_elems;
+            for (size_t col = 0; col < row_elems; ++col) {
+                dst_ptr[col] = ggml_bf16_to_fp32(src_ptr[col]);
+            }
+        }
+        flush_range(ver4_res[0], seed, ver4_res_b);
+    }
+
+    {
+        axera_timer tb(df7_prof_gen ? "df7 ver prep: bind io" : nullptr);
+        if (ver4_slot_gdn_state >= 0) {
+            const auto & c = state_dec.at("gdn_state");
+            ver4_loop_in[(size_t) ver4_slot_gdn_state].phyAddr = c->phy;
+            ver4_loop_in[(size_t) ver4_slot_gdn_state].pVirAddr = c->vir;
+        }
+        if (ver4_slot_gdn_conv >= 0) {
+            const auto & c = state_dec.at("gdn_conv");
+            ver4_loop_in[(size_t) ver4_slot_gdn_conv].phyAddr = c->phy;
+            ver4_loop_in[(size_t) ver4_slot_gdn_conv].pVirAddr = c->vir;
+        }
+        for (int row_slot = 0; row_slot < ver4_rows; ++row_slot) {
+            if (ver4_slot_gdn_state_row[row_slot] >= 0) {
+                const auto & c = ver4_gdn_state_rows[row_slot];
+                ver4_loop_in[(size_t) ver4_slot_gdn_state_row[row_slot]].phyAddr = c->phy;
+                ver4_loop_in[(size_t) ver4_slot_gdn_state_row[row_slot]].pVirAddr = c->vir;
+            }
+            if (ver4_slot_gdn_conv_row[row_slot] >= 0) {
+                const auto & c = ver4_gdn_conv_rows[row_slot];
+                ver4_loop_in[(size_t) ver4_slot_gdn_conv_row[row_slot]].phyAddr = c->phy;
+                ver4_loop_in[(size_t) ver4_slot_gdn_conv_row[row_slot]].pVirAddr = c->vir;
+            }
+        }
+        if (ver4_slot_ple_rows_out >= 0) {
+            auto it = ver4_scratch.find("ple_state_rows_out");
+            if (it != ver4_scratch.end()) {
+                ver4_loop_in[(size_t) ver4_slot_ple_rows_out] =
+                    axera_io(it->second, (size_t) ver4_rows * ver4_ple_row_b);
+            }
+        }
+        if (ver4_slot_tail_rows_out >= 0) {
+            auto it = ver4_scratch.find("qsa_tail_rows_out");
+            if (it != ver4_scratch.end()) {
+                ver4_loop_in[(size_t) ver4_slot_tail_rows_out] =
+                    axera_io(it->second, (size_t) ver4_rows * ver4_tail_row_b);
+            }
+        }
+    }
+    {
+        axera_timer tr(df7_prof_gen ? "df7 ver prep: rowdec snapshot" : nullptr);
+        dflash_rowdec_compare(c0, src_row, 0, nullptr, true);
+    }
+    {
+        axera_timer tloop(df7_prof_gen ? "df7 ver kernel: loop submit-return" : nullptr);
         ver4_loop_k->run(ver4_loop_in, ver4_loop_out, "qwen4exp ver_loop40");
     }
     {
-        axera_timer thead("qwen4exp ver_head");
+        axera_timer tgap(df7_prof_gen ? "df7 ver host: loop-to-head gap" : nullptr);
+    }
+    {
+        axera_timer thead(df7_prof_gen ? "df7 ver kernel: head submit-return" : nullptr);
         ver4_head_k->run(ver4_head_in, ver4_head_out, "qwen4exp ver_head");
     }
 
     // Single-call mode also exports its taps here so compute() is identical
     // for both paths; export_ver4_taps() is a no-op outside DFlash.
     {
-        axera_timer ttap(dflash_decode_round ? "qwen4exp host_export_ver4_taps_dec"
-                                             : "qwen4exp host_export_ver4_taps");
+        axera_timer ttap(df7_prof_gen ? "df7 ver readback: tap export" : nullptr);
         export_ver4_taps(n_valid);
     }
-    dflash_rowdec_compare(c0, src_row, n_valid, positions);
+    {
+        axera_timer trc(df7_prof_gen ? "df7 ver readback: rowdec compare" : nullptr);
+        dflash_rowdec_compare(c0, src_row, n_valid, positions);
+    }
 
-    ver_c0 = c0;
-    ver_rows = n_valid;
-    ver_pending = true;
-    ver_fused_mode = true;
+    {
+        axera_timer tf(df7_prof_gen ? "df7 ver host: pending flags" : nullptr);
+        ver_c0 = c0;
+        ver_rows = n_valid;
+        ver_pending = true;
+        ver_fused_mode = true;
+    }
 }
 
 static void run_post_logits(ggml_cgraph * g, const ggml_tensor * head) {
@@ -7143,8 +7229,7 @@ void qwen4exp::verify_rewind(int64_t c0) {
                    (long long) c0, (long long) ver_c0, ver_rows, ver_rows);
     }
     if (ver_fused_mode) {
-        axera_timer trewind(dflash_decode_round ? "qwen4exp host_verify_rewind_dec"
-                                                : "qwen4exp host_verify_rewind");
+        axera_timer trewind(df7_prof_gen ? "df7 ver rewind: total" : nullptr);
         auto swap_state_bank = [&](const char * name, axera_cmm & row_bank) {
             if (state_shared) {
                 std::swap(state_pre.at(name), row_bank);
@@ -7153,14 +7238,21 @@ void qwen4exp::verify_rewind(int64_t c0) {
                 std::swap(state_dec.at(name), row_bank);
             }
         };
-        swap_state_bank("gdn_state", ver4_gdn_state_rows[accept]);
-        swap_state_bank("gdn_conv", ver4_gdn_conv_rows[accept]);
-        auto & ple_rows = ver4_scratch.at("ple_state_rows_out");
-        const size_t ple_off = (size_t) accept * ple_state_b;
-        invalidate_range(ple_rows, (uint8_t *) ple_rows->vir + ple_off, ple_state_b);
-        memcpy(state_dec.at("ple_state")->vir, (const uint8_t *) ple_rows->vir + ple_off, ple_state_b);
-        flush_range(state_dec.at("ple_state"), state_dec.at("ple_state")->vir, ple_state_b);
+        {
+            axera_timer tswap(df7_prof_gen ? "df7 ver rewind: gdn bank swap" : nullptr);
+            swap_state_bank("gdn_state", ver4_gdn_state_rows[accept]);
+            swap_state_bank("gdn_conv", ver4_gdn_conv_rows[accept]);
+        }
+        {
+            axera_timer tple(df7_prof_gen ? "df7 ver rewind: ple copy+flush" : nullptr);
+            auto & ple_rows = ver4_scratch.at("ple_state_rows_out");
+            const size_t ple_off = (size_t) accept * ple_state_b;
+            invalidate_range(ple_rows, (uint8_t *) ple_rows->vir + ple_off, ple_state_b);
+            memcpy(state_dec.at("ple_state")->vir, (const uint8_t *) ple_rows->vir + ple_off, ple_state_b);
+            flush_range(state_dec.at("ple_state"), state_dec.at("ple_state")->vir, ple_state_b);
+        }
         if (qsa_paged_layout && ver4_scratch.count("qsa_tail_rows_out") && state_dec.count("qsa_raw_tail")) {
+            axera_timer tqsa(df7_prof_gen ? "df7 ver rewind: qsa tail copy+flush" : nullptr);
             auto & tail_rows = ver4_scratch.at("qsa_tail_rows_out");
             const size_t tail_row_b = ver4_tail_row_b > 0
                 ? ver4_tail_row_b
@@ -7176,12 +7268,15 @@ void qwen4exp::verify_rewind(int64_t c0) {
                 flush_range(state_dec.at("qsa_raw_tail"), dst_ptr, tail_row_b);
             }
         }
-        tok_hist.resize((size_t) c0);
-        pos_hist.resize((size_t) c0 * 4);
-        cell = c0;
-        ver_pending = false;
-        ver_fused_mode = false;
-        dflash_decode_round = false;
+        {
+            axera_timer tflags(df7_prof_gen ? "df7 ver rewind: hist+flags" : nullptr);
+            tok_hist.resize((size_t) c0);
+            pos_hist.resize((size_t) c0 * 4);
+            cell = c0;
+            ver_pending = false;
+            ver_fused_mode = false;
+            dflash_decode_round = false;
+        }
         GGML_LOG_DEBUG("axera qwen4exp: fused verify4 rewind round %lld+%d -> cell %lld (accept %d)\n",
                        (long long) ver_c0, ver_rows, (long long) c0, accept);
         return;
@@ -7224,7 +7319,7 @@ void qwen4exp::verify_rewind(int64_t c0) {
 }
 
 void qwen4exp::gather_token_rows(const int32_t * tokens, int T) {
-    axera_timer timer("qwen4exp host_gather_token_rows");
+    axera_timer timer(df7_prof_gen ? "df7 ver prep: token gather" : "qwen4exp host_gather_token_rows");
     xb.resize((size_t) T * branches * hidden);
     auto do_row = [&](int64_t r) {
         const int64_t id = tokens[r];
@@ -7336,7 +7431,7 @@ int32_t qwen4exp::pos_at(int64_t c, int axis, const int32_t * batch_pos4, int64_
 }
 
 void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
-    axera_timer timer("qwen4exp host_gather_ngram");
+    axera_timer timer(df7_prof_gen ? "df7 ver prep: ngram gather" : "qwen4exp host_gather_ngram");
     const int heads = (ngram.ngram_size - 1) * ngram.heads_per_ngram;
     pleb.resize((size_t) T * heads * index_row);
     if ((int64_t) tok_hist.size() != c0) {
@@ -7359,7 +7454,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     static const bool ngram_trace = std::getenv("GGML_AXERA_Q4E_NGRAM_TRACE") != nullptr &&
         *std::getenv("GGML_AXERA_Q4E_NGRAM_TRACE") &&
         std::atoi(std::getenv("GGML_AXERA_Q4E_NGRAM_TRACE")) != 0;
-    axera_timer hash_timer("qwen4exp host_ngram_hash");
+    axera_timer hash_timer(df7_prof_gen ? "df7 ver prep: ngram hash" : "qwen4exp host_ngram_hash");
     qwen4exp_ngram::phase_probe hash_probe;
     if (ngram_trace) hash_probe.start();
     auto do_hash = [&](int64_t i) {
@@ -7404,7 +7499,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     hash_timer.stop();
     const double hash_ms = ngram_trace ? hash_probe.ms() : 0.0;
     const long   hash_flt = ngram_trace ? hash_probe.faults() : 0;
-    axera_timer page_timer("qwen4exp host_ngram_pages");
+    axera_timer page_timer(df7_prof_gen ? "df7 ver prep: ngram pages" : "qwen4exp host_ngram_pages");
     qwen4exp_ngram::phase_probe page_probe;
     if (ngram_trace) page_probe.start();
     std::vector<uint32_t> cold_pages;
@@ -7460,7 +7555,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     page_timer.stop();
     const double page_ms = ngram_trace ? page_probe.ms() : 0.0;
     const long   page_flt = ngram_trace ? page_probe.faults() : 0;
-    axera_timer convert_timer("qwen4exp host_ngram_convert");
+    axera_timer convert_timer(df7_prof_gen ? "df7 ver prep: ngram convert" : "qwen4exp host_ngram_convert");
     qwen4exp_ngram::phase_probe convert_probe;
     if (ngram_trace) convert_probe.start();
     axera_host_pool().run(T, [&](int64_t i) {
@@ -7480,7 +7575,7 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0) {
     convert_timer.stop();
     const double convert_ms = ngram_trace ? convert_probe.ms() : 0.0;
     const long   convert_flt = ngram_trace ? convert_probe.faults() : 0;
-    axera_timer evict_timer("qwen4exp host_ngram_evict");
+    axera_timer evict_timer(df7_prof_gen ? "df7 ver prep: ngram evict" : "qwen4exp host_ngram_evict");
     qwen4exp_ngram::phase_probe evict_probe;
     if (ngram_trace) evict_probe.start();
     size_t evicted_pages = 0;
@@ -7637,7 +7732,7 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_
 void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * positions,
                             const int32_t * pos4, bool mrope, bool prefill_call, int64_t src_row,
                             const kernel * only, bool verify, int valid, int prefill_page) {
-    axera_timer timer(verify && dflash_decode_round ? "qwen4exp host_fill_dynamic_dec"
+    axera_timer timer(verify && df7_prof_gen ? "qwen4exp host_fill_dynamic_dec"
                                                     : "qwen4exp host_fill_dynamic");
     auto & dc = verify ? dyn_ver : (is_pre ? (prefill_page >= 0 ? dyn_pre_pages.at((size_t) prefill_page) : dyn_pre)
                                            : dyn_dec);
@@ -7664,6 +7759,7 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
         return true;
     };
     if (used("x") && require("x", xb_n)) {
+        axera_timer tx(verify && df7_prof_gen ? "df7 ver prep: x copy+flush" : nullptr);
         const size_t valid_n = (size_t) n_valid * branches * hidden * sizeof(ggml_bf16_t);
         memcpy(dc.at("x")->vir, xb.data() + (size_t) src_row * branches * hidden, valid_n);
         if (valid_n < xb_n) {
@@ -7672,6 +7768,7 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
         flush_range(dc.at("x"), dc.at("x")->vir, xb_n);
     }
     if (used("ple_embd") && require("ple_embd", pb_n)) {
+        axera_timer tp(verify && df7_prof_gen ? "df7 ver prep: ple copy+flush" : nullptr);
         const size_t valid_n = (size_t) n_valid * hidden * sizeof(ggml_bf16_t);
         memcpy(dc.at("ple_embd")->vir, pleb.data() + (size_t) src_row * hidden, valid_n);
         if (valid_n < pb_n) {
@@ -7727,29 +7824,33 @@ void qwen4exp::fill_dynamic(bool is_pre, int64_t c0, int T, const int32_t * posi
     if ((is_pre || verify) && used("valid_tokens")) {
         require("valid_tokens", sizeof(valid_tokens));
     }
-    if (const auto it = dc.find("positions"); it != dc.end() && used("positions")) {
-        memcpy(it->second->vir, positions, (size_t) T * sizeof(int32_t));
-    }
-    auto put_i32 = [&](const char * name, const void * src) {
-        if (const auto it = dc.find(name); it != dc.end() && used(name)) {
-            memcpy(it->second->vir, src, db.at(name));
+    {
+        axera_timer ts(verify && df7_prof_gen ? "df7 ver prep: scalar writes+flush" : nullptr);
+        if (const auto it = dc.find("positions"); it != dc.end() && used("positions")) {
+            memcpy(it->second->vir, positions, (size_t) T * sizeof(int32_t));
         }
-    };
-    put_i32("prefix", &prefix);
-    put_i32("kv_length", &kvlen);
-    put_i32("query_count", &qcount);
-    put_i32("cache_location", scalars.cache_location);
-    put_i32("cos_block_base", &cbb);
-    if (is_pre || verify) {
-        put_i32("valid_tokens", &valid_tokens);
-    }
-    for (const char * n : { "positions", "prefix", "kv_length", "query_count", "cache_location", "cos_block_base",
-                            "valid_tokens" }) {
-        if (dc.count(n) && used(n)) {
-            flush_range(dc.at(n), dc.at(n)->vir, db.at(n));
+        auto put_i32 = [&](const char * name, const void * src) {
+            if (const auto it = dc.find(name); it != dc.end() && used(name)) {
+                memcpy(it->second->vir, src, db.at(name));
+            }
+        };
+        put_i32("prefix", &prefix);
+        put_i32("kv_length", &kvlen);
+        put_i32("query_count", &qcount);
+        put_i32("cache_location", scalars.cache_location);
+        put_i32("cos_block_base", &cbb);
+        if (is_pre || verify) {
+            put_i32("valid_tokens", &valid_tokens);
+        }
+        for (const char * n : { "positions", "prefix", "kv_length", "query_count", "cache_location", "cos_block_base",
+                                "valid_tokens" }) {
+            if (dc.count(n) && used(n)) {
+                flush_range(dc.at(n), dc.at(n)->vir, db.at(n));
+            }
         }
     }
     if (used("q_cos") || used("index_cos")) {
+        axera_timer tr(verify && df7_prof_gen ? "df7 ver prep: rope" : nullptr);
         fill_rope(c0, T, prefill_call ? (T + index_compress - 1) / index_compress : index_compress, is_pre,
                   positions, pos4, mrope, verify, n_valid, prefill_page);
     }
@@ -7822,7 +7923,7 @@ static void logits_probe(int64_t cell, const float * s, int vocab) {
 }
 
 void qwen4exp::publish(const axera_cmm & out, int src_row, ggml_tensor * logits, int graph_row, int64_t cell) {
-    axera_timer timer(dflash_decode_round ? "qwen4exp host_publish_dec" : "qwen4exp host_publish");
+    axera_timer timer(dflash_active ? "qwen4exp host_publish_dec" : "qwen4exp host_publish");
     const float * s = (const float *) out->vir + (size_t) src_row * vocab;
     invalidate_range(out, (void *) s, (size_t) vocab * sizeof(float));
     float * d = (float *) ((char *) logits->data + (size_t) graph_row * logits->nb[1]);
@@ -7862,7 +7963,9 @@ void qwen4exp::publish_many(const axera_cmm & out, const int * src_rows, const i
     if (n <= 0) {
         return;
     }
-    axera_timer timer(dflash_decode_round ? "qwen4exp host_publish_dec" : "qwen4exp host_publish");
+    // df7: generation-only.  publish_many() is also used by prompt prefill.
+    const bool df7_prof = df7_prof_gen;
+    axera_timer timer(df7_prof ? "df7 ver readback: publish many" : "qwen4exp host_publish");
     const size_t row_b = (size_t) vocab * sizeof(float);
     const uint8_t * base = (const uint8_t *) out->vir;
 
@@ -7873,11 +7976,14 @@ void qwen4exp::publish_many(const axera_cmm & out, const int * src_rows, const i
             break;
         }
     }
-    if (src_contig) {
-        invalidate_range(out, (void *) (base + (size_t) src_rows[0] * row_b), (size_t) n * row_b);
-    } else {
-        for (int i = 0; i < n; ++i) {
-            invalidate_range(out, (void *) (base + (size_t) src_rows[i] * row_b), row_b);
+    {
+        axera_timer ti(df7_prof ? "df7 ver readback: logits invalidate" : nullptr);
+        if (src_contig) {
+            invalidate_range(out, (void *) (base + (size_t) src_rows[0] * row_b), (size_t) n * row_b);
+        } else {
+            for (int i = 0; i < n; ++i) {
+                invalidate_range(out, (void *) (base + (size_t) src_rows[i] * row_b), row_b);
+            }
         }
     }
 
@@ -7887,20 +7993,27 @@ void qwen4exp::publish_many(const axera_cmm & out, const int * src_rows, const i
             dst_contig = false;
         }
     }
-    if (src_contig && dst_contig) {
-        memcpy((char *) logits->data + (size_t) graph_rows[0] * logits->nb[1],
-               base + (size_t) src_rows[0] * row_b, (size_t) n * row_b);
-    } else {
-        for (int i = 0; i < n; ++i) {
-            memcpy((char *) logits->data + (size_t) graph_rows[i] * logits->nb[1],
-                   base + (size_t) src_rows[i] * row_b, row_b);
+    {
+        axera_timer tc(df7_prof ? "df7 ver readback: logits memcpy" : nullptr);
+        if (src_contig && dst_contig) {
+            memcpy((char *) logits->data + (size_t) graph_rows[0] * logits->nb[1],
+                   base + (size_t) src_rows[0] * row_b, (size_t) n * row_b);
+        } else {
+            for (int i = 0; i < n; ++i) {
+                memcpy((char *) logits->data + (size_t) graph_rows[i] * logits->nb[1],
+                       base + (size_t) src_rows[i] * row_b, row_b);
+            }
         }
     }
-    for (int i = 0; i < n; ++i) {
-        logits_probe(cell_base + src_rows[i], (const float *) (base + (size_t) src_rows[i] * row_b), vocab);
+    {
+        axera_timer tp(df7_prof ? "df7 ver readback: logits probe" : nullptr);
+        for (int i = 0; i < n; ++i) {
+            logits_probe(cell_base + src_rows[i], (const float *) (base + (size_t) src_rows[i] * row_b), vocab);
+        }
     }
 
     if (ggml_backend_buffer_is_axera(logits->buffer)) {
+        axera_timer tf(df7_prof ? "df7 ver readback: logits flush" : nullptr);
         auto * ctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
         char * lo = nullptr;
         char * hi = nullptr;
@@ -8030,6 +8143,13 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     if (names.find("mtp_h_input")) {
         return compute_mtp(g);
     }
+    // df7: capture before verify_rewind() clears dflash_decode_round, so a
+    // generation verify call is distinguished from prompt-chunk verify calls.
+    const bool df7_gen_call = dflash_decode_round;
+    df7_bool_scope    df7_gen_scope(df7_prof_gen, df7_gen_call);
+    axera_prof_df7_gen_guard df7_gen_kernel_guard(df7_gen_call || g_axera_prof_df7_gen);
+    axera_timer       df7_outer(df7_gen_call ? "df7 model: generation compute" : nullptr);
+    axera_timer       df7_preamble(df7_gen_call ? "df7 ver prep: preamble total" : nullptr);
     ggml_tensor * logits = names.find("result_output");
     ggml_tensor * inp_pos = names.find("inp_pos");
     ggml_tensor * inp_tokens = names.find("inp_tokens");
@@ -8227,13 +8347,18 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
 
     const int n_out = (int) logits->ne[1];
     std::vector<int32_t> out_rows;
-    llm_out_rows(g, names, n_out, T, out_rows);
-    std::vector<int> graph_to_out((size_t) T, -1);
-    for (int r = 0; r < n_out; ++r) {
-        if (out_rows[r] < 0 || out_rows[r] >= T) {
-            GGML_ABORT("axera qwen4exp: output row %d outside the %d-row batch\n", out_rows[r], T);
+    std::vector<int> graph_to_out;
+    {
+        axera_timer to(df7_gen_call ? "df7 ver prep: out rows" : nullptr);
+        llm_out_rows(g, names, n_out, T, out_rows);
+        std::vector<int> graph_to_out_init((size_t) T, -1);
+        for (int r = 0; r < n_out; ++r) {
+            if (out_rows[r] < 0 || out_rows[r] >= T) {
+                GGML_ABORT("axera qwen4exp: output row %d outside the %d-row batch\n", out_rows[r], T);
+            }
+            graph_to_out_init[out_rows[r]] = r;
         }
-        graph_to_out[out_rows[r]] = r;
+        graph_to_out = std::move(graph_to_out_init);
     }
     const char * dump_dir_env = std::getenv("GGML_AXERA_Q4E_DUMP");
     const char * dump_all_env = std::getenv("GGML_AXERA_Q4E_DUMP_ALL");
@@ -8322,6 +8447,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         cell = cc + 1;
     };
 
+    df7_preamble.stop();
     const bool ver4_force = [] {
         const char * e = std::getenv("GGML_AXERA_Q4E_VERIFY4");
         return e && *e && std::atoi(e) != 0;
@@ -8330,10 +8456,11 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         c0 >= (dflash_active ? 0 : 1) && T >= (dflash_active ? 1 : 2) && T <= ver4_batch_rows &&
         (n_out == T || dflash_active) && !mrope) {
         if (state_owner == state_side::prefill) {
+            axera_timer tc(df7_prof_gen ? "df7 ver prep: prefill-to-decode copy" : nullptr);
             copy_prefill_to_decode(true);
         }
         state_owner = state_side::decode;
-        axera_timer tv4(dflash_decode_round ? "qwen4exp verify4_fused_dec" : "qwen4exp verify4_fused");
+        axera_timer tv4(df7_prof_gen ? "df7 ver total: fused call" : nullptr);
         run_verify4_loop40(c0, 0, T, lin.data(), nullptr, false);
         tv4.stop();
         static int dbg_verify_n = 0;
@@ -8354,6 +8481,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         }
         // run_verify4_loop40 exports taps per (possibly segmented) call.
         if (active_h_nextn && !ver4_segmented) {
+            axera_timer th(df7_prof_gen ? "df7 ver readback: h_nextn export" : nullptr);
             export_h_nextn_rows(ver4_res[1], 0, 0, T);
         }
         const axera_cmm & src_logits   = ver4_segmented ? ver4_batch_logits   : ver4_logits;
@@ -8362,11 +8490,14 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         int src_rows[8];
         int dst_rows[8];
         int pub_n = 0;
-        for (int row_idx = 0; row_idx < T; ++row_idx) {
-            if (graph_to_out[row_idx] >= 0) {
-                src_rows[pub_n] = row_idx;
-                dst_rows[pub_n] = graph_to_out[row_idx];
-                ++pub_n;
+        {
+            axera_timer tr(df7_prof_gen ? "df7 ver readback: row select" : nullptr);
+            for (int row_idx = 0; row_idx < T; ++row_idx) {
+                if (graph_to_out[row_idx] >= 0) {
+                    src_rows[pub_n] = row_idx;
+                    dst_rows[pub_n] = graph_to_out[row_idx];
+                    ++pub_n;
+                }
             }
         }
         bool fast_published = false;
@@ -8379,19 +8510,30 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 }
             }
             if (dst_seq) {
-                axera_timer pub_t(dflash_decode_round ? "qwen4exp host_publish_argmax_dec"
-                                                      : "qwen4exp host_publish_argmax");
-                invalidate_range(src_top_ids, src_top_ids->vir, ver4_segmented ? ver4_batch_top_ids_b : ver4_top_ids_b);
-                invalidate_range(src_top_vals, src_top_vals->vir, ver4_segmented ? ver4_batch_top_vals_b : ver4_top_vals_b);
+                axera_timer pub_t(df7_prof_gen ? "df7 ver readback: argmax publish" : nullptr);
+                {
+                    axera_timer ti(df7_prof_gen ? "df7 ver readback: top invalidation" : nullptr);
+                    invalidate_range(src_top_ids, src_top_ids->vir, ver4_segmented ? ver4_batch_top_ids_b : ver4_top_ids_b);
+                    invalidate_range(src_top_vals, src_top_vals->vir, ver4_segmented ? ver4_batch_top_vals_b : ver4_top_vals_b);
+                }
                 const int32_t * raw_ids  = (const int32_t *) src_top_ids->vir;
                 const float   * raw_vals = (const float *) src_top_vals->vir;
                 int32_t pids[8];
                 float   pvals[8];
-                for (int i = 0; i < pub_n; ++i) {
-                    pids[i]  = raw_ids[src_rows[i]];
-                    pvals[i] = raw_vals[src_rows[i]];
+                {
+                    axera_timer tp(df7_prof_gen ? "df7 ver readback: top pick" : nullptr);
+                    for (int i = 0; i < pub_n; ++i) {
+                        pids[i]  = raw_ids[src_rows[i]];
+                        pvals[i] = raw_vals[src_rows[i]];
+                    }
                 }
-                if (axera::argmax_publish(pids, pvals, pub_n, logits->data, (size_t) logits->nb[1])) {
+                bool published;
+                {
+                    axera_timer td(df7_prof_gen ? "df7 ver readback: dense argmax" : nullptr);
+                    published = axera::argmax_publish(pids, pvals, pub_n, logits->data, (size_t) logits->nb[1]);
+                }
+                if (published) {
+                    axera_timer tw(df7_prof_gen ? "df7 ver readback: top value write" : nullptr);
                     for (int i = 0; i < pub_n; ++i) {
                         float * d = (float *) ((char *) logits->data + (size_t) dst_rows[i] * logits->nb[1]);
                         if (pids[i] >= 0 && pids[i] < vocab) {
@@ -8399,6 +8541,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                         }
                     }
                     if (ggml_backend_buffer_is_axera(logits->buffer)) {
+                        axera_timer tm(df7_prof_gen ? "df7 ver readback: clean markers" : nullptr);
                         auto * ctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
                         ctx->clean_p     = logits->data;
                         ctx->clean_n     = (size_t) pub_n * (size_t) logits->nb[1];
@@ -8444,7 +8587,10 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 fflush(stderr);
             }
         }
-        cell = c0 + T;
+        {
+            axera_timer tf(df7_prof_gen ? "df7 ver host: post publish" : nullptr);
+            cell = c0 + T;
+        }
     } else if (layered) {
         const int64_t aligned_start = c0 % PAGE == 0 ? c0 : c0 + (PAGE - c0 % PAGE);
         const int64_t after_prefix = c0 + T - aligned_start;

@@ -180,6 +180,16 @@ struct axera_prof {
 };
 inline axera_prof g_axera_prof;
 
+// df7 measurement-only: true while a generation (post-prompt) kernel sequence is
+// running on this thread.  kernel::run() uses it to split per-role host-pre and
+// runtime timings so that prompt/prefill kernel calls do not contaminate them.
+inline thread_local bool g_axera_prof_df7_gen = false;
+struct axera_prof_df7_gen_guard {
+    bool prev;
+    explicit axera_prof_df7_gen_guard(bool v) : prev(g_axera_prof_df7_gen) { g_axera_prof_df7_gen = v; }
+    ~axera_prof_df7_gen_guard() { g_axera_prof_df7_gen = prev; }
+};
+
 struct axera_timer {
     const char *                          what;
     std::chrono::steady_clock::time_point t0;
