@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -72,6 +73,47 @@ namespace {
 constexpr int PAGE = 256;
 constexpr int PREFILL_ROWS = 256;
 constexpr size_t FLUSH_CHUNK = 512u << 20;
+
+#define DF9_STRINGIFY_IMPL(x) #x
+#define DF9_STRINGIFY(x) DF9_STRINGIFY_IMPL(x)
+
+struct df9_sync_site {
+    int64_t calls = 0;
+    int64_t bytes = 0;
+    double  ms    = 0.0;
+};
+
+struct df9_sync_stats {
+    const bool on = [] {
+        const char * e = std::getenv("DF9_SYNC_ATTRIB");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    std::mutex mu;
+    std::map<std::string, df9_sync_site> sites;
+
+    ~df9_sync_stats() {
+        if (!on) {
+            return;
+        }
+        for (const auto & [key, v] : sites) {
+            std::fprintf(stderr, "df9 sync site: %s calls=%lld bytes=%lld ms=%.3f\n",
+                         key.c_str(), (long long) v.calls, (long long) v.bytes, v.ms);
+        }
+    }
+
+    void add(const char * op, const char * tag, size_t bytes, double ms) {
+        if (!on) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        auto & s = sites[std::string(op) + " " + tag];
+        s.calls++;
+        s.bytes += (int64_t) bytes;
+        s.ms += ms;
+    }
+};
+
+static df9_sync_stats g_df9_sync;
 
 #ifndef MADV_POPULATE_READ
 #define MADV_POPULATE_READ 22
@@ -234,7 +276,12 @@ struct mapped_file {
     }
 };
 
-static void flush_range(const axera_cmm & c, void * p, size_t n) {
+static void df9_flush_range(const axera_cmm & c, void * p, size_t n, const char * tag) {
+    if (!n || c->nc) {
+        return;
+    }
+    const bool on = g_df9_sync.on;
+    const auto t0 = on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint8_t * q = (uint8_t *) p;
     while (n) {
         const size_t k = std::min(n, FLUSH_CHUNK);
@@ -242,9 +289,19 @@ static void flush_range(const axera_cmm & c, void * p, size_t n) {
         q += k;
         n -= k;
     }
+    if (on) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        g_df9_sync.add("flush", tag, (size_t) (q - (uint8_t *) p), ms);
+    }
 }
 
-static void invalidate_range(const axera_cmm & c, void * p, size_t n) {
+static void df9_invalidate_range(const axera_cmm & c, void * p, size_t n, const char * tag) {
+    if (!n || c->nc) {
+        return;
+    }
+    const bool on = g_df9_sync.on;
+    const auto t0 = on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint8_t * q = (uint8_t *) p;
     while (n) {
         const size_t k = std::min(n, FLUSH_CHUNK);
@@ -252,7 +309,15 @@ static void invalidate_range(const axera_cmm & c, void * p, size_t n) {
         q += k;
         n -= k;
     }
+    if (on) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        g_df9_sync.add("invalidate", tag, (size_t) (q - (uint8_t *) p), ms);
+    }
 }
+
+#define flush_range(c, p, n) df9_flush_range((c), (p), (n), __FILE__ ":" DF9_STRINGIFY(__LINE__))
+#define invalidate_range(c, p, n) df9_invalidate_range((c), (p), (n), __FILE__ ":" DF9_STRINGIFY(__LINE__))
 
 static void dump_cmm_range(const axera_cmm & c, size_t off, size_t bytes, const std::string & path) {
     if (off > c->size || bytes > c->size - off) {
@@ -4432,7 +4497,14 @@ void qwen4exp::export_ver4_taps_at(int rows, int src_base, int dst_base) {
     const size_t row_b = (size_t) hidden * sizeof(float);
     const size_t blocks = ver4_tap_b / ((size_t) ver4_rows * row_b);
     static const int32_t tap_layers[5] = { 20, 24, 28, 32, 36 };
-    invalidate_range(ver4_tap, ver4_tap->vir, ver4_tap_b);
+    const size_t first_block = 5;
+    const size_t last_block  = std::min<size_t>(first_block + 5, blocks);
+    if (last_block > first_block) {
+        const size_t block_b = (size_t) ver4_rows * row_b;
+        invalidate_range(ver4_tap,
+                         (uint8_t *) ver4_tap->vir + first_block * block_b,
+                         (last_block - first_block) * block_b);
+    }
     for (int i = 0; i < 5; ++i) {
         const size_t block = 5 + (size_t) i;
         if (block >= blocks) {
@@ -5836,6 +5908,7 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
         flush_range(dflash_first_id_buf, dflash_first_id_buf->vir, sizeof(int32_t));
     }
     static int dbg_draft_n = 0;
+    const bool dbg = getenv("GGML_AXERA_DFLASH_DEBUG") && dbg_draft_n < 3;
 
     if (dflash_has_query_head) {
         axera_timer tqh("qwen4exp dflash_query_head");
@@ -5843,7 +5916,7 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
             dflash_query_head_rt.in, dflash_query_head_rt.out,
             "qwen4exp dflash query_head_selector");
         invalidate_range(dflash_sel_out_ids, dflash_sel_out_ids->vir,
-                         dflash_sel_out_ids->size);
+                         (size_t) n * sizeof(int32_t));
         const int32_t * ids = (const int32_t *) dflash_sel_out_ids->vir;
         for (int r = 0; r < n; ++r) {
             out_ids[r] = ids[r];
@@ -5861,9 +5934,12 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
     } else {
         axera_timer tq("qwen4exp dflash_query");
         dflash_query_rt.k->run(dflash_query_rt.in, dflash_query_rt.out, "qwen4exp dflash query");
-        invalidate_range(dflash_h7, dflash_h7->vir, dflash_h7->size);
+        // The head7 kernel and the NPU selector read h7 directly from CMM.  Only
+        // the host-selector fallback and the debug dump read it on the CPU.
+        if (!dflash_has_selector || dbg) {
+            invalidate_range(dflash_h7, dflash_h7->vir, dflash_h7->size);
+        }
     }
-    const bool dbg = getenv("GGML_AXERA_DFLASH_DEBUG") && dbg_draft_n < 3;
     if (dbg && dflash_h7) {
         std::vector<float> hf((size_t) 7 * hidden);
         ggml_bf16_to_fp32_row((const ggml_bf16_t *) dflash_h7->vir, hf.data(), (int64_t) 7 * hidden);
@@ -5888,21 +5964,22 @@ bool qwen4exp::dflash_draft_direct(int32_t first_id, int32_t pos0, int n, int32_
     {
         axera_timer th("qwen4exp dflash_head7");
         dflash_head_rt.k->run(dflash_head_rt.in, dflash_head_rt.out, "qwen4exp dflash head");
-        invalidate_range(dflash_logits, dflash_logits->vir, dflash_logits->size);
     }
 
     if (dflash_has_selector) {
+        // The NPU selector consumes logits from CMM; the CPU never reads them.
         axera_timer tsel("qwen4exp dflash_selector");
         dflash_selector_rt.k->run(
             dflash_selector_rt.in, dflash_selector_rt.out,
             "qwen4exp dflash selector");
         invalidate_range(dflash_sel_out_ids, dflash_sel_out_ids->vir,
-                         dflash_sel_out_ids->size);
+                         (size_t) n * sizeof(int32_t));
         const int32_t * ids = (const int32_t *) dflash_sel_out_ids->vir;
         for (int r = 0; r < n; ++r) {
             out_ids[r] = ids[r];
         }
     } else {
+    invalidate_range(dflash_logits, dflash_logits->vir, dflash_logits->size);
     const float * logits = (const float *) dflash_logits->vir;
     const ggml_bf16_t * h7 = (const ggml_bf16_t *) dflash_h7->vir;
     const axera_cmm & w_prev = dflash_weights.at("selector_prev");
