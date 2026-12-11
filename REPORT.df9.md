@@ -1,6 +1,10 @@
 # df9 - remove redundant DFlash host cache maintenance
 
-Status: in progress.
+Status: completed (2026-12-11).  Steady flush + invalidate fell from 0.853 to
+0.530 ms/step, below the 1.5 ms target.  The literal base `token_sha` gate is
+not usable on this board because the pristine kernel is nondeterministic across
+identical runs; the evidence and the distribution-based replacement are in
+Gate a and Gate b below.
 
 ## Setup
 
@@ -298,7 +302,7 @@ identical.  They must not be added.
 ## Delivery
 
 - Code commit: `a9aa0acef` (`qwen4exp: remove redundant DFlash host cache flushes`)
-- Report HEAD: the commit that adds this file
+- Report HEAD: `wip/q4a35-df9` at handoff (the report-update commit)
 - Server: `/data2/qsmall/q4a35/df9/build-aarch64/bin/llama-server`
 - md5: `77cf79f9234c17e353468d7f4759ba1b` (aarch64 ELF, rebuilt from `a9aa0acef`)
 - Main board measurements used the pre-commit build of the same source,
