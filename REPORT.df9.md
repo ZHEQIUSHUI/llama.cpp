@@ -288,10 +288,12 @@ Remaining: 45.687 - 34.099 - 2.848 - 0.853 = **7.887 ms** before, or
 - graph dispatch, `llama_process`, and synchronization.
 
 `df7 server: pre_decode` (9.587 ms) and `df7 spec draft: total` (9.749 ms) are
-the same segment, not two costs.  `pre_decode()` calls
-`common_speculative_draft()` inside its timer; the outer and inner timers differ
-by 0.16 ms because the call counts and timer boundaries are not identical.
-They must not be added.
+the same segment, not two costs.  `pre_decode()` is timed at
+`llama_df7/tools/server/server-context.cpp:4466`; it calls
+`common_speculative_draft()` at `server-context.cpp:4712`, and the draft timer
+starts at `llama_df7/common/speculative.cpp:3656`.  The outer and inner timers
+differ by 0.16 ms because the call counts and timer boundaries are not
+identical.  They must not be added.
 
 ## Delivery
 
