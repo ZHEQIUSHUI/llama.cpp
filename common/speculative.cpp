@@ -1724,10 +1724,10 @@ struct common_speculative_impl_draft_dflash_native : public common_speculative_i
             fprintf(stderr, "DFTAIL process n=%d env=%d out_last=%d pos0=%d ctx_valid=%d\n", n, prompt_tail_env,
                     (int) batch.tokens[(size_t) n - 1].output, (int) batch.tokens[0].pos[0], (int) ctx_valid);
         }
-        if (n > backend_n_max + 1 && prompt_tail_env > 0 && batch.tokens[(size_t) n - 1].output) {
+        if (n > backend_n_max + 1 && prompt_tail_env != 0 && batch.tokens[(size_t) n - 1].output) {
             // Wide final prompt batch: the backend sent its last rows through the
             // tap kernel.  Start the draft context from those rows.
-            const int32_t k_rows = std::min<int32_t>(prompt_tail_env, n - 1);
+            const int32_t k_rows = prompt_tail_env < 0 ? std::min<int32_t>(n, 2048) : std::min<int32_t>(prompt_tail_env, n - 1);
             const int32_t r0     = n - k_rows;
             tap_positions.resize((size_t) k_rows);
             for (int32_t i = 0; i < k_rows; ++i) {

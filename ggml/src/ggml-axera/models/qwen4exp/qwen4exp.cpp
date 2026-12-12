@@ -842,6 +842,7 @@ class qwen4exp final : public model {
     bool                               gdn_pend_on = getenv("GGML_AXERA_Q4E_GDN_PEND") && atoi(getenv("GGML_AXERA_Q4E_GDN_PEND")) != 0;
     bool                               gdn_pend_valid = false;
     int                                gdn_pend_accept = -1;
+    bool dflash_prefill_taps = false;
     void gdn_pend_prepare();
     void gdn_pend_after();
     void gdn_pend_flush();
@@ -3858,6 +3859,36 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     set_map_i32(pd, "qsa_index", c.index);
                 }
                 const double ms = run_layered_group_step(layered_plan, layered_rt, v, chunk);
+                if (dflash_prefill_taps && c.layer >= 20 && c.layer <= 36 && c.layer % 4 == 0 &&
+                    (c.kernel == qwen4exp_layers::kind::gdn || c.kernel == qwen4exp_layers::kind::qsa)) {
+                    // Same quantity the 8-row verify kernel stores in tap_rows_out:
+                    // the gated HC read entering the first layer of blocks 5..9.
+                    char tname[32];
+                    std::snprintf(tname, sizeof(tname), "layer_inp-%d", c.layer);
+                    ggml_tensor * tt = names.find(tname);
+                    const int     tap_valid = v.page == chunk - 1 ? run.valid_last : PREFILL_ROWS;
+                    const int64_t tap_dst   = chunk_src + (int64_t) v.page * PREFILL_ROWS;
+                    if (tt && tt->data && tt->type == GGML_TYPE_F32 && tt->ne[0] == hidden &&
+                        tt->ne[1] >= tap_dst + tap_valid) {
+                        const axera_cmm & mc = layered_rt.scratch.at("mixed_attn");
+                        const size_t      nb = (size_t) tap_valid * (size_t) hidden * sizeof(ggml_bf16_t);
+                        invalidate_range(mc, mc->vir, nb);
+                        const ggml_bf16_t * msrc = (const ggml_bf16_t *) mc->vir;
+                        for (int r = 0; r < tap_valid; ++r) {
+                            float * d = (float *) ((uint8_t *) tt->data + (size_t) (tap_dst + r) * tt->nb[1]);
+                            const ggml_bf16_t * sr = msrc + (size_t) r * hidden;
+                            for (int64_t x = 0; x < hidden; ++x) {
+                                d[x] = ggml_bf16_to_fp32(sr[x]);
+                            }
+                        }
+                        if (ggml_backend_buffer_is_axera(tt->buffer)) {
+                            auto * dctx = (ggml_backend_axera_buffer_context *) tt->buffer->context;
+                            dctx->clean_n = 0;
+                            dctx->flush((char *) tt->data + (size_t) tap_dst * tt->nb[1],
+                                        (size_t) tap_valid * tt->nb[1]);
+                        }
+                    }
+                }
                 if (selfcheck_run) {
                     if (c.layer >= 0 && (c.kernel == qwen4exp_layers::kind::gdn ||
                                          c.kernel == qwen4exp_layers::kind::qsa)) {
@@ -7347,6 +7378,13 @@ void qwen4exp::gdn_pend_prepare() {
         p[gdn_pend_accept] = 1.0f;
     } else {
         p[8] = 1.0f;
+        // Neutral select still multiplies the stored factors by zero inside the
+        // kernel, so they must be finite.  CMM memory is not zeroed when it is
+        // reused from an earlier process: clear the pending slots.
+        const auto & pb = ver4_gdn_state_rows[0];
+        const size_t bytes = state_dec_b.at("gdn_state");
+        std::memset(pb->vir, 0, bytes);
+        flush_range(pb, pb->vir, bytes);
     }
     flush_range(it->second, p, 16 * sizeof(float));
 }
@@ -7357,6 +7395,63 @@ void qwen4exp::gdn_pend_after() {
     }
     gdn_pend_valid  = true;
     gdn_pend_accept = -1;
+    static const int chk_mode = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_PEND_CHECK");
+        return e && *e ? std::atoi(e) : 0;
+    }();
+    if (chk_mode == 2) {
+        const size_t bytes2 = state_dec_b.at("gdn_state");
+        invalidate_range(state_dec.at("gdn_state"), state_dec.at("gdn_state")->vir, bytes2);
+        invalidate_range(ver4_gdn_state_rows[0], ver4_gdn_state_rows[0]->vir, bytes2);
+    } else if (chk_mode == 3) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } else if (chk_mode == 4) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    static const bool chk = chk_mode == 1;
+    static int chk_n = 0;
+    static bool chk_bad = false;
+    if (chk && !chk_bad) {
+        ++chk_n;
+        const int    H = 4, C = 8, KD = 128, VD = 128;
+        const size_t chunk = (size_t) H * KD * VD;
+        const size_t bytes = state_dec_b.at("gdn_state");
+        const size_t chunks = bytes / (chunk * sizeof(float));
+        const auto & sb = state_dec.at("gdn_state");
+        const auto & pb = ver4_gdn_state_rows[0];
+        invalidate_range(sb, sb->vir, bytes);
+        invalidate_range(pb, pb->vir, bytes);
+        const float * S = (const float *) sb->vir;
+        const float * P = (const float *) pb->vir;
+        const size_t pn = (size_t) H * C * KD + (size_t) H * C * VD + (size_t) H * C * C + (size_t) H * C;
+        for (size_t g = 0; g < chunks && !chk_bad; ++g) {
+            size_t ns = 0, nk = 0, nv = 0, nd = 0, ne = 0;
+            float  smax = 0.0f, pmax = 0.0f;
+            for (size_t x = 0; x < chunk; ++x) {
+                const float v = S[g * chunk + x];
+                if (!std::isfinite(v)) { ++ns; } else { smax = std::max(smax, std::fabs(v)); }
+            }
+            for (size_t x = 0; x < pn; ++x) {
+                const float v = P[g * chunk + x];
+                if (!std::isfinite(v)) {
+                    if (x < (size_t) H * C * KD) { ++nk; }
+                    else if (x < (size_t) H * C * (KD + VD)) { ++nv; }
+                    else if (x < (size_t) H * C * (KD + VD + C)) { ++nd; }
+                    else { ++ne; }
+                } else {
+                    pmax = std::max(pmax, std::fabs(v));
+                }
+            }
+            if (ns || nk || nv || nd || ne || smax > 1e6f || pmax > 1e6f) {
+                chk_bad = true;
+                std::fprintf(stderr, "DFTAIL PENDCHK call=%d c0=%lld rows=%d chunk=%zu state_nf=%zu smax=%.3g pend_nf K=%zu V=%zu D=%zu E=%zu pmax=%.3g\n",
+                             chk_n, (long long) ver_c0, ver_rows, g, ns, smax, nk, nv, nd, ne, pmax);
+            }
+        }
+        if (!chk_bad && (chk_n % 100000) == 1) {
+            std::fprintf(stderr, "DFTAIL PENDCHK ok call=%d c0=%lld\n", chk_n, (long long) ver_c0);
+        }
+    }
 }
 
 void qwen4exp::gdn_pend_flush() {
@@ -9071,6 +9166,16 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                          (long long) c0, T, dflash_prompt_tail_env, (int) dflash_active, (int) has_ver4_loop40,
                          (int) ver4_segmented, (int) mrope, n_out, graph_to_out[T - 1]);
         }
+        // PROMPT_TAIL < 0: every prompt row feeds the draft context.  Prefill
+        // parts export their taps directly; rows the plan leaves to the decode
+        // kernel go through the verify kernel instead.
+        const bool hy_full = dflash_prompt_tail_env < 0 && dflash_active && has_ver4_loop40 && !ver4_segmented &&
+                             !mrope && T > ver4_batch_rows && n_out == 1 && graph_to_out[T - 1] == 0;
+        dflash_prefill_taps = hy_full;
+        struct pretap_guard {
+            bool & f;
+            ~pretap_guard() { f = false; }
+        } pretap_guard_{ dflash_prefill_taps };
         const int hy_tail = (dflash_prompt_tail_env > 0 && dflash_active && has_ver4_loop40 && !ver4_segmented &&
                              !mrope && T > ver4_batch_rows && n_out == 1 && graph_to_out[T - 1] == 0)
             ? std::min(dflash_prompt_tail_env, T - 1) : 0;
@@ -9138,6 +9243,29 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 copy_prefill_to_decode(true);
             }
             state_owner = state_side::decode;
+            if (hy_full) {
+                const size_t               th_n    = tok_hist.size();
+                const std::vector<int32_t> ph_keep = pos_hist;
+                const int r_end = (int) off + part.rows;
+                int n_last = 0;
+                for (int r = (int) off; r < r_end; r += n_last) {
+                    n_last = std::min(ver4_batch_rows, r_end - r);
+                    run_verify4_loop40(c0 + r, r, n_last, lin.data() + r, nullptr, false);
+                    export_ver4_taps_at(n_last, 0, r);
+                    if (r + n_last < T) {
+                        verify_rewind(c0 + r + n_last);
+                        tok_hist.resize(th_n);
+                        pos_hist = ph_keep;
+                    }
+                }
+                if (r_end == T) {
+                    int src1[1] = { n_last - 1 };
+                    int dst1[1] = { 0 };
+                    publish_many(ver4_logits, src1, dst1, 1, logits, c0 + T - n_last);
+                }
+                cell = c0 + r_end;
+                continue;
+            }
             if (layered_ver && part.rows == layered_ver_plan.rows && part.rows > 1) {
                 const int64_t verify_c0 = part.start;
                 const int32_t * vp4 = mrope ? p4.data() + (size_t) off * 4 : nullptr;
