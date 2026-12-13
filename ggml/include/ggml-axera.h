@@ -68,6 +68,12 @@ typedef struct ggml_axera_argmax {
     int  (*chain_run_direct)(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids);
     // qwen4exp: largest draft chain the target verify kernel can consume, i.e. ver4_rows - 1; 0 if unknown
     int  (*chain_max_n)(void);
+    // Direct NPU DFlash2 (fused 2-kernel-per-step speculative decoding without a draft GGUF context)
+    int  (*dflash2_available)(void);
+    void (*dflash2_set_active)(int active);
+    int  (*dflash2_draft_direct)(int32_t anchor_id, int32_t anchor_pos, int n_max, float p_min, int32_t * out_ids);
+    void (*dflash2_notify_accept)(int n_accepted_total, int32_t next_pos);
+    void (*dflash2_notify_reset)(int32_t pos_from);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address

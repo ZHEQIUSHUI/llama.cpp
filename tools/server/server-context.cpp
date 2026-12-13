@@ -1777,6 +1777,7 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+    bool spec_dflash_direct = false;
     bool spec_adaptive = true;
 
     // only used by SERVER_TASK_TYPE_TTS, on the main loop thread
@@ -1943,6 +1944,12 @@ private:
         const int voxcpm2_n_gpu_layers = voxcpm2_ngl;
 
         params_base = params;
+        const bool spec_dflash = std::find(params_base.speculative.types.begin(),
+                                           params_base.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
+        if (spec_dflash && !params_base.speculative.draft.n_max_explicit) {
+            params_base.speculative.draft.n_max = 7;
+        }
         if (voxcpm2_enabled) {
             // The VoxCPM2 runtime owns its own BaseLM context and NPU KV/banks.
             // Keep the generic llama_server context on CPU so the 28-layer model
@@ -2128,6 +2135,9 @@ private:
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
+        } else if (spec_dflash) {
+            params_base.speculative.draft.ctx_tgt = ctx_tgt;
+            params_base.speculative.draft.ctx_dft = nullptr;
         }
 
         if (has_mmproj) {
@@ -2281,7 +2291,9 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+            spec_dflash_direct = spec_dflash && ctx_dft == nullptr;
         } else {
+            spec_dflash_direct = false;
             spec_init.reset();
             ctx_dft   = nullptr;
             model_dft = nullptr;
@@ -2932,7 +2944,7 @@ private:
             ? SLOT_STATE_WAIT_OTHER // wait for the parent to process prompt
             : SLOT_STATE_STARTED;
 
-        if (spec && ctx_dft && params_base.speculative.draft.n_max > 0) {
+        if (spec && (ctx_dft || spec_dflash_direct) && params_base.speculative.draft.n_max > 0) {
             const bool adaptive = spec_adaptive;
             static const bool window_mode = getenv("LLAMA_SPEC_GATE_WINDOW") == nullptr ||
                                             atoi(getenv("LLAMA_SPEC_GATE_WINDOW")) != 0;

@@ -130,6 +130,30 @@ static int spec_chain_max_n() {
     const ggml_axera_argmax * api = spec_axera_api();
     return api && api->chain_max_n ? api->chain_max_n() : 0;
 }
+
+static bool spec_dflash2_direct_available() {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->dflash2_available && api->dflash2_draft_direct && api->dflash2_available() != 0;
+}
+
+static void spec_dflash2_set_active(bool active) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    if (api && api->dflash2_set_active) {
+        api->dflash2_set_active(active ? 1 : 0);
+    }
+}
+
+static int spec_dflash2_draft_direct(int32_t anchor_id, int32_t anchor_pos, int n_max, float p_min, int32_t * out_ids) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return (api && api->dflash2_draft_direct) ? api->dflash2_draft_direct(anchor_id, anchor_pos, n_max, p_min, out_ids) : -1;
+}
+
+static void spec_dflash2_notify_accept(int n_accepted_total, int32_t next_pos) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    if (api && api->dflash2_notify_accept) {
+        api->dflash2_notify_accept(n_accepted_total, next_pos);
+    }
+}
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
@@ -1090,6 +1114,75 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         pending_pos_last[seq_id] = pos;
         pending_g_last[seq_id].resize(n_embd_dec);
         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
+    }
+};
+
+// Direct NPU DFlash2: fused 2-kernel-per-step speculative decoding inside the Axera backend (no ctx_dft needed)
+struct common_speculative_impl_draft_dflash_direct : public common_speculative_impl {
+    common_params_speculative_draft params;
+    std::vector<int32_t>            last_pos0;
+
+    common_speculative_impl_draft_dflash_direct(const common_params_speculative & sparams, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, n_seq,
+                                  std::min(std::max(1, sparams.draft.n_max), 7))
+        , params(sparams.draft)
+        , last_pos0(n_seq, 0)
+    {
+        if (!spec_dflash2_direct_available()) {
+            throw std::runtime_error("direct NPU draft-dflash is not available on this backend");
+        }
+        spec_dflash2_set_active(true);
+        SPC_INF("adding speculative implementation 'draft-dflash' (direct NPU DFlash2, n_max=%d, n_min=%d, p_min=%.3f)\n",
+                this->n_max, this->params.n_min, this->params.p_min);
+    }
+
+    ~common_speculative_impl_draft_dflash_direct() override {
+        spec_dflash2_set_active(false);
+    }
+
+    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
+        // Target prefill already populated the on-chip Draft KV ring.
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        // Target prefill/verify extracts the 5-layer DFlash2 taps on-chip with zero host copy.
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            const int32_t pos0 = (int32_t) dp.pos0;
+            last_pos0[(size_t) seq_id] = pos0;
+            const int want = std::min(std::max(0, dp.n_max), n_max);
+            if (want <= 0) {
+                continue;
+            }
+            int32_t ids[7] = {};
+            const int got = spec_dflash2_draft_direct(dp.id_last, pos0, want, params.p_min, ids);
+            if (got <= 0) {
+                continue;
+            }
+            auto & result = *dp.result;
+            result.reserve((size_t) got);
+            for (int i = 0; i < got; ++i) {
+                result.push_back((llama_token) ids[i]);
+            }
+            if ((int) result.size() < params.n_min) {
+                result.clear();
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        const int n_total = (int) n_accepted + 1;
+        spec_dflash2_notify_accept(n_total, last_pos0[(size_t) seq_id] + n_total);
     }
 };
 
@@ -3235,9 +3328,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
+        const bool dflash_direct = params.draft.ctx_dft == nullptr && spec_dflash2_direct_available();
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,    params.draft.ctx_dft != nullptr);
-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr || dflash_direct);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
     }
 
@@ -3260,7 +3354,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH: {
-                impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));
+                if (config.params.draft.ctx_dft == nullptr && spec_dflash2_direct_available()) {
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_dflash_direct>(config.params, n_seq));
+                } else {
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(config.params, n_seq));
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {

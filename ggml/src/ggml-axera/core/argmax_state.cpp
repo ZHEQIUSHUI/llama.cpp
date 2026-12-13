@@ -41,6 +41,8 @@ static std::vector<float>     g_chain_logits;
 static argmax_chain_direct_fn g_chain_direct_fn = nullptr;
 static void *                 g_chain_direct_user = nullptr;
 static int                    g_chain_max = 0;
+static dflash2_hooks          g_df2_hooks;
+static bool                   g_df2_requested_active = false;
 
 }  // namespace
 
@@ -122,6 +124,87 @@ void argmax_chain_set_max(int n) {
 int argmax_chain_max() {
     std::lock_guard<std::mutex> lk(g_chain_mu);
     return g_chain_max;
+}
+
+void dflash2_register(const dflash2_hooks & hooks) {
+    dflash2_set_active_fn activate_fn = nullptr;
+    void * activate_user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        if (g_df2_hooks.user == nullptr || g_df2_hooks.user == hooks.user) {
+            g_df2_hooks = hooks;
+            if (g_df2_requested_active && g_df2_hooks.set_active) {
+                activate_fn   = g_df2_hooks.set_active;
+                activate_user = g_df2_hooks.user;
+            }
+        }
+    }
+    if (activate_fn) {
+        activate_fn(true, activate_user);
+    }
+}
+
+void dflash2_unregister(void * user) {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    if (g_df2_hooks.user == user) {
+        g_df2_hooks = {};
+    }
+}
+
+bool dflash2_available() {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_df2_hooks.draft_direct != nullptr;
+}
+
+void dflash2_set_active(bool active) {
+    dflash2_set_active_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        g_df2_requested_active = active;
+        fn   = g_df2_hooks.set_active;
+        user = g_df2_hooks.user;
+    }
+    if (fn) {
+        fn(active, user);
+    }
+}
+
+int dflash2_draft_direct(int32_t anchor_id, int32_t anchor_pos, int n_max, float p_min, int32_t * out_ids) {
+    dflash2_draft_direct_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.draft_direct;
+        user = g_df2_hooks.user;
+    }
+    return fn ? fn(anchor_id, anchor_pos, n_max, p_min, out_ids, user) : -1;
+}
+
+void dflash2_notify_accept(int n_accepted_total, int32_t next_pos) {
+    dflash2_notify_accept_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.notify_accept;
+        user = g_df2_hooks.user;
+    }
+    if (fn) {
+        fn(n_accepted_total, next_pos, user);
+    }
+}
+
+void dflash2_notify_reset(int32_t pos_from) {
+    dflash2_notify_reset_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.notify_reset;
+        user = g_df2_hooks.user;
+    }
+    if (fn) {
+        fn(pos_from, user);
+    }
 }
 
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {

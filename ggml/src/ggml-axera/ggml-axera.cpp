@@ -559,6 +559,26 @@ static int argmax_chain_max_n_c(void) {
     return axera::argmax_chain_max();
 }
 
+static int argmax_dflash2_available_c(void) {
+    return axera::dflash2_available() ? 1 : 0;
+}
+
+static void argmax_dflash2_set_active_c(int active) {
+    axera::dflash2_set_active(active != 0);
+}
+
+static int argmax_dflash2_draft_direct_c(int32_t anchor_id, int32_t anchor_pos, int n_max, float p_min, int32_t * out_ids) {
+    return axera::dflash2_draft_direct(anchor_id, anchor_pos, n_max, p_min, out_ids);
+}
+
+static void argmax_dflash2_notify_accept_c(int n_accepted_total, int32_t next_pos) {
+    axera::dflash2_notify_accept(n_accepted_total, next_pos);
+}
+
+static void argmax_dflash2_notify_reset_c(int32_t pos_from) {
+    axera::dflash2_notify_reset(pos_from);
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -570,6 +590,11 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .chain_direct_available = */ argmax_chain_direct_available_c,
     /* .chain_run_direct = */ argmax_chain_run_direct_c,
     /* .chain_max_n = */ argmax_chain_max_n_c,
+    /* .dflash2_available = */ argmax_dflash2_available_c,
+    /* .dflash2_set_active = */ argmax_dflash2_set_active_c,
+    /* .dflash2_draft_direct = */ argmax_dflash2_draft_direct_c,
+    /* .dflash2_notify_accept = */ argmax_dflash2_notify_accept_c,
+    /* .dflash2_notify_reset = */ argmax_dflash2_notify_reset_c,
 };
 
 static int dflash_active_c() {
