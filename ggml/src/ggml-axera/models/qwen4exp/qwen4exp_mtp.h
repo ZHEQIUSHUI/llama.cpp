@@ -122,5 +122,89 @@ inline void rewind_all(const state_snapshot * const * snapshots, int n_tensors,
     }
 }
 
+// Result of routing an incoming batch's starting M-RoPE temporal position
+// (`pos0`) onto the adapter's linear cell coordinate (`c0`).
+struct batch_route {
+    int64_t c0            = 0;
+    bool    mrope         = false;
+    bool    verify_rewind = false;
+    bool    invalid       = false;
+};
+
+// Map an incoming batch's starting temporal position `pos0` onto the adapter's
+// linear cell coordinate `c0`:
+//  1) pos0 == 0 resets to cell 0 (new sequence / full prompt replay).
+//  2) When a snapshotted verify round is pending (`ver_pending`) and `pos0`
+//     falls in `(ver_pos0, ver_pos0 + ver_rows]`, compute the exact accepted
+//     cell `ver_c0 + (pos0 - ver_pos0)` and request `verify_rewind`.  Comparing
+//     in M-RoPE position space (`ver_pos0`) keeps rollback exact both for pure
+//     text (`ver_c0 == ver_pos0`) and after images (`ver_c0 > ver_pos0`).
+//  3) When an earlier image made `cell != pos0` (with no pending verify), a
+//     plain-text continuation must advance strictly past `last_max_pos`.  If
+//     `pos0 <= last_max_pos`, the caller truncated/rewound KV cache without a
+//     snapshot: mark `invalid` instead of silently appending onto stale cells.
+inline batch_route resolve_batch_route(
+    bool mr,
+    bool image_rows,
+    bool nonuniform,
+    int64_t pos0,
+    int64_t cell,
+    int64_t last_max_pos,
+    bool ver_pending,
+    int64_t ver_c0,
+    int64_t ver_pos0,
+    int ver_rows) {
+    batch_route r;
+    if (pos0 < 0) {
+        r.invalid = true;
+        return r;
+    }
+    if (pos0 == 0) {
+        r.c0 = 0;
+        r.mrope = mr && (image_rows || nonuniform);
+        return r;
+    }
+    if (ver_pending) {
+        if (ver_c0 >= 0 && ver_pos0 >= 0 && ver_rows > 0 &&
+            pos0 > ver_pos0 && pos0 <= ver_pos0 + ver_rows) {
+            r.c0 = ver_c0 + (pos0 - ver_pos0);
+            r.verify_rewind = true;
+            r.mrope = mr && (image_rows || nonuniform || r.c0 != pos0);
+            return r;
+        }
+        r.c0 = pos0;
+        r.invalid = true;
+        return r;
+    }
+    if (cell <= 0) {
+        r.c0 = pos0;
+        r.invalid = true;
+        return r;
+    }
+    if (mr && (image_rows || nonuniform)) {
+        if (!image_rows && pos0 <= last_max_pos) {
+            r.c0 = pos0;
+            r.invalid = true;
+            return r;
+        }
+        r.c0 = cell;
+        r.mrope = true;
+        return r;
+    }
+    if (mr && cell != pos0) {
+        if (pos0 <= last_max_pos) {
+            r.c0 = pos0;
+            r.invalid = true;
+            return r;
+        }
+        r.c0 = cell;
+        r.mrope = true;
+        return r;
+    }
+    r.c0 = pos0;
+    r.mrope = false;
+    return r;
+}
+
 }  // namespace qwen4exp_mtp
 }  // namespace axera

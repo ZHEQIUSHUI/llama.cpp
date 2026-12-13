@@ -160,10 +160,73 @@ int main() {
         (void) lp;
     }
 
+    // Batch routing + M-RoPE / MTP verify rollback cases.
+    {
+        // 1. Fresh text prompt from pos 0.
+        auto r = resolve_batch_route(/*mr*/ true, /*img*/ false, /*nonuniform*/ false,
+                                     /*pos0*/ 0, /*cell*/ 0, /*last_max_pos*/ -1,
+                                     /*ver_pending*/ false, -1, -1, 0);
+        expect(!r.invalid && r.c0 == 0 && !r.mrope && !r.verify_rewind, "fresh text prompt at 0");
+
+        // 2. Fresh replay from pos 0 cancels a stale pending verify round.
+        r = resolve_batch_route(true, false, false, 0, 1429, 694, true, 1426, 692, 3);
+        expect(!r.invalid && r.c0 == 0 && !r.mrope && !r.verify_rewind, "pos0=0 resets pending verify");
+
+        // 3. Pure-text continuation (cell == pos0).
+        r = resolve_batch_route(true, false, false, 488, 488, 487, false, -1, -1, 0);
+        expect(!r.invalid && r.c0 == 488 && !r.mrope && !r.verify_rewind, "pure-text continuation");
+
+        // 4. Pure-text silent truncation (0 < pos0 <= last_max_pos without ver_pending) MUST be rejected.
+        r = resolve_batch_route(true, false, false, 480, 488, 487, false, -1, -1, 0);
+        expect(r.invalid, "reject pure-text backward truncation without snapshot");
+
+        // 5. Pure-text MTP verify rewind (accept 0, 1, 2 drafts -> pos0 = 501, 502, 503).
+        for (int acc = 0; acc < 3; ++acc) {
+            r = resolve_batch_route(true, false, false, 500 + acc + 1, 503, 502, true, 500, 500, 3);
+            expect(!r.invalid && r.verify_rewind && !r.mrope && r.c0 == 500 + acc + 1,
+                   "pure-text MTP verify rewind");
+        }
+
+        // 6. Post-image continuation (768 image cells compressed into 34 M-RoPE positions: cell=1426, last_max_pos=691).
+        r = resolve_batch_route(true, false, false, 692, 1426, 691, false, -1, -1, 0);
+        expect(!r.invalid && r.c0 == 1426 && r.mrope && !r.verify_rewind, "post-image text continuation");
+
+        // 7. Post-image MTP verify rewind (ver_c0=1426, ver_pos0=692, ver_rows=3, cell=1429):
+        //    accept 0/1/2 drafts -> pos0 = 693/694/695 -> c0 = 1427/1428/1429, mrope=true, verify_rewind=true!
+        for (int acc = 0; acc < 3; ++acc) {
+            r = resolve_batch_route(true, false, false, 692 + acc + 1, 1429, 694, true, 1426, 692, 3);
+            expect(!r.invalid && r.verify_rewind && r.mrope && r.c0 == 1426 + acc + 1,
+                   "post-image M-RoPE MTP verify rewind");
+        }
+
+        // 8. Post-image MTP EOS at row 0 followed by a new image turn appended at pos0 = 693.
+        r = resolve_batch_route(true, true, true, 693, 1429, 694, true, 1426, 692, 3);
+        expect(!r.invalid && r.verify_rewind && r.mrope && r.c0 == 1427,
+               "post-image verify EOS followed by appended image turn");
+
+        // 9. Post-image backward truncation without ver_pending (e.g. un-snapshotted abort/seq_rm) MUST be rejected.
+        r = resolve_batch_route(true, false, false, 690, 1426, 691, false, -1, -1, 0);
+        expect(r.invalid, "reject post-image backward truncation without snapshot");
+
+        // 10. Out-of-window pos0 while ver_pending is active MUST be rejected.
+        r = resolve_batch_route(true, false, false, 692, 1429, 694, true, 1426, 692, 3);
+        expect(r.invalid, "reject pos0 == ver_pos0 with ver_pending");
+        r = resolve_batch_route(true, false, false, 696, 1429, 694, true, 1426, 692, 3);
+        expect(r.invalid, "reject pos0 > ver_pos0 + ver_rows with ver_pending");
+
+        // 11. Non-zero pos0 on empty state MUST be rejected.
+        r = resolve_batch_route(true, false, false, 10, 0, -1, false, -1, -1, 0);
+        expect(r.invalid, "reject pos0 > 0 when cell == 0");
+
+        // 12. Split image chunk continuation (same temporal coordinate t=257, image_rows=true) allowed.
+        r = resolve_batch_route(true, true, true, 257, 513, 288, false, -1, -1, 0);
+        expect(!r.invalid && r.c0 == 513 && r.mrope && !r.verify_rewind, "split image chunk continuation");
+    }
+
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;
     }
-    std::printf("ok: MTP round accept 0/1/2/3, bonus token, and rollback all pass\n");
+    std::printf("ok: MTP round accept 0/1/2/3, bonus token, rollback, and M-RoPE routing all pass\n");
     return 0;
 }

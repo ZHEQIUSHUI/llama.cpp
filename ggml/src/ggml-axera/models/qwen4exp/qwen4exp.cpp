@@ -27,6 +27,7 @@
 #include "../../ops/ops.h"
 #include "q8_row_neon.h"
 #include "qwen4exp_layers.h"
+#include "qwen4exp_mtp.h"
 #include "qwen4exp_ngram.h"
 #include "qwen4exp_nondet.h"
 #include "qwen4exp_ple_pages.h"
@@ -746,6 +747,7 @@ class qwen4exp final : public model {
     axera_cmm ver_ple_state_rows;
     size_t    ver_gdn_state_b = 0, ver_gdn_conv_b = 0, ver_ple_state_b = 0;
     int64_t   ver_c0 = -1;
+    int64_t   ver_pos0 = -1;
     int       ver_rows = 0;
     bool      ver_pending = false;
     bool      ver_fused_mode = false;
@@ -1077,7 +1079,8 @@ class qwen4exp final : public model {
     void export_h_nextn_rows(const axera_cmm & src, size_t src_row_off, int64_t dst_row0, int n_rows);
     void run_layered_verify(int64_t c0, int src_row);
     void run_verify4_loop40(int64_t c0, int src_row, int n_valid, const int32_t * positions,
-                            const int32_t * pos4, bool mrope);
+                            const int32_t * pos4, bool mrope, bool run_head = true, bool set_pending = true);
+    void commit_ver4_row(int64_t next_c0, int accept_row);
     void reset_mtp_state();
     int64_t ensure_mtp_window(int64_t target_pos, int n_steps);
     void fill_mtp_step_dyn_fast(int64_t cell_pos, int32_t linear_pos);
@@ -1949,7 +1952,12 @@ void qwen4exp::reset_state() {
     const bool reset_dec = !state_shared && flag("GGML_AXERA_Q4E_RESET_DEC", !fresh_page_overwrites);
     const bool reset_qsa = flag("GGML_AXERA_Q4E_RESET_QSA", true);
     const bool reset_qsa_pooled = flag("GGML_AXERA_Q4E_RESET_QSA_POOLED", true);
-    const bool reset_gdn = flag("GGML_AXERA_Q4E_RESET_GDN", !fresh_page_overwrites);
+    // Shipped pre_gdn.axmodel (qg1_h2_legacy) ignores state_active=0 on its
+    // <=256 fast path and leaves prior gdn_state/gdn_conv residue across c0=0
+    // resets, causing cross-request hallucinations and repetition loops.
+    // Default to clearing GDN state on c0=0 (~3-6 ms in parallel); callers
+    // with verified fixed kernels can still opt out via GGML_AXERA_Q4E_RESET_GDN=0.
+    const bool reset_gdn = flag("GGML_AXERA_Q4E_RESET_GDN", true);
     const bool reset_ple = flag("GGML_AXERA_Q4E_RESET_PLE", true);
     std::vector<reset_span> spans;
     auto reset_bank = [&](const std::string & n, const axera_cmm & c, size_t bytes) {
@@ -2059,6 +2067,7 @@ void qwen4exp::reset_state() {
     ver_pending = false;
     ver_fused_mode = false;
     ver_c0 = -1;
+    ver_pos0 = -1;
     ver_rows = 0;
     mtp_spec_active = false;
     reset_mtp_state();
@@ -2112,7 +2121,12 @@ size_t qwen4exp::state_size(uint32_t flags) const {
 }
 
 void qwen4exp::state_commit(int64_t n_cells) {
-    if (ver_pending && n_cells > ver_c0 && n_cells <= ver_c0 + ver_rows) {
+    if (!ver_pending) {
+        return;
+    }
+    if (ver_pos0 >= 0 && n_cells > ver_pos0 && n_cells <= ver_pos0 + ver_rows) {
+        verify_rewind(ver_c0 + (n_cells - ver_pos0));
+    } else if (n_cells > ver_c0 && n_cells <= ver_c0 + ver_rows) {
         verify_rewind(n_cells);
     }
 }
@@ -2299,6 +2313,7 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
     ver_pending = false;
     ver_fused_mode = false;
     ver_c0 = -1;
+    ver_pos0 = -1;
     ver_rows = 0;
     mtp_spec_active = false;
     reset_mtp_state();
@@ -5410,7 +5425,7 @@ void qwen4exp::fill_mtp_step_dyn_fast(int64_t cell_pos, int32_t linear_pos) {
 }
 
 bool qwen4exp::run_mtp_chain_direct(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids) {
-    if (!has_mtp || !tok_data || !h_in || !out_ids || last_was_mrope) {
+    if (!has_mtp || !tok_data || !h_in || !out_ids) {
         return false;
     }
     if (!has_mtp_step && !mtp_head_has_argmax) {
@@ -5429,10 +5444,13 @@ bool qwen4exp::run_mtp_chain_direct(int32_t first_id, int32_t pos0, const float 
     }();
     std::vector<int64_t> pref_tail;
     if (mtp_ple_prefetch && ngram.ngram_size >= 2) {
+        const int64_t target_cell = (ver_pending && ver_pos0 >= 0 && pos0 > ver_pos0 && pos0 <= ver_pos0 + ver_rows)
+            ? ver_c0 + (int64_t) (pos0 - ver_pos0)
+            : cell;
         const int hist_need = ngram.ngram_size - 1;
         pref_tail.reserve((size_t) hist_need + (size_t) n_chain + 1);
         for (int offset = hist_need; offset >= 1; --offset) {
-            const int64_t src_idx = c0_mtp - offset;
+            const int64_t src_idx = target_cell - offset;
             if (src_idx >= 0 && src_idx < (int64_t) tok_hist.size()) {
                 pref_tail.push_back(tok_hist[(size_t) src_idx]);
             } else {
@@ -5498,13 +5516,25 @@ bool qwen4exp::run_mtp_chain_direct(int32_t first_id, int32_t pos0, const float 
 }
 
 void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const int32_t * positions,
-                                  const int32_t * pos4, bool mrope) {
+                                  const int32_t * pos4, bool mrope, bool run_head, bool set_pending) {
     GGML_ASSERT(has_ver4_loop40 && n_valid >= 1 && n_valid <= ver4_rows);
     std::array<int32_t, 4> pos_pad{};
     for (int row_idx = 0; row_idx < ver4_rows; ++row_idx) {
         pos_pad[(size_t) row_idx] = positions[std::min(row_idx, n_valid - 1)];
     }
-    fill_dynamic(false, c0, ver4_rows, pos_pad.data(), pos4, mrope, false, src_row, nullptr, true, n_valid);
+    std::array<int32_t, 16> pos4_pad{};
+    const int32_t * pos4_arg = nullptr;
+    if (mrope) {
+        GGML_ASSERT(pos4 != nullptr);
+        for (int row_idx = 0; row_idx < ver4_rows; ++row_idx) {
+            const int src_r = std::min(row_idx, n_valid - 1);
+            for (int axis = 0; axis < 4; ++axis) {
+                pos4_pad[(size_t) row_idx * 4 + (size_t) axis] = pos4[(size_t) src_r * 4 + (size_t) axis];
+            }
+        }
+        pos4_arg = pos4_pad.data();
+    }
+    fill_dynamic(false, c0, ver4_rows, pos_pad.data(), pos4_arg, mrope, false, src_row, nullptr, true, n_valid);
     if (dyn_ver.count("state_active")) {
         const float active = qwen4exp_state::state_active(c0);
         memcpy(dyn_ver.at("state_active")->vir, &active, sizeof(active));
@@ -5517,9 +5547,7 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
         const int src_r = src_row + std::min(row_idx, n_valid - 1);
         const ggml_bf16_t * src_ptr = xb.data() + (size_t) src_r * row_elems;
         float * dst_ptr = seed + (size_t) row_idx * row_elems;
-        for (size_t col = 0; col < row_elems; ++col) {
-            dst_ptr[col] = ggml_bf16_to_fp32(src_ptr[col]);
-        }
+        ggml_bf16_to_fp32_row(src_ptr, dst_ptr, (int64_t) row_elems);
     }
     flush_range(ver4_res[0], seed, ver4_res_b);
 
@@ -5549,15 +5577,53 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
         axera_timer tloop("qwen4exp ver_loop40");
         ver4_loop_k->run(ver4_loop_in, ver4_loop_out, "qwen4exp ver_loop40");
     }
-    {
+    if (run_head) {
         axera_timer thead("qwen4exp ver_head");
         ver4_head_k->run(ver4_head_in, ver4_head_out, "qwen4exp ver_head");
     }
 
-    ver_c0 = c0;
-    ver_rows = n_valid;
-    ver_pending = true;
-    ver_fused_mode = true;
+    if (set_pending) {
+        ver_c0 = c0;
+        ver_pos0 = (mrope && pos4) ? (int64_t) pos4[0] : (int64_t) positions[0];
+        ver_rows = n_valid;
+        ver_pending = true;
+        ver_fused_mode = true;
+    }
+}
+
+void qwen4exp::commit_ver4_row(int64_t next_c0, int accept_row) {
+    GGML_ASSERT(accept_row >= 0 && accept_row < ver4_rows);
+    auto swap_state_bank = [&](const char * name, axera_cmm & row_bank) {
+        if (state_shared) {
+            std::swap(state_pre.at(name), row_bank);
+            state_dec.at(name) = axera_cmm_view(state_pre.at(name).get(), 0, state_dec_b.at(name));
+        } else {
+            std::swap(state_dec.at(name), row_bank);
+        }
+    };
+    swap_state_bank("gdn_state", ver4_gdn_state_rows[accept_row]);
+    swap_state_bank("gdn_conv", ver4_gdn_conv_rows[accept_row]);
+    dec_loop_io.clear();
+    prefill_io_cache.clear();
+    auto & ple_rows = ver4_scratch.at("ple_state_rows_out");
+    const size_t ple_off = (size_t) accept_row * ple_state_b;
+    invalidate_range(ple_rows, (uint8_t *) ple_rows->vir + ple_off, ple_state_b);
+    memcpy(state_dec.at("ple_state")->vir, (const uint8_t *) ple_rows->vir + ple_off, ple_state_b);
+    flush_range(state_dec.at("ple_state"), state_dec.at("ple_state")->vir, ple_state_b);
+    if (qsa_paged_layout && ver4_scratch.count("qsa_tail_rows_out") && state_dec.count("qsa_raw_tail")) {
+        auto & tail_rows = ver4_scratch.at("qsa_tail_rows_out");
+        const size_t tail_row_b = ver4_scratch_b.at("qsa_tail_rows_out") / (size_t) ver4_rows;
+        const int64_t dst_page = next_c0 / PAGE;
+        if (dst_page >= 0 && dst_page < pages_dec) {
+            const size_t src_off = (size_t) accept_row * tail_row_b;
+            const size_t dst_off = (size_t) dst_page * tail_row_b;
+            GGML_ASSERT(dst_off + tail_row_b <= state_dec_b.at("qsa_raw_tail"));
+            invalidate_range(tail_rows, (uint8_t *) tail_rows->vir + src_off, tail_row_b);
+            uint8_t * dst_ptr = (uint8_t *) state_dec.at("qsa_raw_tail")->vir + dst_off;
+            memcpy(dst_ptr, (const uint8_t *) tail_rows->vir + src_off, tail_row_b);
+            flush_range(state_dec.at("qsa_raw_tail"), dst_ptr, tail_row_b);
+        }
+    }
 }
 
 static void run_post_logits(ggml_cgraph * g, const ggml_tensor * head) {
@@ -6114,49 +6180,19 @@ void qwen4exp::verify_rewind(int64_t c0) {
                    (long long) c0, (long long) ver_c0, ver_rows, ver_rows);
     }
     if (ver_fused_mode) {
-        auto swap_state_bank = [&](const char * name, axera_cmm & row_bank) {
-            if (state_shared) {
-                std::swap(state_pre.at(name), row_bank);
-                state_dec.at(name) = axera_cmm_view(state_pre.at(name).get(), 0, state_dec_b.at(name));
-            } else {
-                std::swap(state_dec.at(name), row_bank);
-            }
-        };
-        swap_state_bank("gdn_state", ver4_gdn_state_rows[accept]);
-        swap_state_bank("gdn_conv", ver4_gdn_conv_rows[accept]);
-        // The loop kernel's bound IO vectors point at the previous state_dec
-        // buffers.  The swap above changes those pointers, so a cached bind
-        // would read stale GDN state on the next decode.
-        dec_loop_io.clear();
-        // The prefill IO cache also holds state_pre bindings.  Drop it so a
-        // later prefill cannot reuse the buffers replaced by the swap.
-        prefill_io_cache.clear();
-        auto & ple_rows = ver4_scratch.at("ple_state_rows_out");
-        const size_t ple_off = (size_t) accept * ple_state_b;
-        invalidate_range(ple_rows, (uint8_t *) ple_rows->vir + ple_off, ple_state_b);
-        memcpy(state_dec.at("ple_state")->vir, (const uint8_t *) ple_rows->vir + ple_off, ple_state_b);
-        flush_range(state_dec.at("ple_state"), state_dec.at("ple_state")->vir, ple_state_b);
-        if (qsa_paged_layout && ver4_scratch.count("qsa_tail_rows_out") && state_dec.count("qsa_raw_tail")) {
-            auto & tail_rows = ver4_scratch.at("qsa_tail_rows_out");
-            const size_t tail_row_b = ver4_scratch_b.at("qsa_tail_rows_out") / (size_t) ver4_rows;
-            const int64_t dst_page = c0 / PAGE;
-            if (dst_page >= 0 && dst_page < pages_dec) {
-                const size_t src_off = (size_t) accept * tail_row_b;
-                const size_t dst_off = (size_t) dst_page * tail_row_b;
-                GGML_ASSERT(dst_off + tail_row_b <= state_dec_b.at("qsa_raw_tail"));
-                invalidate_range(tail_rows, (uint8_t *) tail_rows->vir + src_off, tail_row_b);
-                uint8_t * dst_ptr = (uint8_t *) state_dec.at("qsa_raw_tail")->vir + dst_off;
-                memcpy(dst_ptr, (const uint8_t *) tail_rows->vir + src_off, tail_row_b);
-                flush_range(state_dec.at("qsa_raw_tail"), dst_ptr, tail_row_b);
-            }
-        }
+        commit_ver4_row(c0, accept);
+        const int64_t prev_c0 = ver_c0;
+        const int prev_rows = ver_rows;
         tok_hist.resize((size_t) c0);
         pos_hist.resize((size_t) c0 * 4);
         cell = c0;
         ver_pending = false;
         ver_fused_mode = false;
+        ver_c0 = -1;
+        ver_pos0 = -1;
+        ver_rows = 0;
         GGML_LOG_DEBUG("axera qwen4exp: fused verify4 rewind round %lld+%d -> cell %lld (accept %d)\n",
-                       (long long) ver_c0, ver_rows, (long long) c0, accept);
+                       (long long) prev_c0, prev_rows, (long long) c0, accept);
         return;
     }
     const size_t state_layer = gdn_state_layer_b;
@@ -6187,12 +6223,17 @@ void qwen4exp::verify_rewind(int64_t c0) {
     // round.  A pooled block completed past the accepted prefix is not live
     // until the next round reaches its completion row, when it is recomputed
     // from the overwritten raw rows.
+    const int64_t prev_c0 = ver_c0;
+    const int prev_rows = ver_rows;
     tok_hist.resize((size_t) c0);
     pos_hist.resize((size_t) c0 * 4);
     cell = c0;
     ver_pending = false;
+    ver_c0 = -1;
+    ver_pos0 = -1;
+    ver_rows = 0;
     GGML_LOG_DEBUG("axera qwen4exp: verify rewind round %lld+%d -> cell %lld (accept %d)\n",
-                   (long long) ver_c0, ver_rows, (long long) c0, accept);
+                   (long long) prev_c0, prev_rows, (long long) c0, accept);
 }
 
 void qwen4exp::gather_token_rows(const int32_t * tokens, int T) {
@@ -6634,7 +6675,10 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_
         if (!pos4) {
             GGML_ABORT("axera qwen4exp: M-RoPE fill without positions at cell %lld\n", (long long) p);
         }
-        std::vector<float> cd((size_t) rotary), sd((size_t) rotary);
+        float cd_stack[128], sd_stack[128];
+        std::vector<float> cd_heap, sd_heap;
+        float * cd = rotary <= 128 ? cd_stack : (cd_heap.resize((size_t) rotary), cd_heap.data());
+        float * sd = rotary <= 128 ? sd_stack : (sd_heap.resize((size_t) rotary), sd_heap.data());
         for (int r = 0; r < n; ++r) {
             const int rr = r < n_valid ? r : n_valid - 1;
             for (int j = 0; j < rotary; ++j) {
@@ -6646,14 +6690,17 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_
                 cd[j] = rope_cos[(size_t) a * rotary + j];
                 sd[j] = rope_sin[(size_t) a * rotary + j];
             }
-            put(dc.at("q_cos"), q_bf16, (size_t) r, cd.data());
-            put(dc.at("q_sin"), q_bf16, (size_t) r, sd.data());
+            put(dc.at("q_cos"), q_bf16, (size_t) r, cd);
+            put(dc.at("q_sin"), q_bf16, (size_t) r, sd);
         }
     }
     // dec_qsa (layered T=1 decode) rewrites the last completed pooled block: its window starts one block earlier.
     const int64_t base = (!is_pre && (layered_dec || layered_ver || has_ver4_loop40))
         ? std::max<int64_t>(p / index_compress - 1, 0) : p / index_compress;
-    std::vector<float> icd((size_t) rotary), isd((size_t) rotary);
+    float icd_stack[128], isd_stack[128];
+    std::vector<float> icd_heap, isd_heap;
+    float * icd = rotary <= 128 ? icd_stack : (icd_heap.resize((size_t) rotary), icd_heap.data());
+    float * isd = rotary <= 128 ? isd_stack : (isd_heap.resize((size_t) rotary), isd_heap.data());
     for (int r = 0; r < pooled; ++r) {
         int64_t a = index_compress * (base + r);
         a = std::min<int64_t>(a, context - 1);
@@ -6662,7 +6709,7 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_
             put(dc.at("index_sin"), i_bf16, (size_t) r, rope_sin + (size_t) a * rotary);
         } else {
             for (int j = 0; j < rotary; ++j) {
-                const int64_t pa = pos_at(a, j % 3, pos4, p, n);
+                const int64_t pa = pos_at(a, j % 3, pos4, p, n_valid);
                 if (pa < 0 || pa >= context) {
                     GGML_ABORT("axera qwen4exp: indexer M-RoPE position %lld outside the rope table (%lld)\n",
                                (long long) pa, (long long) context);
@@ -6670,8 +6717,8 @@ void qwen4exp::fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_
                 icd[j] = rope_cos[(size_t) pa * rotary + j];
                 isd[j] = rope_sin[(size_t) pa * rotary + j];
             }
-            put(dc.at("index_cos"), i_bf16, (size_t) r, icd.data());
-            put(dc.at("index_sin"), i_bf16, (size_t) r, isd.data());
+            put(dc.at("index_cos"), i_bf16, (size_t) r, icd);
+            put(dc.at("index_sin"), i_bf16, (size_t) r, isd);
         }
     }
     for (const char * n2 : { "q_cos", "q_sin", "index_cos", "index_sin" }) {
@@ -7135,13 +7182,22 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         nonuniform = p4[(size_t) i * 4 + 1] != p4[(size_t) i * 4] ||
                      p4[(size_t) i * 4 + 2] != p4[(size_t) i * 4];
     }
-    int64_t c0 = pos[0];
-    bool mrope = false;
-    const bool ver_rewind_pos = ver_pending && pos[0] > ver_c0 && pos[0] <= ver_c0 + ver_rows;
-    if (mr && (image_rows || nonuniform || (pos[0] > 0 && cell != pos[0] && !ver_rewind_pos))) {
-        c0 = pos[0] == 0 ? 0 : cell;
-        mrope = true;
+    int64_t last_max_pos = -1;
+    if (cell > 0 && pos_hist.size() >= (size_t) cell * 4) {
+        const size_t base = (size_t) (cell - 1) * 4;
+        last_max_pos = std::max({ (int64_t) pos_hist[base], (int64_t) pos_hist[base + 1], (int64_t) pos_hist[base + 2] });
     }
+    const qwen4exp_mtp::batch_route route = qwen4exp_mtp::resolve_batch_route(
+        mr, image_rows, nonuniform, (int64_t) pos[0], cell, last_max_pos,
+        ver_pending, ver_c0, ver_pos0, ver_rows);
+    if (route.invalid) {
+        GGML_LOG_ERROR("axera qwen4exp: invalid batch pos[0]=%d (cell=%lld last_max_pos=%lld ver_pending=%d ver_c0=%lld ver_pos0=%lld ver_rows=%d)\n",
+                       pos[0], (long long) cell, (long long) last_max_pos, (int) ver_pending,
+                       (long long) ver_c0, (long long) ver_pos0, ver_rows);
+        return GGML_STATUS_FAILED;
+    }
+    int64_t c0 = route.c0;
+    bool mrope = route.mrope;
     if (!mrope) {
         for (int i = 1; i < T; ++i) {
             if (pos[i] != pos[0] + i) {
@@ -7209,11 +7265,11 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             nondet_state_start = h;
         }
     } else if (ver_pending) {
-        if (c0 > ver_c0 && c0 <= ver_c0 + ver_rows) {
+        if (route.verify_rewind && c0 > ver_c0 && c0 <= ver_c0 + ver_rows) {
             verify_rewind(c0);
-        } else if (c0 != ver_c0) {
-            GGML_LOG_ERROR("axera qwen4exp: batch starts at %lld after verify round %lld+%d\n",
-                           (long long) c0, (long long) ver_c0, ver_rows);
+        } else {
+            GGML_LOG_ERROR("axera qwen4exp: batch starts at cell %lld (pos %d) after verify round %lld+%d (pos0 %lld)\n",
+                           (long long) c0, pos[0], (long long) ver_c0, ver_rows, (long long) ver_pos0);
             return GGML_STATUS_FAILED;
         }
     }
@@ -7230,6 +7286,10 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     // decode row: a T=1 call rewrites the preceding pooled block, which may
     // have been completed by an earlier row of the same batch.
     last_was_mrope = mrope;
+    if (image_rows || nonuniform) {
+        // Keep the private MTP draft KV window cleanly separated across visual blocks.
+        reset_mtp_state();
+    }
     pos_hist.insert(pos_hist.end(), p4.begin(), p4.end());
 
     prof_prefill_wall_ms = 0.0;
@@ -7437,13 +7497,13 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         return e && *e && std::atoi(e) != 0;
     }();
     if (layered && has_ver4_loop40 && (mtp_spec_active || ver4_force) && c0 > 0 && T >= 2 && T <= ver4_rows &&
-        n_out == T && !mrope) {
+        n_out == T && !image_rows && !nonuniform) {
         if (state_owner == state_side::prefill) {
             copy_prefill_to_decode(true);
         }
         state_owner = state_side::decode;
         axera_timer tv4("qwen4exp verify4_fused");
-        run_verify4_loop40(c0, 0, T, lin.data(), nullptr, false);
+        run_verify4_loop40(c0, 0, T, lin.data(), mrope ? p4.data() : nullptr, mrope);
         tv4.stop();
         if (active_h_nextn) {
             export_h_nextn_rows(ver4_res[1], 0, 0, T);
@@ -7633,6 +7693,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 fill_rope(verify_c0, part.rows, 4, false, lin.data() + off, vp4, mrope, true);
                 axera_timer tv("qwen4exp verify1");
                 run_layered_verify(verify_c0, off);
+                ver_pos0 = pos[(size_t) off];
                 tv.stop();
                 for (int64_t r = 0; r < part.rows; ++r) {
                     if (graph_to_out[off + r] >= 0) {
@@ -7643,9 +7704,54 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
                 cell = verify_c0 + part.rows;
                 continue;
             }
+            const bool decode_chunk = [] {
+                const char * e = std::getenv("GGML_AXERA_Q4E_DECODE_CHUNK");
+                return !e || !*e || std::atoi(e) != 0;
+            }();
+            const bool can_chunk_ver4 = decode_chunk && has_ver4_loop40 && ver4_rows >= 2 &&
+                !std::getenv("GGML_AXERA_Q38FN_STATE_EACH_DIR") &&
+                part.start > 0 && part.rows >= 2;
             const bool decode_tail = part.start % PAGE == 0 && part.rows < PAGE;
             const auto tail_t0 = std::chrono::steady_clock::now();
-            for (int64_t r = off; r < off + part.rows; ++r) {
+            int64_t r = off;
+            const int64_t r_end = off + part.rows;
+            if (can_chunk_ver4) {
+                while (r + 2 <= r_end) {
+                    const int64_t chunk_c0 = c0 + r;
+                    // Keep page-ending cell (255) on single-row decode_row so
+                    // qsa_raw_tail[page] and page boundary transitions match
+                    // the reference dec_loop40 path identically.
+                    const int64_t page_end = (chunk_c0 / PAGE + 1) * PAGE;
+                    const int64_t safe_rem = std::min(r_end - r, page_end - 1 - chunk_c0);
+                    if (safe_rem < 2) {
+                        break;
+                    }
+                    const int n = (int) std::min<int64_t>(ver4_rows, safe_rem);
+                    int src_rows[4];
+                    int dst_rows[4];
+                    int pub_n = 0;
+                    for (int i = 0; i < n; ++i) {
+                        if (graph_to_out[(size_t) (r + i)] >= 0) {
+                            src_rows[pub_n] = i;
+                            dst_rows[pub_n] = graph_to_out[(size_t) (r + i)];
+                            ++pub_n;
+                        }
+                    }
+                    const int32_t * vp4 = mrope ? p4.data() + (size_t) r * 4 : nullptr;
+                    run_verify4_loop40(chunk_c0, (int) r, n, lin.data() + r, vp4, mrope,
+                                       /*run_head*/ pub_n > 0, /*set_pending*/ false);
+                    if (active_h_nextn) {
+                        export_h_nextn_rows(ver4_res[1], 0, r, n);
+                    }
+                    if (pub_n > 0) {
+                        publish_many(ver4_logits, src_rows, dst_rows, pub_n, logits, chunk_c0);
+                    }
+                    commit_ver4_row(chunk_c0 + n, n - 1);
+                    cell = chunk_c0 + n;
+                    r += n;
+                }
+            }
+            for (; r < r_end; ++r) {
                 decode_row(r);
             }
             if (decode_tail) {
