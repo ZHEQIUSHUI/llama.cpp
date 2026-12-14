@@ -74,6 +74,9 @@ typedef struct ggml_axera_argmax {
     int  (*dflash2_draft_direct)(int32_t anchor_id, int32_t anchor_pos, int n_max, float p_min, int32_t * out_ids);
     void (*dflash2_notify_accept)(int n_accepted_total, int32_t next_pos);
     void (*dflash2_notify_reset)(int32_t pos_from);
+    // Optional hint before a prefill sub-batch: how many prompt tokens remain after this sub-batch.
+    // Allows skipping DFlash2 tap capture on chunks completely outside the final 2048-token Draft KV window.
+    void (*dflash2_set_prefill_rem)(int64_t rem_after);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address

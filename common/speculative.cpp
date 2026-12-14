@@ -154,6 +154,13 @@ static void spec_dflash2_notify_accept(int n_accepted_total, int32_t next_pos) {
         api->dflash2_notify_accept(n_accepted_total, next_pos);
     }
 }
+
+void common_speculative_dflash2_set_prefill_rem(int64_t rem_after) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    if (api && api->dflash2_set_prefill_rem) {
+        api->dflash2_set_prefill_rem(rem_after);
+    }
+}
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
@@ -1121,27 +1128,41 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 struct common_speculative_impl_draft_dflash_direct : public common_speculative_impl {
     common_params_speculative_draft params;
     std::vector<int32_t>            last_pos0;
+    std::vector<float>              ema_acc;
+    std::vector<int>                ema_rounds;
+    std::vector<int>                last_drafted;
+    bool                            adaptive_n = true;
 
     common_speculative_impl_draft_dflash_direct(const common_params_speculative & sparams, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, n_seq,
                                   std::min(std::max(1, sparams.draft.n_max), 7))
         , params(sparams.draft)
         , last_pos0(n_seq, 0)
+        , ema_acc(n_seq, 5.5f)
+        , ema_rounds(n_seq, 0)
+        , last_drafted(n_seq, 0)
     {
         if (!spec_dflash2_direct_available()) {
             throw std::runtime_error("direct NPU draft-dflash is not available on this backend");
         }
+        const char * ae = std::getenv("GGML_AXERA_DFLASH_ADAPTIVE");
+        adaptive_n = ae && *ae && std::atoi(ae) != 0;
         spec_dflash2_set_active(true);
-        SPC_INF("adding speculative implementation 'draft-dflash' (direct NPU DFlash2, n_max=%d, n_min=%d, p_min=%.3f)\n",
-                this->n_max, this->params.n_min, this->params.p_min);
+        SPC_INF("adding speculative implementation 'draft-dflash' (direct NPU DFlash2, n_max=%d, n_min=%d, p_min=%.3f, adaptive=%d)\n",
+                this->n_max, this->params.n_min, this->params.p_min, adaptive_n ? 1 : 0);
     }
 
     ~common_speculative_impl_draft_dflash_direct() override {
         spec_dflash2_set_active(false);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
         // Target prefill already populated the on-chip Draft KV ring.
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            ema_acc[(size_t) seq_id]      = 5.5f;
+            ema_rounds[(size_t) seq_id]   = 0;
+            last_drafted[(size_t) seq_id] = 0;
+        }
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -1157,12 +1178,25 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
             }
             const int32_t pos0 = (int32_t) dp.pos0;
             last_pos0[(size_t) seq_id] = pos0;
-            const int want = std::min(std::max(0, dp.n_max), n_max);
+            int want = std::min(std::max(0, dp.n_max), n_max);
             if (want <= 0) {
                 continue;
             }
+            // Adaptive n_max: on low-AL chat, drafting 3..5 tokens instead of 7 lets Verify8 skip
+            // ~12-18 inactive-row MoE experts (~5-8 ms/round savings) while high-AL code/math keeps 7.
+            if (adaptive_n && ema_rounds[(size_t) seq_id] >= 3 && want > 3) {
+                const float ema = ema_acc[(size_t) seq_id];
+                if (ema < 1.3f) {
+                    want = std::min(want, 3);
+                } else if (ema < 2.2f) {
+                    want = std::min(want, 4);
+                } else if (ema < 3.2f) {
+                    want = std::min(want, 5);
+                }
+            }
             int32_t ids[7] = {};
             const int got = spec_dflash2_draft_direct(dp.id_last, pos0, want, params.p_min, ids);
+            last_drafted[(size_t) seq_id] = std::max(0, got);
             if (got <= 0) {
                 continue;
             }
@@ -1181,8 +1215,16 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
         if (is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        const size_t sid = (size_t) seq_id;
         const int n_total = (int) n_accepted + 1;
-        spec_dflash2_notify_accept(n_total, last_pos0[(size_t) seq_id] + n_total);
+        spec_dflash2_notify_accept(n_total, last_pos0[sid] + n_total);
+        // If we hit the reduced draft ceiling, boost the EMA so a shift into code/math scales right back to 7.
+        float eff = (float) n_accepted;
+        if (last_drafted[sid] > 0 && (int) n_accepted >= last_drafted[sid] && last_drafted[sid] < n_max) {
+            eff = std::min<float>((float) n_max, eff + 1.5f);
+        }
+        ema_acc[sid] = 0.7f * ema_acc[sid] + 0.3f * eff;
+        ++ema_rounds[sid];
     }
 };
 

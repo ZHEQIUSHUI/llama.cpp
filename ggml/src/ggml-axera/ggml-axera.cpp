@@ -579,6 +579,10 @@ static void argmax_dflash2_notify_reset_c(int32_t pos_from) {
     axera::dflash2_notify_reset(pos_from);
 }
 
+static void argmax_dflash2_set_prefill_rem_c(int64_t rem_after) {
+    axera::dflash2_set_prefill_rem(rem_after);
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -595,6 +599,7 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .dflash2_draft_direct = */ argmax_dflash2_draft_direct_c,
     /* .dflash2_notify_accept = */ argmax_dflash2_notify_accept_c,
     /* .dflash2_notify_reset = */ argmax_dflash2_notify_reset_c,
+    /* .dflash2_set_prefill_rem = */ argmax_dflash2_set_prefill_rem_c,
 };
 
 static int dflash_active_c() {

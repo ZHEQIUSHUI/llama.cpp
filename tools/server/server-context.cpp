@@ -5721,6 +5721,17 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        int64_t df2_rem_after = 0;
+        if (spec_dflash_direct && batch.slot_batched && batch.slot_batched->task &&
+            (batch.slot_batched->state == SLOT_STATE_PROCESSING_PROMPT ||
+             batch.slot_batched->state == SLOT_STATE_DONE_PROMPT)) {
+            const int64_t rem_task  = std::max<int64_t>(0, (int64_t) batch.slot_batched->task->n_tokens() - (int64_t) batch.slot_batched->prompt.n_tokens());
+            const int64_t rem_batch = std::max<int64_t>(0, (int64_t) batch.size() - (int64_t) (off + batch.view.size()));
+            df2_rem_after = rem_task + rem_batch;
+        }
+        if (spec_dflash_direct) {
+            common_speculative_dflash2_set_prefill_rem(df2_rem_after);
+        }
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
@@ -5728,6 +5739,9 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (spec_dflash_direct) {
+            common_speculative_dflash2_set_prefill_rem(0);
+        }
 
         if (ret != 0) {
             {

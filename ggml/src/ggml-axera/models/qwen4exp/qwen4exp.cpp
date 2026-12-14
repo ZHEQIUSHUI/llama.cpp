@@ -589,6 +589,9 @@ class qwen4exp final : public model {
                 hooks.notify_reset = [](int32_t pos_from, void * user) {
                     static_cast<qwen4exp *>(user)->df2_notify_reset(pos_from);
                 };
+                hooks.set_prefill_rem = [](int64_t rem_after, void * user) {
+                    static_cast<qwen4exp *>(user)->df2.prefill_rem_after = std::max<int64_t>(0, rem_after);
+                };
                 hooks.user = this;
                 axera::dflash2_register(hooks);
                 GGML_LOG_INFO("axera qwen4exp: discovered direct NPU DFlash2 package at %s\n", df2.dir.c_str());
@@ -948,6 +951,8 @@ class qwen4exp final : public model {
 
         std::vector<int32_t>   tail_ctx_pos;
         std::vector<uint16_t>  tail_ctx_raw;
+        int64_t                prefill_rem_after = 0;
+        bool                   tok_embd_preloaded = false;
     } df2;
 
     bool                               has_ver4_loop40 = false;
@@ -4190,7 +4195,7 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
             std::vector<int> df2_tap_slot((size_t) chunk, -1);
             std::vector<std::array<std::vector<uint16_t>, 5>> df2_run_taps;
             if (df2_capture_taps) {
-                const int64_t win_lo = c0 + T - qwen4exp_dflash2::DF2_KV_SLOTS;
+                const int64_t win_lo = c0 + T + df2.prefill_rem_after - qwen4exp_dflash2::DF2_KV_SLOTS;
                 for (int page = 0; page < chunk; ++page) {
                     const int valid_page = page == chunk - 1 ? run.valid_last : PREFILL_ROWS;
                     const int64_t page_end = chunk_c0 + (int64_t) page * PREFILL_ROWS + valid_page;
@@ -7153,15 +7158,19 @@ void qwen4exp::run_df2_verify8(int64_t c0, int src_row, int n_valid, const int32
     uint16_t * tok_dst = (uint16_t *) df2.v8_tok_embd->vir;
     uint16_t * ple_dst = (uint16_t *) df2.v8_ple_embd->vir;
     const size_t xb_row_elems = (size_t) branches * (size_t) hidden;
+    const bool tok_preloaded = df2.tok_embd_preloaded && src_row == 0;
+    df2.tok_embd_preloaded = false;
     for (int r = 0; r < 8; ++r) {
         if (r < n_valid) {
             const int sr = src_row + r;
-            if (xb_direct_f32) {
-                const float * fsrc = (const float *) layered_rt.res[0]->vir + (size_t) sr * xb_row_elems;
-                ggml_fp32_to_bf16_row(fsrc, (ggml_bf16_t *) (tok_dst + (size_t) r * (size_t) hidden), hidden);
-            } else {
-                const ggml_bf16_t * bsrc = xb.data() + (size_t) sr * xb_row_elems;
-                std::memcpy(tok_dst + (size_t) r * (size_t) hidden, bsrc, (size_t) hidden * sizeof(uint16_t));
+            if (!tok_preloaded) {
+                if (xb_direct_f32) {
+                    const float * fsrc = (const float *) layered_rt.res[0]->vir + (size_t) sr * xb_row_elems;
+                    ggml_fp32_to_bf16_row(fsrc, (ggml_bf16_t *) (tok_dst + (size_t) r * (size_t) hidden), hidden);
+                } else {
+                    const ggml_bf16_t * bsrc = xb.data() + (size_t) sr * xb_row_elems;
+                    std::memcpy(tok_dst + (size_t) r * (size_t) hidden, bsrc, (size_t) hidden * sizeof(uint16_t));
+                }
             }
             if (!ngram_deferred && (size_t) (sr + 1) * (size_t) hidden <= pleb.size()) {
                 std::memcpy(ple_dst + (size_t) r * (size_t) hidden,
@@ -7171,7 +7180,9 @@ void qwen4exp::run_df2_verify8(int64_t c0, int src_row, int n_valid, const int32
                 std::memset(ple_dst + (size_t) r * (size_t) hidden, 0, (size_t) hidden * sizeof(uint16_t));
             }
         } else {
-            std::memset(tok_dst + (size_t) r * (size_t) hidden, 0, (size_t) hidden * sizeof(uint16_t));
+            if (!tok_preloaded) {
+                std::memset(tok_dst + (size_t) r * (size_t) hidden, 0, (size_t) hidden * sizeof(uint16_t));
+            }
             std::memset(ple_dst + (size_t) r * (size_t) hidden, 0, (size_t) hidden * sizeof(uint16_t));
         }
     }
@@ -8611,6 +8622,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             ngram_page_bufs.push_back(&it->second);
         }
     }
+    df2.tok_embd_preloaded = false;
     if (embd_batch) {
         image_tokens.assign((size_t) T, ngram.image);
         tokens = image_tokens.data();
@@ -8628,7 +8640,25 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         gather_mixed_rows(mixed_embd, mixed_slots, mixed_ids, T, image_tokens);
         tokens = image_tokens.data();
     } else {
-        if (xb_direct_lazy) {
+        const bool df2_direct_tok = layered && df2.active && df2.ready && !warmup_active() &&
+            !nonuniform && !std::getenv("GGML_AXERA_Q38FN_STATE_EACH_DIR") &&
+            ((c0 > 0 && T >= 2 && T <= 8 && (int) logits->ne[1] == T) || T == 1);
+        if (df2_direct_tok) {
+            // Fast path: dequantize Q8_0 token rows directly into Verify8's 1-branch CMM buffer (skipping 4-branch xb copy!).
+            ggml_bf16_t * dst = (ggml_bf16_t *) df2.v8_tok_embd->vir;
+            for (int r = 0; r < T; ++r) {
+                const int64_t id = tokens[r];
+                if (id < 0 || id >= tok_table->ne[1]) {
+                    GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id,
+                               (long long) tok_table->ne[1]);
+                }
+                q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, dst + (size_t) r * (size_t) hidden);
+            }
+            if (T < 8) {
+                std::memset(dst + (size_t) T * (size_t) hidden, 0, (size_t) (8 - T) * (size_t) hidden * sizeof(ggml_bf16_t));
+            }
+            df2.tok_embd_preloaded = true;
+        } else if (xb_direct_lazy) {
             // Page 0 is gathered by run_layered_prefill just before the first
             // submit; later pages overlap the preceding page's NPU work.
         } else if (xb_direct_f32) {

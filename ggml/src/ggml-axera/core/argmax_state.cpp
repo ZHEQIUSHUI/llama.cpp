@@ -207,6 +207,19 @@ void dflash2_notify_reset(int32_t pos_from) {
     }
 }
 
+void dflash2_set_prefill_rem(int64_t rem_after) {
+    dflash2_set_prefill_rem_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.set_prefill_rem;
+        user = g_df2_hooks.user;
+    }
+    if (fn) {
+        fn(rem_after, user);
+    }
+}
+
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);

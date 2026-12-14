@@ -44,14 +44,16 @@ using dflash2_set_active_fn    = void (*)(bool active, void * user);
 using dflash2_draft_direct_fn  = int  (*)(int32_t anchor_id, int32_t anchor_pos, int n_max, float p_min,
                                           int32_t * out_ids, void * user);
 using dflash2_notify_accept_fn = void (*)(int n_accepted_total, int32_t next_pos, void * user);
-using dflash2_notify_reset_fn  = void (*)(int32_t pos_from, void * user);
+using dflash2_notify_reset_fn    = void (*)(int32_t pos_from, void * user);
+using dflash2_set_prefill_rem_fn = void (*)(int64_t rem_after, void * user);
 
 struct dflash2_hooks {
-    dflash2_set_active_fn    set_active    = nullptr;
-    dflash2_draft_direct_fn  draft_direct  = nullptr;
-    dflash2_notify_accept_fn notify_accept = nullptr;
-    dflash2_notify_reset_fn  notify_reset  = nullptr;
-    void *                   user          = nullptr;
+    dflash2_set_active_fn      set_active      = nullptr;
+    dflash2_draft_direct_fn    draft_direct    = nullptr;
+    dflash2_notify_accept_fn   notify_accept   = nullptr;
+    dflash2_notify_reset_fn    notify_reset    = nullptr;
+    dflash2_set_prefill_rem_fn set_prefill_rem = nullptr;
+    void *                     user            = nullptr;
 };
 
 void dflash2_register(const dflash2_hooks & hooks);
@@ -61,5 +63,6 @@ void dflash2_set_active(bool active);
 int  dflash2_draft_direct(int32_t anchor_id, int32_t anchor_pos, int n_max, float p_min, int32_t * out_ids);
 void dflash2_notify_accept(int n_accepted_total, int32_t next_pos);
 void dflash2_notify_reset(int32_t pos_from);
+void dflash2_set_prefill_rem(int64_t rem_after);
 
 }  // namespace axera

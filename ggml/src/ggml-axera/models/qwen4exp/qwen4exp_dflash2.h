@@ -128,6 +128,17 @@ inline int dflash2_selector_walk(
     alignas(16) float cond[DF2_SEL_RANK];
     float scores[DF2_SEL_TOPK];
 
+    // Early prefetch of anchor pred_codebook row + step-0 top candidates
+    __builtin_prefetch(pred_codebook + (size_t) prev_tok * DF2_SEL_RANK, 0, 1);
+    __builtin_prefetch(pred_codebook + (size_t) prev_tok * DF2_SEL_RANK + 128, 0, 1);
+    for (int k = 0; k < 4 && k < DF2_SEL_TOPK; ++k) {
+        const int32_t pcid = top16_ids[k];
+        if (pcid >= 0 && pcid < vocab_size) {
+            __builtin_prefetch(succ_codebook + (size_t) pcid * DF2_SEL_RANK, 0, 1);
+            __builtin_prefetch(succ_codebook + (size_t) pcid * DF2_SEL_RANK + 128, 0, 1);
+        }
+    }
+
     int drafted = 0;
     for (int i = 0; i < steps; ++i) {
         const float * unary = top16_vals + (size_t) i * DF2_SEL_TOPK;
@@ -347,6 +358,8 @@ inline void dflash2_materialize_gdn_layer(
 }
 
 // Fill Draft NeoX RoPE cos/sin [n_rows, 128] BF16 (half=64 repeated to [0..63] and [64..127]).
+// Caches inv_freq + unit step (cos/sin of 1*inv_freq) per thread and uses exact FP64 rotation
+// recurrence across consecutive positions (8x fewer trig calls on Draft/prefill hot paths).
 inline void dflash2_fill_rope_128(
     const int32_t * positions,
     int n_rows,
@@ -355,23 +368,59 @@ inline void dflash2_fill_rope_128(
     uint16_t * sin_out
 ) {
     constexpr int HALF = DF2_HEAD_DIM / 2;  // 64
-    double inv_freq[HALF];
-    for (int j = 0; j < HALF; ++j) {
-        inv_freq[j] = 1.0 / std::pow(rope_theta, (2.0 * j) / (double) DF2_HEAD_DIM);
+    thread_local double cached_theta = -1.0;
+    thread_local double inv_freq[HALF];
+    thread_local double step_c[HALF];
+    thread_local double step_s[HALF];
+    if (cached_theta != rope_theta) {
+        cached_theta = rope_theta;
+        for (int j = 0; j < HALF; ++j) {
+            const double f = 1.0 / std::pow(rope_theta, (2.0 * j) / (double) DF2_HEAD_DIM);
+            inv_freq[j] = f;
+            step_c[j]   = std::cos(f);
+            step_s[j]   = std::sin(f);
+        }
     }
+    double cur_c[HALF];
+    double cur_s[HALF];
+    int32_t prev_p = -999999;
+    int run_len = 0;
     for (int r = 0; r < n_rows; ++r) {
-        const double p = (double) std::max<int32_t>(0, positions[r]);
+        const int32_t p_i = std::max<int32_t>(0, positions[r]);
         uint16_t * c_row = cos_out + (size_t) r * DF2_HEAD_DIM;
         uint16_t * s_row = sin_out + (size_t) r * DF2_HEAD_DIM;
-        for (int j = 0; j < HALF; ++j) {
-            const double ang = p * inv_freq[j];
-            const uint16_t cv = f32_to_bf16((float) std::cos(ang));
-            const uint16_t sv = f32_to_bf16((float) std::sin(ang));
-            c_row[j]        = cv;
-            c_row[j + HALF] = cv;
-            s_row[j]        = sv;
-            s_row[j + HALF] = sv;
+        if (r > 0 && p_i == prev_p + 1 && run_len < 32) {
+            ++run_len;
+            for (int j = 0; j < HALF; ++j) {
+                const double nc = cur_c[j] * step_c[j] - cur_s[j] * step_s[j];
+                const double ns = cur_s[j] * step_c[j] + cur_c[j] * step_s[j];
+                cur_c[j] = nc;
+                cur_s[j] = ns;
+                const uint16_t cv = f32_to_bf16((float) nc);
+                const uint16_t sv = f32_to_bf16((float) ns);
+                c_row[j]        = cv;
+                c_row[j + HALF] = cv;
+                s_row[j]        = sv;
+                s_row[j + HALF] = sv;
+            }
+        } else {
+            run_len = 0;
+            const double p = (double) p_i;
+            for (int j = 0; j < HALF; ++j) {
+                const double ang = p * inv_freq[j];
+                const double nc = std::cos(ang);
+                const double ns = std::sin(ang);
+                cur_c[j] = nc;
+                cur_s[j] = ns;
+                const uint16_t cv = f32_to_bf16((float) nc);
+                const uint16_t sv = f32_to_bf16((float) ns);
+                c_row[j]        = cv;
+                c_row[j + HALF] = cv;
+                s_row[j]        = sv;
+                s_row[j + HALF] = sv;
+            }
         }
+        prev_p = p_i;
     }
 }
 
