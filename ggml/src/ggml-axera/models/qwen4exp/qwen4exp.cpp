@@ -1218,6 +1218,24 @@ class qwen4exp final : public model {
     uint64_t                nondet_state_start = 0;
     uint64_t                nondet_state_start_baseline = 0;
 
+    struct fast_scan_entry {
+        uint64_t      uid = 0;
+        int           n_nodes = 0;
+        ggml_tensor * mtp_h       = nullptr;
+        ggml_tensor * logits      = nullptr;
+        ggml_tensor * inp_pos     = nullptr;
+        ggml_tensor * inp_tokens  = nullptr;
+        ggml_tensor * input_embed = nullptr;
+        ggml_tensor * anchor      = nullptr;
+        ggml_tensor * h_nextn     = nullptr;
+        ggml_tensor * out_ids     = nullptr;
+        ggml_tensor * mixed_embd  = nullptr;
+        ggml_tensor * mixed_slots = nullptr;
+        ggml_tensor * mixed_toks  = nullptr;
+    };
+    std::array<fast_scan_entry, 4> fast_scan_cache{};
+    size_t                         fast_scan_next = 0;
+
     void init(const std::map<std::string, ggml_tensor *> & t);
     void bind_assets(const kernel & k, bool is_pre, std::set<std::string> & seen, bool verify = false);
     const qsa_tier * pick_tier(const std::vector<qsa_tier> & tiers, int32_t kv) const;
@@ -1831,26 +1849,6 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     const char * ple_keep_pages_env = std::getenv("GGML_AXERA_Q4E_PLE_KEEP_PAGES");
     ple_keep_pages = !ple_keep_pages_env || !*ple_keep_pages_env ||
         std::atoi(ple_keep_pages_env) != 0;
-    const char * ple_cmm_env = std::getenv("GGML_AXERA_Q4E_PLE_CMM");
-    if (ple_q8.empty() && ple_cmm_env && *ple_cmm_env && std::atoi(ple_cmm_env) != 0) {
-        axera_timer t("qwen4exp host_ple_table_cmm");
-        const size_t bytes = ggml_nbytes(ple_table);
-        constexpr size_t CHUNK = 64u << 20;
-        const int64_t chunks = (int64_t) ((bytes + CHUNK - 1) / CHUNK);
-        GGML_LOG_INFO("axera qwen4exp: copying %.2f GiB PLE table to CMM\n",
-                      bytes / 1073741824.0);
-        ple_cmm = axera_cmm_alloc_raw(bytes);
-        axera_host_pool().run(chunks, [&](int64_t i) {
-            const size_t off = (size_t) i * CHUNK;
-            const size_t n = std::min(CHUNK, bytes - off);
-            std::memcpy((uint8_t *) ple_cmm->vir + off, ple_data + off, n);
-        });
-        ple_data = (const uint8_t *) ple_cmm->vir;
-        ple_pages_queued = true;
-        axera_drop_file_pages(ple_table);
-    }
-
-    init_ple_cache();
 
     load_weights();
     qsa_paged_layout = state_pre_b.count("qsa_index_cache") || state_dec_b.count("qsa_index_cache") ||
@@ -2131,6 +2129,131 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
             ensure_df2_ready();
         }
     }
+
+    // Load the file-backed Q8_0 PLE n-gram table into free CMM sequentially via pread()
+    // when explicitly requested (=1) or in default auto mode with sufficient CMM headroom.
+    // Eliminates ~1.1 s / 4K chunk NVMe random page-fault stalls during cold 32K-256K prefill.
+    if (ple_q8.empty() && ple_table && ple_data) {
+        auto read_cmm_remain_bytes = []() -> size_t {
+            std::ifstream mf("/proc/ax_proc/mem_cmm_info");
+            if (!mf.good()) {
+                return 0;
+            }
+            std::string line;
+            size_t remain_b = 0;
+            while (std::getline(mf, line)) {
+                const size_t pos = line.find("remain=");
+                if (pos != std::string::npos) {
+                    const unsigned long long kb = std::strtoull(line.c_str() + pos + 7, nullptr, 10);
+                    remain_b = (size_t) kb * 1024ULL;
+                }
+            }
+            return remain_b;
+        };
+        auto resolve_mapped_file = [](const void * ptr, std::string & path_out, uint64_t & off_out) -> bool {
+            const uintptr_t addr = (uintptr_t) ptr;
+            std::ifstream mf("/proc/self/maps");
+            if (!mf.good()) {
+                return false;
+            }
+            std::string line;
+            while (std::getline(mf, line)) {
+                unsigned long long lo = 0, hi = 0, moff = 0;
+                char perms[8] = {};
+                int consumed = 0;
+                if (std::sscanf(line.c_str(), "%llx-%llx %7s %llx %*x:%*x %*u %n",
+                                &lo, &hi, perms, &moff, &consumed) >= 4 &&
+                    addr >= (uintptr_t) lo && addr < (uintptr_t) hi && consumed > 0) {
+                    const char * p = line.c_str() + consumed;
+                    while (*p == ' ' || *p == '\t') ++p;
+                    if (*p == '/') {
+                        path_out = p;
+                        off_out = (uint64_t) moff + (uint64_t) (addr - (uintptr_t) lo);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        const size_t bytes = ggml_nbytes(ple_table);
+        const char * ple_cmm_env = std::getenv("GGML_AXERA_Q4E_PLE_CMM");
+        enum { PLE_CMM_OFF, PLE_CMM_ON, PLE_CMM_AUTO } ple_cmm_mode = PLE_CMM_AUTO;
+        if (ple_cmm_env && *ple_cmm_env) {
+            if (!std::strcmp(ple_cmm_env, "0") || !std::strcmp(ple_cmm_env, "off") ||
+                !std::strcmp(ple_cmm_env, "false")) {
+                ple_cmm_mode = PLE_CMM_OFF;
+            } else if (!std::strcmp(ple_cmm_env, "1") || !std::strcmp(ple_cmm_env, "on") ||
+                       !std::strcmp(ple_cmm_env, "true")) {
+                ple_cmm_mode = PLE_CMM_ON;
+            } else {
+                ple_cmm_mode = PLE_CMM_AUTO;
+            }
+        }
+        const char * hr_env = std::getenv("GGML_AXERA_Q4E_PLE_CMM_HEADROOM_MIB");
+        const size_t headroom = (size_t) (hr_env && *hr_env ? std::max(0, std::atoi(hr_env)) : 512) << 20;
+        bool want_ple_cmm = (ple_cmm_mode == PLE_CMM_ON);
+        if (ple_cmm_mode == PLE_CMM_AUTO) {
+            const size_t remain_b = read_cmm_remain_bytes();
+            if (remain_b >= bytes + headroom) {
+                want_ple_cmm = true;
+                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto enabled (need %.2f GiB + %.2f GiB headroom, free %.2f GiB)\n",
+                              bytes / 1073741824.0, headroom / 1073741824.0, remain_b / 1073741824.0);
+            } else {
+                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto skipped (need %.2f GiB + %.2f GiB headroom, free %.2f GiB)\n",
+                              bytes / 1073741824.0, headroom / 1073741824.0, remain_b / 1073741824.0);
+            }
+        }
+        if (want_ple_cmm) {
+            axera_timer t("qwen4exp host_ple_table_cmm");
+            const int64_t t0 = ggml_time_us();
+            GGML_LOG_INFO("axera qwen4exp: loading %.2f GiB PLE table to CMM\n", bytes / 1073741824.0);
+            ple_cmm = axera_cmm_alloc_raw(bytes);
+            std::string gguf_path;
+            uint64_t gguf_off = 0;
+            constexpr size_t CHUNK = 64u << 20;
+            bool loaded_via_pread = false;
+            if (resolve_mapped_file(ple_data, gguf_path, gguf_off)) {
+                const int fd = open(gguf_path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    posix_fadvise(fd, (off_t) gguf_off, (off_t) bytes, POSIX_FADV_SEQUENTIAL);
+                    size_t done = 0;
+                    bool ok = true;
+                    while (done < bytes) {
+                        const size_t k = std::min(CHUNK, bytes - done);
+                        size_t got = 0;
+                        while (got < k) {
+                            const ssize_t r = pread(fd, (char *) ple_cmm->vir + done + got,
+                                                    k - got, (off_t) (gguf_off + done + got));
+                            if (r < 0 && errno == EINTR) continue;
+                            if (r <= 0) { ok = false; break; }
+                            got += (size_t) r;
+                        }
+                        if (!ok) break;
+                        posix_fadvise(fd, (off_t) (gguf_off + done), (off_t) k, POSIX_FADV_DONTNEED);
+                        done += k;
+                    }
+                    close(fd);
+                    loaded_via_pread = ok && done == bytes;
+                }
+            }
+            if (!loaded_via_pread) {
+                for (size_t off = 0; off < bytes; off += CHUNK) {
+                    const size_t n = std::min(CHUNK, bytes - off);
+                    std::memcpy((uint8_t *) ple_cmm->vir + off, ple_data + off, n);
+                    (void) madvise((void *) (ple_data + off), n, MADV_DONTNEED);
+                }
+            }
+            ple_data = (const uint8_t *) ple_cmm->vir;
+            ple_pages_queued = true;
+            axera_drop_file_pages(ple_table);
+            GGML_LOG_INFO("axera qwen4exp: PLE table loaded to CMM via %s in %.2f s (%.2f GiB/s)\n",
+                          loaded_via_pread ? "pread" : "memcpy",
+                          (ggml_time_us() - t0) / 1e6,
+                          (bytes / 1073741824.0) / std::max(1e-3, (ggml_time_us() - t0) / 1e6));
+        }
+    }
+    init_ple_cache();
 }
 
 void qwen4exp::reset_state() {
@@ -3295,7 +3418,7 @@ double qwen4exp::run_layered_group_step(const qwen4exp_layers::plan & p, layered
                 } else {
                     role = "pre_qsa";
                     const char * q32_env = std::getenv("GGML_AXERA_Q4E_QSA_Q32");
-                    const bool q32 = !q32_env || std::atoi(q32_env) != 0;
+                    const bool q32 = q32_env && *q32_env && std::atoi(q32_env) != 0;
                     if (q32 && kv_length <= 4096 && man.has("pre_qsa_q32")) {
                         role = "pre_qsa_q32";
                     }
@@ -4405,12 +4528,82 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     }
                 }
             };
+            // Fast single-logit head path: when only one token needs logits in this group,
+            // run the 1-row dec_head kernel (~2.7 ms, 993 KB) directly on its zero-copy
+            // residual slice instead of the 256-row prefill head (~6.0 ms, 254 MB).
+            const bool dec_head_prefill_on = [] {
+                const char * e = std::getenv("GGML_AXERA_Q4E_PREFILL_DEC_HEAD");
+                return !e || !*e || std::atoi(e) != 0;
+            }();
+            int single_head_page = -1;
+            int single_head_row = -1;
+            int single_head_graph_row = -1;
+            if (dec_head_prefill_on && head_pages.size() == 1 && head_res_in >= 0 &&
+                layered_dec && man.has("dec_head") && layered_dec_rt.logits &&
+                layered_dec_rt.scratch.count("head_mixed") && chunk_out && logits &&
+                !dump_group && !nondet_capture) {
+                const int page = head_pages.front();
+                const int valid_page = page == chunk - 1 ? run.valid_last : PREFILL_ROWS;
+                int count = 0;
+                for (int r = 0; r < valid_page; ++r) {
+                    const int row = page * PREFILL_ROWS + r;
+                    if (chunk_out[row] >= 0) {
+                        single_head_row = r;
+                        single_head_graph_row = chunk_out[row];
+                        ++count;
+                    }
+                }
+                if (count == 1) {
+                    single_head_page = page;
+                } else {
+                    single_head_row = -1;
+                    single_head_graph_row = -1;
+                }
+            }
+            auto run_single_dec_head = [&](axera_npu_batch * b) -> double {
+                const kernel & dk = man.get("dec_head");
+                const size_t row_bytes = (size_t) branches * (size_t) hidden * sizeof(float);
+                const size_t row_off = ((size_t) single_head_page * PREFILL_ROWS + (size_t) single_head_row) * row_bytes;
+                const axera_cmm & res_buf = layered_rt.res[head_res_in];
+                std::vector<AX_ENGINE_IO_BUFFER_T> in_b;
+                in_b.reserve(dk.desc->in.size());
+                for (const io_desc & d : dk.desc->in) {
+                    if (d.name == "res_in") {
+                        in_b.push_back(axera_io(res_buf.get(), (uint8_t *) res_buf->vir + row_off, d.bytes));
+                    } else if (d.name == "mixed") {
+                        in_b.push_back(axera_io(layered_dec_rt.scratch.at("head_mixed"), d.bytes));
+                    } else {
+                        in_b.push_back(axera_io(weights.at(d.name), d.bytes));
+                    }
+                }
+                std::vector<AX_ENGINE_IO_BUFFER_T> out_b;
+                out_b.reserve(dk.desc->out.size());
+                for (const io_desc & d : dk.desc->out) {
+                    if (d.name == "logits") {
+                        out_b.push_back(axera_io(layered_dec_rt.logits, d.bytes));
+                    } else {
+                        GGML_ABORT("axera qwen4exp: prefill dec_head unexpected output %s\n", d.name.c_str());
+                    }
+                }
+                axera_timer dt("qwen4exp prefill_dec_head");
+                if (b) {
+                    b->add(dk, in_b, out_b, "qwen4exp prefill_dec_head");
+                    return 0.0;
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                dk.run(in_b, out_b, "qwen4exp prefill_dec_head");
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            };
+
             if (batch_use) {
                 if (!head_pages.empty()) {
                     if (!head_call || head_res_in < 0) {
                         GGML_ABORT("axera qwen4exp: layer-first path has no head call\n");
                     }
-                    if (head_pages.size() == 1) {
+                    if (single_head_page >= 0) {
+                        run_single_dec_head(&batch);
+                        batch_maybe_flush();
+                    } else if (head_pages.size() == 1) {
                         qwen4exp_layers::group_visit hv;
                         hv.step = head_call;
                         hv.page = head_pages.front();
@@ -4426,7 +4619,11 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                 const auto tail_t0 = std::chrono::steady_clock::now();
                 export_nextn();
                 if (!head_pages.empty()) {
-                    if (head_pages.size() == 1) {
+                    if (single_head_page >= 0) {
+                        axera_timer pub_timer("qwen4exp host_publish_logits");
+                        publish(layered_dec_rt.logits, 0, logits, single_head_graph_row,
+                                chunk_c0 + (int64_t) single_head_page * PREFILL_ROWS + single_head_row);
+                    } else if (head_pages.size() == 1) {
                         publish_head(head_pages.front());
                     } else {
                         for (int page : head_pages) {
@@ -4451,21 +4648,34 @@ void qwen4exp::run_layered_prefill(int64_t c0, int T, int64_t src_row, const int
                     if (!head_call || head_res_in < 0) {
                         GGML_ABORT("axera qwen4exp: layer-first path has no head call\n");
                     }
-                    for (int page : head_pages) {
-                        qwen4exp_layers::group_visit hv;
-                        hv.step = head_call;
-                        hv.page = page;
-                        hv.layer = -1;
-                        hv.res_in = head_res_in;
-                        hv.res_out = 0;
-                        const double ms = run_layered_group_step(layered_plan, layered_rt, hv, chunk);
+                    if (single_head_page >= 0) {
+                        const double ms = run_single_dec_head(nullptr);
                         prof_prefill_kernel_ms += ms;
-                        if (group_has_tail && page == chunk - 1) {
+                        if (group_has_tail && single_head_page == chunk - 1) {
                             prof_tail_kernel_ms += ms;
                         } else {
                             prof_full_kernel_ms += ms;
                         }
-                        publish_head(page);
+                        axera_timer pub_timer("qwen4exp host_publish_logits");
+                        publish(layered_dec_rt.logits, 0, logits, single_head_graph_row,
+                                chunk_c0 + (int64_t) single_head_page * PREFILL_ROWS + single_head_row);
+                    } else {
+                        for (int page : head_pages) {
+                            qwen4exp_layers::group_visit hv;
+                            hv.step = head_call;
+                            hv.page = page;
+                            hv.layer = -1;
+                            hv.res_in = head_res_in;
+                            hv.res_out = 0;
+                            const double ms = run_layered_group_step(layered_plan, layered_rt, hv, chunk);
+                            prof_prefill_kernel_ms += ms;
+                            if (group_has_tail && page == chunk - 1) {
+                                prof_tail_kernel_ms += ms;
+                            } else {
+                                prof_full_kernel_ms += ms;
+                            }
+                            publish_head(page);
+                        }
                     }
                 }
             }
@@ -5947,7 +6157,7 @@ static void run_post_logits(ggml_cgraph * g, const ggml_tensor * head) {
 }
 
 void qwen4exp::enqueue_ple_prefetch_tail(const std::vector<int64_t> & tail) {
-    if (!ple_data || !ple_table || !ple_q8.empty() || ple_row_bytes <= 0 || tail.empty()) {
+    if (ple_cmm || !ple_data || !ple_table || !ple_q8.empty() || ple_row_bytes <= 0 || tail.empty()) {
         return;
     }
     const size_t total_bytes = ggml_nbytes(ple_table);
@@ -8381,29 +8591,137 @@ void qwen4exp::prewarm(ggml_cgraph * g) {
 
 ggml_status qwen4exp::compute(ggml_cgraph * g) {
     prof_compute_t0 = std::chrono::steady_clock::now();
-    const auto & t = names.of(g);
-    if (names.find("mtp_h_input")) {
-        return compute_mtp(g);
+    // Fast zero-allocation runtime tensor scan once initialized (avoids 10-50 ms
+    // graph_names::of() full-graph map rebuild on every new prompt shape).
+    auto q4e_base_name = [](const char * name) -> std::string_view {
+        const char * a = std::strchr(name, '#');
+        const char * b = a ? std::strrchr(name, '#') : nullptr;
+        return a && b > a ? std::string_view(a + 1, (size_t) (b - a - 1)) : std::string_view(name);
+    };
+    fast_scan_entry fse{};
+    bool used_fast_scan = false;
+    if (inited) {
+        axera_timer fscan_t("qwen4exp fast_graph_scan");
+        bool cache_hit = false;
+        if (g->uid != 0) {
+            for (const fast_scan_entry & e : fast_scan_cache) {
+                if (e.uid == g->uid && e.n_nodes == g->n_nodes) {
+                    fse = e;
+                    cache_hit = true;
+                    break;
+                }
+            }
+        }
+        if (!cache_hit) {
+            fse.uid = g->uid;
+            fse.n_nodes = g->n_nodes;
+            auto check_t = [&](ggml_tensor * x) {
+                const char * nm = x->name;
+                if (!nm[0]) return;
+                const std::string_view sv = q4e_base_name(nm);
+                if (sv.empty()) return;
+                switch (sv[0]) {
+                    case 'm':
+                        if (!fse.mtp_h && sv == "mtp_h_input") fse.mtp_h = x;
+                        else if (!fse.input_embed && sv == "model.input_embed") fse.input_embed = x;
+                        break;
+                    case 'r':
+                        if (!fse.logits && sv == "result_output") fse.logits = x;
+                        break;
+                    case 'i':
+                        if (!fse.inp_pos && sv == "inp_pos") fse.inp_pos = x;
+                        else if (!fse.inp_tokens && sv == "inp_tokens") fse.inp_tokens = x;
+                        else if (!fse.mixed_embd && sv == "inp_mixed_embd") fse.mixed_embd = x;
+                        else if (!fse.mixed_slots && sv == "inp_mixed_slots") fse.mixed_slots = x;
+                        else if (!fse.mixed_toks && sv == "inp_mixed_tokens") fse.mixed_toks = x;
+                        break;
+                    case 'b':
+                        if (!fse.anchor && sv == "blk.0.hc_attn_norm.weight") fse.anchor = x;
+                        break;
+                    case 'h':
+                        if (!fse.h_nextn && sv == "h_nextn") fse.h_nextn = x;
+                        break;
+                    case 'o':
+                        if (!fse.out_ids && sv == "out_ids") fse.out_ids = x;
+                        break;
+                    default:
+                        break;
+                }
+            };
+            auto scan_range = [&](int lo, int hi) {
+                for (int i = lo; i < hi; ++i) {
+                    ggml_tensor * node = g->nodes[i];
+                    check_t(node);
+                    for (int s = 0; s < GGML_MAX_SRC && node->src[s]; ++s) {
+                        check_t(node->src[s]);
+                        for (ggml_tensor * v = node->src[s]->view_src; v; v = v->view_src) {
+                            check_t(v);
+                        }
+                    }
+                }
+            };
+            // Input/embedding/layer-0 tensors live in the head; result_output/out_ids/h_nextn live in the tail.
+            const int head_end = std::min(128, g->n_nodes);
+            const int tail_beg = std::max(head_end, g->n_nodes - 128);
+            scan_range(0, head_end);
+            if (tail_beg < g->n_nodes) {
+                scan_range(tail_beg, g->n_nodes);
+            }
+            const bool need_mixed = fse.input_embed && fse.input_embed->op == GGML_OP_SET_ROWS &&
+                (!fse.mixed_embd || !fse.mixed_slots || !fse.mixed_toks);
+            if (!fse.mtp_h && (head_end < tail_beg) &&
+                (!fse.logits || !fse.inp_pos || !fse.inp_tokens || !fse.input_embed || !fse.anchor || need_mixed)) {
+                scan_range(head_end, tail_beg);
+            }
+            if (g->uid != 0) {
+                fast_scan_cache[fast_scan_next % fast_scan_cache.size()] = fse;
+                ++fast_scan_next;
+            }
+        }
+        if (fse.mtp_h) {
+            names.of(g);
+            return compute_mtp(g);
+        }
+        if (fse.anchor && fse.anchor->data == bound &&
+            fse.logits && fse.inp_pos && fse.inp_tokens && fse.input_embed) {
+            used_fast_scan = true;
+        }
     }
-    ggml_tensor * logits = names.find("result_output");
-    ggml_tensor * inp_pos = names.find("inp_pos");
-    ggml_tensor * inp_tokens = names.find("inp_tokens");
-    ggml_tensor * input_embed = names.find("model.input_embed");
-    if (!logits || !inp_pos || !inp_tokens || !input_embed) {
-        GGML_LOG_ERROR("axera qwen4exp: a graph of %d nodes without "
-                       "result_output/inp_pos/inp_tokens/model.input_embed (-ngl 99?)\n", g->n_nodes);
-        return GGML_STATUS_FAILED;
-    }
-    ggml_tensor * anchor = names.find("blk.0.hc_attn_norm.weight");
-    if (!anchor) {
-        GGML_LOG_ERROR("axera qwen4exp: a graph of %d nodes without blk.0.hc_attn_norm.weight (-ngl 99?)\n", g->n_nodes);
-        return GGML_STATUS_FAILED;
-    }
-    const void * w0 = anchor->data;
-    if (!inited || w0 != bound) {
-        init(t);
-        inited = true;
-        bound = w0;
+    ggml_tensor * fast_h_nextn     = fse.h_nextn;
+    ggml_tensor * fast_out_ids     = fse.out_ids;
+    ggml_tensor * fast_mixed_embd  = fse.mixed_embd;
+    ggml_tensor * fast_mixed_slots = fse.mixed_slots;
+    ggml_tensor * fast_mixed_toks  = fse.mixed_toks;
+    ggml_tensor * logits = fse.logits;
+    ggml_tensor * inp_pos = fse.inp_pos;
+    ggml_tensor * inp_tokens = fse.inp_tokens;
+    ggml_tensor * input_embed = fse.input_embed;
+    ggml_tensor * anchor = fse.anchor;
+    if (!used_fast_scan) {
+        const auto & t = names.of(g);
+        if (names.find("mtp_h_input")) {
+            return compute_mtp(g);
+        }
+        logits = names.find("result_output");
+        inp_pos = names.find("inp_pos");
+        inp_tokens = names.find("inp_tokens");
+        input_embed = names.find("model.input_embed");
+        if (!logits || !inp_pos || !inp_tokens || !input_embed) {
+            GGML_LOG_ERROR("axera qwen4exp: a graph of %d nodes without "
+                           "result_output/inp_pos/inp_tokens/model.input_embed (-ngl 99?)\n", g->n_nodes);
+            return GGML_STATUS_FAILED;
+        }
+        anchor = names.find("blk.0.hc_attn_norm.weight");
+        if (!anchor) {
+            GGML_LOG_ERROR("axera qwen4exp: a graph of %d nodes without blk.0.hc_attn_norm.weight (-ngl 99?)\n", g->n_nodes);
+            return GGML_STATUS_FAILED;
+        }
+        const void * w0 = anchor->data;
+        if (!inited || w0 != bound) {
+            init(t);
+            inited = true;
+            bound = w0;
+        }
     }
     if (logits->type != GGML_TYPE_F32 || logits->ne[0] != vocab) {
         GGML_ABORT("axera qwen4exp: graph logits is %s [%lld,%lld], expected F32 [%d,*]\n",
@@ -8570,14 +8888,30 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     prof_full_pages = 0;
     prof_tail_tokens = 0;
 
+    if (df2.active && !df2.ready && inited) {
+        ensure_df2_ready();
+    }
+    const bool df2_on_early = layered && df2.active && df2.ready && !warmup_active() &&
+        !std::getenv("GGML_AXERA_Q38FN_STATE_EACH_DIR");
+    const int df2_short_max = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_DF2_SHORT_PREFILL_MAX");
+        return e && *e ? std::max(0, std::atoi(e)) : 48;
+    }();
+    ggml_tensor * h_nextn_probe = used_fast_scan ? fast_h_nextn : names.find("h_nextn");
+    const char * selfcheck = std::getenv("GGML_AXERA_Q4E_SELFCHECK");
+    const char * dump_env = std::getenv("GGML_AXERA_Q4E_DUMP");
+    const bool df2_short_prefill = df2_on_early && df2_short_max >= 2 &&
+        c0 == 0 && T >= 2 && T <= df2_short_max && !image_rows && !nonuniform &&
+        !nondet_capture && !nondet_replaying &&
+        !(dump_env && *dump_env) && !(selfcheck && *selfcheck && std::atoi(selfcheck) != 0);
+
     std::vector<int32_t> image_tokens;
     const int32_t * tokens = text_tokens;
     xb_direct_f32 = false;
-    const char * selfcheck = std::getenv("GGML_AXERA_Q4E_SELFCHECK");
     const char * direct_env = std::getenv("GGML_AXERA_Q4E_DIRECT_SEED");
     const bool direct_on = !direct_env || !*direct_env || std::atoi(direct_env) != 0;
     const size_t direct_bytes = (size_t) T * branches * hidden * sizeof(float);
-    xb_direct_f32 = !embd_batch && !mixed_batch && direct_on && layered_plan.layer_first &&
+    xb_direct_f32 = !df2_short_prefill && !embd_batch && !mixed_batch && direct_on && layered_plan.layer_first &&
         c0 % PAGE == 0 && T > 1 && T <= PREFILL_ROWS * layered_plan.max_pages &&
         !nondet_capture && direct_bytes <= layered_rt.res[0]->size &&
         !(selfcheck && *selfcheck && std::atoi(selfcheck) != 0);
@@ -8588,13 +8922,12 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     ngram_deferred = false;
     const char * batch_env = std::getenv("GGML_AXERA_Q4E_PREFILL_BATCH");
     const bool batch_enabled = !batch_env || !*batch_env || std::atoi(batch_env) != 0;
-    const char * dump_env = std::getenv("GGML_AXERA_Q4E_DUMP");
-    const char * selfcheck_env = std::getenv("GGML_AXERA_Q4E_SELFCHECK");
+    const char * selfcheck_env = selfcheck;
     const bool direct_ple_on = [] {
         const char * e = std::getenv("GGML_AXERA_Q4E_DIRECT_PLE");
         return !e || !*e || std::atoi(e) != 0;
     }();
-    const bool defer_ngram = xb_direct_f32 && batch_enabled && layered_plan.layer_first && T > 1 && direct_ple_on &&
+    const bool defer_ngram = !df2_short_prefill && xb_direct_f32 && batch_enabled && layered_plan.layer_first && T > 1 && direct_ple_on &&
         !nondet_capture && !nondet_replaying && !(dump_env && *dump_env) &&
         !(selfcheck_env && *selfcheck_env && std::atoi(selfcheck_env) != 0);
     const bool lazy_seed_on = [] {
@@ -8628,12 +8961,12 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         tokens = image_tokens.data();
         gather_embd_rows(input_embed, T);
     } else if (mixed_batch) {
-        ggml_tensor * mixed_embd = names.find("inp_mixed_embd");
+        ggml_tensor * mixed_embd = used_fast_scan ? fast_mixed_embd : names.find("inp_mixed_embd");
         if (!mixed_embd) {
             GGML_ABORT("axera qwen4exp: mixed batch has no inp_mixed_embd\n");
         }
-        ggml_tensor * mixed_slots = names.find("inp_mixed_slots");
-        ggml_tensor * mixed_ids   = names.find("inp_mixed_tokens");
+        ggml_tensor * mixed_slots = used_fast_scan ? fast_mixed_slots : names.find("inp_mixed_slots");
+        ggml_tensor * mixed_ids   = used_fast_scan ? fast_mixed_toks  : names.find("inp_mixed_tokens");
         if (!mixed_slots || !mixed_ids) {
             GGML_ABORT("axera qwen4exp: mixed batch has no inp_mixed_slots/inp_mixed_tokens\n");
         }
@@ -8642,7 +8975,8 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     } else {
         const bool df2_direct_tok = layered && df2.active && df2.ready && !warmup_active() &&
             !nonuniform && !std::getenv("GGML_AXERA_Q38FN_STATE_EACH_DIR") &&
-            ((c0 > 0 && T >= 2 && T <= 8 && (int) logits->ne[1] == T) || T == 1);
+            ((c0 > 0 && T >= 2 && T <= 8 && (int) logits->ne[1] == T) || T == 1 ||
+             (df2_short_prefill && T <= 8));
         if (df2_direct_tok) {
             // Fast path: dequantize Q8_0 token rows directly into Verify8's 1-branch CMM buffer (skipping 4-branch xb copy!).
             ggml_bf16_t * dst = (ggml_bf16_t *) df2.v8_tok_embd->vir;
@@ -8684,7 +9018,29 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
 
     const int n_out = (int) logits->ne[1];
     std::vector<int32_t> out_rows;
-    llm_out_rows(g, names, n_out, T, out_rows);
+    if (used_fast_scan) {
+        const ggml_tensor * out_ids = nullptr;
+        if (n_out < T) {
+            out_ids = fast_out_ids;
+            if (!out_ids || out_ids->type != GGML_TYPE_I32 || out_ids->ne[0] != n_out) {
+                out_ids = nullptr;
+                for (int i = 0; i < g->n_nodes && !out_ids; i++) {
+                    const ggml_tensor * node = g->nodes[i];
+                    if (node->op == GGML_OP_GET_ROWS && node->src[1] && node->src[1]->type == GGML_TYPE_I32 &&
+                        node->src[1]->ne[0] == n_out && node->src[0]->ne[1] == T) {
+                        out_ids = node->src[1];
+                    }
+                }
+            }
+            GGML_ASSERT(out_ids);
+        }
+        out_rows.reserve((size_t) n_out);
+        for (int r = 0; r < n_out; ++r) {
+            out_rows.push_back(out_ids ? ((const int32_t *) out_ids->data)[r] : r);
+        }
+    } else {
+        llm_out_rows(g, names, n_out, T, out_rows);
+    }
     std::vector<int> graph_to_out((size_t) T, -1);
     for (int r = 0; r < n_out; ++r) {
         if (out_rows[r] < 0 || out_rows[r] >= T) {
@@ -8711,7 +9067,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         }
     }
 
-    active_h_nextn = names.find("h_nextn");
+    active_h_nextn = h_nextn_probe;
     active_h_nextn_map = nullptr;
     if (active_h_nextn && (!(active_h_nextn->flags & GGML_TENSOR_FLAG_COMPUTE) || !active_h_nextn->data)) {
         active_h_nextn = nullptr;
@@ -8784,11 +9140,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         const char * e = std::getenv("GGML_AXERA_Q4E_VERIFY4");
         return e && *e && std::atoi(e) != 0;
     }();
-    if (df2.active && !df2.ready && inited) {
-        ensure_df2_ready();
-    }
-    const bool df2_on = layered && df2.active && df2.ready && !warmup_active() &&
-        !std::getenv("GGML_AXERA_Q38FN_STATE_EACH_DIR");
+    const bool df2_on = df2_on_early;
     if (df2_on) {
         const int32_t first_lpos = mrope ? p4[0] : pos[0];
         df2_trim_from(first_lpos);
@@ -8802,6 +9154,19 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         run_df2_verify8(c0, 0, 1, lin.data(), mrope ? p4.data() : nullptr, mrope,
                         /*set_pending*/ false, graph_to_out.data(), logits);
         cell = c0 + 1;
+    } else if (df2_short_prefill) {
+        // Short-prompt Verify8 fast path (T <= 48, c0 == 0): skips 256/1024-row prefill
+        // padding + 82 kernel launches, running fused 40L Verify8 in 8-token chunks (~25 ms/8 tok).
+        df2_promote_accept_to_tail();
+        for (int r = 0; r < T; ) {
+            const int64_t chunk_c0 = c0 + r;
+            const int n = std::min(8, T - r);
+            const int32_t * vp4 = mrope ? p4.data() + (size_t) r * 4 : nullptr;
+            run_df2_verify8(chunk_c0, r, n, lin.data() + r, vp4, mrope,
+                            /*set_pending*/ false, graph_to_out.data() + r, logits);
+            cell = chunk_c0 + n;
+            r += n;
+        }
     } else if (layered && has_ver4_loop40 && (mtp_spec_active || ver4_force) && c0 > 0 && T >= 2 && T <= ver4_rows &&
         n_out == T && !image_rows && !nonuniform) {
         flush_df2_gdn_deltas();
