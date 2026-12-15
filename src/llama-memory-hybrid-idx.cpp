@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
+#include <unordered_map>
 
 //
 // llama_memory_hybrid_idx
@@ -73,6 +75,17 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
 
+static bool hybrid_idx_backend_supports_ragged() {
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        auto * fn = (bool (*)()) ggml_backend_reg_get_proc_address(
+            ggml_backend_reg_get(i), "ggml_backend_supports_ragged_hybrid");
+        if (fn && fn()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
     do {
@@ -81,16 +94,47 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        static const bool ragged_on = std::getenv("LLAMA_HYBRID_IDX_RAGGED") == nullptr ||
+                                      std::atoi(std::getenv("LLAMA_HYBRID_IDX_RAGGED")) != 0;
+        const bool has_prompt = balloc.get_n_tokens() > balloc.get_n_outputs();
+        const bool unified    = (get_mem_attn()->get_n_stream() == 1);
+        uint32_t   ragged_lim = 0;
+        if (ragged_on && !embd_all && unified && hybrid_idx_backend_supports_ragged()) {
+            const llama_batch & b = balloc.get_batch();
+            if (b.n_tokens > 1 && b.seq_id) {
+                std::unordered_map<llama_seq_id, int32_t> seq_cnt;
+                for (int32_t i = 0; i < b.n_tokens; ++i) {
+                    ++seq_cnt[b.seq_id[i][0]];
+                }
+                if (seq_cnt.size() > 1) {
+                    int32_t min_cnt = b.n_tokens;
+                    int32_t max_cnt = 0;
+                    for (const auto & kv : seq_cnt) {
+                        min_cnt = std::min(min_cnt, kv.second);
+                        max_cnt = std::max(max_cnt, kv.second);
+                    }
+                    if (!has_prompt && min_cnt != max_cnt && (uint32_t) b.n_tokens <= n_ubatch) {
+                        // Mixed-length multi-slot decode/verify (e.g., adaptive DFlash2 len=8 + Batch8 len=1):
+                        // keep all active slots in ONE ubatch so backend batched kernels & direct argmax stay active.
+                        ragged_lim = n_ubatch;
+                    } else if (has_prompt && max_cnt <= 512 && (uint32_t) b.n_tokens <= n_ubatch) {
+                        // Mixed short prompts or prompt+decode: avoid splitting prompts mid-sequence & avoid 4x graph builds
+                        ragged_lim = n_ubatch;
+                    }
+                }
+            }
+        }
+
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
+            if (ragged_lim > 0) {
+                ubatch = balloc.split_simple(ragged_lim);
+            } else if (embd_all) {
                 // if all tokens are output, split by sequence
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
-                const bool unified = (get_mem_attn()->get_n_stream() == 1);
-
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid

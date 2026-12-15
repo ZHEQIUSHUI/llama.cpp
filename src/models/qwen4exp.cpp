@@ -667,8 +667,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
                 ggml_tensor * input,
                         int   il) {
-    const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seqs       = ubatch.equal_seqs() ? ubatch.n_seqs       : 1;
+    const int64_t n_seq_tokens = ubatch.equal_seqs() ? ubatch.n_seq_tokens : ubatch.n_tokens;
 
     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
@@ -1071,15 +1071,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const auto * mctx_cur = inp->mctx;
 
     const int64_t d_inner      = hparams.ssm_d_inner;
-    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seqs       = ubatch.equal_seqs() ? ubatch.n_seqs       : 1;
     const int64_t head_k_dim   = hparams.ssm_d_state;
     const int64_t num_k_heads  = hparams.ssm_n_group;
     const int64_t num_v_heads  = hparams.ssm_dt_rank;
     const int64_t head_v_dim   = hparams.ssm_d_state;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seq_tokens = ubatch.equal_seqs() ? ubatch.n_seq_tokens : ubatch.n_tokens;
 
     GGML_ASSERT(n_seqs != 0);
-    GGML_ASSERT(ubatch.equal_seqs());
     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
     GGML_ASSERT(head_v_dim * num_v_heads == d_inner);
 
@@ -1382,7 +1381,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_seqs    = ubatch.n_seqs;
+    const int64_t n_seqs    = ubatch.equal_seqs() ? ubatch.n_seqs : 1;
     const int64_t row_total = conv_states_all->ne[0];
 
     // the row is exactly this convolution's state, so the gather is reused as a whole
@@ -1494,8 +1493,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t hist = (kern - 1) * dil;
 
     // the conv history is per sequence, so the input carries the sequence axis too
-    const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seqs       = ubatch.equal_seqs() ? ubatch.n_seqs       : 1;
+    const int64_t n_seq_tokens = ubatch.equal_seqs() ? ubatch.n_seq_tokens : ubatch.n_tokens;
 
     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
     ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),

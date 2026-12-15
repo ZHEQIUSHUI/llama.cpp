@@ -1107,6 +1107,8 @@ class qwen4exp final : public model {
         axera_cmm v4_ctx_raw;
         axera_cmm v4_ple_norm;
         axera_cmm v4_qsa_tail_rows;
+        std::array<int, 4>      v4_lane_sid       = { -1, -1, -1, -1 };
+        std::array<uint64_t, 4> v4_lane_pages_ver = { 0, 0, 0, 0 };
 
         // Per-slot CPU shadow copies populated by verify_4x8 (zero CMM dirty-cache hazard)
         bool                  use_cpu_v8_out = false;
@@ -1202,6 +1204,8 @@ class qwen4exp final : public model {
         axera_cmm index_sin;
         axera_cmm argmax_ids;
         axera_cmm argmax_vals;
+        std::array<int, 8>      lane_sid       = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        std::array<uint64_t, 8> lane_pages_ver = { 0, 0, 0, 0, 0, 0, 0, 0 };
     } b8;
 
     bool                               has_ver4_loop40 = false;
@@ -10109,10 +10113,16 @@ ggml_status qwen4exp::run_df2_verify_4x8_chunk(
             ps[r] = (int32_t) (c0 + r);
         }
         int32_t * pgs = pg_dst + (size_t) s * 1024;
-        const int32_t fb_page = cur_phys_pages.empty() ? 0 : cur_phys_pages.back();
-        const int n_pp = (int) cur_phys_pages.size();
-        for (int p = 0; p < 1024; ++p) {
-            pgs[p] = (p < n_pp) ? cur_phys_pages[(size_t) p] : fb_page;
+        static const bool mu_host_opt = std::getenv("GGML_AXERA_Q4E_MU_HOST_OPT") == nullptr ||
+                                        std::atoi(std::getenv("GGML_AXERA_Q4E_MU_HOST_OPT")) != 0;
+        if (!mu_host_opt || df2.v4_lane_sid[(size_t) s] != sid || df2.v4_lane_pages_ver[(size_t) s] != cur_pages_ver) {
+            const int32_t fb_page = cur_phys_pages.empty() ? 0 : cur_phys_pages.back();
+            const int n_pp = (int) cur_phys_pages.size();
+            for (int p = 0; p < 1024; ++p) {
+                pgs[p] = (p < n_pp) ? cur_phys_pages[(size_t) p] : fb_page;
+            }
+            df2.v4_lane_sid[(size_t) s]       = sid;
+            df2.v4_lane_pages_ver[(size_t) s] = cur_pages_ver;
         }
 
         ggml_bf16_t * qc = qc_dst + (size_t) s * 8 * (size_t) rotary;
@@ -10155,7 +10165,11 @@ ggml_status qwen4exp::run_df2_verify_4x8_chunk(
         for (int r = 0; r < 8; ++r) {
             pos_dst[(size_t) s * 8 + (size_t) r] = r;
         }
-        std::memcpy(pg_dst + (size_t) s * 1024, pg_dst, 1024 * sizeof(int32_t));
+        if (df2.v4_lane_sid[(size_t) s] != sid0 || df2.v4_lane_pages_ver[(size_t) s] != df2.v4_lane_pages_ver[0]) {
+            std::memcpy(pg_dst + (size_t) s * 1024, pg_dst, 1024 * sizeof(int32_t));
+            df2.v4_lane_sid[(size_t) s]       = sid0;
+            df2.v4_lane_pages_ver[(size_t) s] = df2.v4_lane_pages_ver[0];
+        }
         std::memset(tok_base + (size_t) s * 8 * (size_t) hidden, 0, 8 * (size_t) hidden * sizeof(ggml_bf16_t));
         std::memset(ple_base + (size_t) s * 8 * (size_t) hidden, 0, 8 * (size_t) hidden * sizeof(ggml_bf16_t));
     }
@@ -10265,6 +10279,39 @@ ggml_status qwen4exp::run_df2_verify_4x8_chunk(
     const uint16_t * ctx_base  = (const uint16_t *) df2.v4_ctx_raw->vir;
     const uint16_t * ple_out   = (const uint16_t *) df2.v4_ple_norm->vir;
     const uint16_t * tail_out  = (const uint16_t *) df2.v4_qsa_tail_rows->vir;
+    static const bool mu_host_opt_post = std::getenv("GGML_AXERA_Q4E_MU_HOST_OPT") == nullptr ||
+                                         std::atoi(std::getenv("GGML_AXERA_Q4E_MU_HOST_OPT")) != 0;
+    struct shadow_copy_job {
+        uint16_t * dst_ctx;
+        uint16_t * dst_ple;
+        uint16_t * dst_tail;
+        int        s;
+        int        len;
+    };
+    shadow_copy_job copy_jobs[4];
+    int n_copy_jobs = 0;
+    if (mu_host_opt_post && S >= 2) {
+        for (int s = 0; s < S; ++s) {
+            const int sid = chunk[s].slot;
+            const int len = chunk[s].len;
+            const bool is_act = (sid == active_slot);
+            auto & v_ctx  = is_act ? df2.cpu_ctx_raw       : slots[(size_t) sid].df2_cpu_ctx_raw;
+            auto & v_ple  = is_act ? df2.cpu_ple_norm      : slots[(size_t) sid].df2_cpu_ple_norm;
+            auto & v_tail = is_act ? df2.cpu_qsa_tail_rows : slots[(size_t) sid].df2_cpu_qsa_tail_rows;
+            if (v_ctx.size() < 8 * (size_t) hidden) {
+                v_ctx.resize(8 * (size_t) hidden);
+                v_ple.resize(8 * 8192);
+                v_tail.resize(8 * 10 * 4 * 128);
+            }
+            copy_jobs[n_copy_jobs++] = { v_ctx.data(), v_ple.data(), v_tail.data(), s, len };
+        }
+        axera_host_pool().run(n_copy_jobs, [&](int64_t ji) {
+            const auto & j = copy_jobs[ji];
+            std::memcpy(j.dst_ctx,  ctx_base + (size_t) j.s * 8 * (size_t) hidden,      (size_t) j.len * (size_t) hidden * sizeof(uint16_t));
+            std::memcpy(j.dst_ple,  ple_out  + (size_t) j.s * 8 * 8192,                 (size_t) j.len * 8192 * sizeof(uint16_t));
+            std::memcpy(j.dst_tail, tail_out + (size_t) j.s * 8 * 10 * 4 * 128,         (size_t) j.len * 10 * 4 * 128 * sizeof(uint16_t));
+        });
+    }
     for (int s = 0; s < S; ++s) {
         const slot_run & rn = chunk[s];
         const int sid = rn.slot;
@@ -10282,20 +10329,22 @@ ggml_status qwen4exp::run_df2_verify_4x8_chunk(
             df2.last_v8_pos[(size_t) r] = mrope ? rp4[(size_t) r * 4] : rpos[r];
         }
 
-        if (df2.cpu_ctx_raw.size() < 8 * (size_t) hidden) {
-            df2.cpu_ctx_raw.resize(8 * (size_t) hidden);
-            df2.cpu_ple_norm.resize(8 * 8192);
-            df2.cpu_qsa_tail_rows.resize(8 * 10 * 4 * 128);
+        if (n_copy_jobs == 0) {
+            if (df2.cpu_ctx_raw.size() < 8 * (size_t) hidden) {
+                df2.cpu_ctx_raw.resize(8 * (size_t) hidden);
+                df2.cpu_ple_norm.resize(8 * 8192);
+                df2.cpu_qsa_tail_rows.resize(8 * 10 * 4 * 128);
+            }
+            std::memcpy(df2.cpu_ctx_raw.data(),
+                        ctx_base + (size_t) s * 8 * (size_t) hidden,
+                        (size_t) len * (size_t) hidden * sizeof(uint16_t));
+            std::memcpy(df2.cpu_ple_norm.data(),
+                        ple_out + (size_t) s * 8 * 8192,
+                        (size_t) len * 8192 * sizeof(uint16_t));
+            std::memcpy(df2.cpu_qsa_tail_rows.data(),
+                        tail_out + (size_t) s * 8 * 10 * 4 * 128,
+                        (size_t) len * 10 * 4 * 128 * sizeof(uint16_t));
         }
-        std::memcpy(df2.cpu_ctx_raw.data(),
-                    ctx_base + (size_t) s * 8 * (size_t) hidden,
-                    (size_t) len * (size_t) hidden * sizeof(uint16_t));
-        std::memcpy(df2.cpu_ple_norm.data(),
-                    ple_out + (size_t) s * 8 * 8192,
-                    (size_t) len * 8192 * sizeof(uint16_t));
-        std::memcpy(df2.cpu_qsa_tail_rows.data(),
-                    tail_out + (size_t) s * 8 * 10 * 4 * 128,
-                    (size_t) len * 10 * 4 * 128 * sizeof(uint16_t));
         df2.use_cpu_v8_out = true;
 
         if (len >= 2) {
@@ -10416,10 +10465,16 @@ ggml_status qwen4exp::run_batch8_decode_chunk(
         cloc_dst[b * 2 + 1] = (int32_t) (c0 % PAGE);
 
         int32_t * pgb = pg_dst + (size_t) b * 1024;
-        const int32_t fb_page = cur_phys_pages.empty() ? 0 : cur_phys_pages.back();
-        const int n_pp = (int) cur_phys_pages.size();
-        for (int p = 0; p < 1024; ++p) {
-            pgb[p] = (p < n_pp) ? cur_phys_pages[(size_t) p] : fb_page;
+        static const bool mu_host_opt = std::getenv("GGML_AXERA_Q4E_MU_HOST_OPT") == nullptr ||
+                                        std::atoi(std::getenv("GGML_AXERA_Q4E_MU_HOST_OPT")) != 0;
+        if (!mu_host_opt || b8.lane_sid[(size_t) b] != sid || b8.lane_pages_ver[(size_t) b] != cur_pages_ver) {
+            const int32_t fb_page = cur_phys_pages.empty() ? 0 : cur_phys_pages.back();
+            const int n_pp = (int) cur_phys_pages.size();
+            for (int p = 0; p < 1024; ++p) {
+                pgb[p] = (p < n_pp) ? cur_phys_pages[(size_t) p] : fb_page;
+            }
+            b8.lane_sid[(size_t) b]       = sid;
+            b8.lane_pages_ver[(size_t) b] = cur_pages_ver;
         }
 
         ggml_bf16_t * qc = qc_dst + (size_t) b * (size_t) rotary;
@@ -10441,13 +10496,18 @@ ggml_status qwen4exp::run_batch8_decode_chunk(
     }
 
     for (int b = B; b < 8; ++b) {
-        sids_dst[b]         = chunk[0].slot;
+        const int sid0 = chunk[0].slot;
+        sids_dst[b]         = sid0;
         sa_dst[b]           = 0.0f;
         pos_dst[b]          = 0;
         kvl_dst[b]          = 1;
         cloc_dst[b * 2 + 0] = 0;
         cloc_dst[b * 2 + 1] = 0;
-        std::memcpy(pg_dst + (size_t) b * 1024, pg_dst, 1024 * sizeof(int32_t));
+        if (b8.lane_sid[(size_t) b] != sid0 || b8.lane_pages_ver[(size_t) b] != b8.lane_pages_ver[0]) {
+            std::memcpy(pg_dst + (size_t) b * 1024, pg_dst, 1024 * sizeof(int32_t));
+            b8.lane_sid[(size_t) b]       = sid0;
+            b8.lane_pages_ver[(size_t) b] = b8.lane_pages_ver[0];
+        }
         std::memset(tok_base + (size_t) b * (size_t) hidden, 0, (size_t) hidden * sizeof(ggml_bf16_t));
         std::memset(ple_base + (size_t) b * (size_t) hidden, 0, (size_t) hidden * sizeof(ggml_bf16_t));
     }
@@ -10524,12 +10584,22 @@ ggml_status qwen4exp::run_batch8_decode_chunk(
 
     for (int b = 0; b < B; ++b) {
         const slot_run & rn = chunk[b];
-        switch_slot(rn.slot);
-        cell = slot_c0[b] + 1;
-        tok_hist.push_back(text_tokens[rn.r0]);
-        if ((int64_t) tok_hist.size() != cell) {
-            GGML_ABORT("axera qwen4exp: batch8 history %zu != cell %lld (slot=%d)\n",
-                       tok_hist.size(), (long long) cell, rn.slot);
+        const int sid = rn.slot;
+        if (sid == active_slot) {
+            cell = slot_c0[b] + 1;
+            tok_hist.push_back(text_tokens[rn.r0]);
+            if ((int64_t) tok_hist.size() != cell) {
+                GGML_ABORT("axera qwen4exp: batch8 history %zu != cell %lld (slot=%d)\n",
+                           tok_hist.size(), (long long) cell, sid);
+            }
+        } else {
+            auto & sc = slots[(size_t) sid];
+            sc.cell = slot_c0[b] + 1;
+            sc.tok_hist.push_back(text_tokens[rn.r0]);
+            if ((int64_t) sc.tok_hist.size() != sc.cell) {
+                GGML_ABORT("axera qwen4exp: batch8 history %zu != cell %lld (slot=%d)\n",
+                           sc.tok_hist.size(), (long long) sc.cell, sid);
+            }
         }
     }
     return GGML_STATUS_SUCCESS;

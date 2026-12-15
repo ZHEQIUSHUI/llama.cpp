@@ -540,7 +540,7 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
 
 static bool ggml_backend_axera_supports_ragged_hybrid() {
     const axera::manifest * m = axera::kernels();
-    return m && (m->has("mixed.step") || m->has("mixed.step.t128"));
+    return m && (m->has("mixed.step") || m->has("mixed.step.t128") || m->model == "qwen4_moe");
 }
 
 static int argmax_configure_c(int enabled, const int32_t * ids, int32_t n) {
