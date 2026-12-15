@@ -959,6 +959,14 @@ class qwen4exp final : public model {
         df2_kernel k_tap_prefill;
         df2_kernel k_lm_head8;
 
+        // Multi-slot 4x8 DFlash2 kernels (loaded only when n_slots > 1)
+        bool       has_draft_4x8  = false;
+        bool       has_verify_4x8 = false;
+        bool       has_lm_head32  = false;
+        df2_kernel k_draft_4x8;
+        df2_kernel k_verify_4x8;
+        df2_kernel k_lm_head32;
+
         std::vector<AX_ENGINE_IO_BUFFER_T> v8_in[2];
         std::vector<AX_ENGINE_IO_BUFFER_T> v8_out[2];
         int v8_slot_gdn_state    = -1;
@@ -1049,6 +1057,63 @@ class qwen4exp final : public model {
         axera_cmm v8_qsa_tail_rows;
         axera_cmm v8_logits;
 
+        // Multi-slot 4x8 coalesced CMM arenas (owning arenas declared BEFORE child views!)
+        axera_cmm d4_in_arena;
+        axera_cmm d4_out_arena;
+        axera_cmm d4_h7_out;
+        axera_cmm d4_active_slots;
+        axera_cmm d4_slot_ids;
+        axera_cmm d4_noise_embd;
+        axera_cmm d4_ctx_raw;
+        axera_cmm d4_ctx_slots;
+        axera_cmm d4_ctx_pos;
+        axera_cmm d4_ctx_cos;
+        axera_cmm d4_ctx_sin;
+        axera_cmm d4_noise_cos;
+        axera_cmm d4_noise_sin;
+        axera_cmm d4_kv_pos;
+        axera_cmm d4_noise_pos;
+        axera_cmm d4_kv_tiles_active;
+        axera_cmm d4_top16_vals;
+        axera_cmm d4_top16_ids;
+        axera_cmm d4_sel_hidden;
+
+        axera_cmm v4_in_arena;
+        axera_cmm v4_out_fast_arena;
+        axera_cmm v4_commit_arena;
+        axera_cmm v4_h_final;
+        axera_cmm v4_logits;  // lazy-allocated on first non-greedy multi-slot verify
+        int       v4_h32_out_slot = -1;
+        axera_cmm v4_tok_embd;
+        axera_cmm v4_ple_embd;
+        axera_cmm v4_active_slots;
+        axera_cmm v4_slot_ids;
+        axera_cmm v4_nprev_i;
+        axera_cmm v4_state_active_f;
+        axera_cmm v4_verify_rows;
+        axera_cmm v4_prev_delta_idx;
+        axera_cmm v4_out_delta_idx;
+        axera_cmm v4_positions;
+        axera_cmm v4_kv_lengths;
+        axera_cmm v4_cache_locations;
+        axera_cmm v4_pages;
+        axera_cmm v4_q_cos;
+        axera_cmm v4_q_sin;
+        axera_cmm v4_index_cos;
+        axera_cmm v4_index_sin;
+        axera_cmm v4_cos_block_base;
+        axera_cmm v4_argmax_ids;
+        axera_cmm v4_argmax_vals;
+        axera_cmm v4_ctx_raw;
+        axera_cmm v4_ple_norm;
+        axera_cmm v4_qsa_tail_rows;
+
+        // Per-slot CPU shadow copies populated by verify_4x8 (zero CMM dirty-cache hazard)
+        bool                  use_cpu_v8_out = false;
+        std::vector<uint16_t> cpu_ctx_raw;
+        std::vector<uint16_t> cpu_ple_norm;
+        std::vector<uint16_t> cpu_qsa_tail_rows;
+
         std::vector<uint16_t> mask_embd_bf16;
 
         qwen4exp_dflash2::dflash2_kv_ring kv_ring;
@@ -1078,6 +1143,18 @@ class qwen4exp final : public model {
         int64_t                defer_commit_round_c0   = 0;
         int32_t                defer_commit_next_pos   = -1;
 
+        struct commit_batch_job {
+            int               sid          = 0;
+            int64_t           next_c0      = 0;
+            int               accept_row   = 0;
+            int32_t           phys_page    = -1;
+            bool              use_cpu      = false;
+            const axera_cmm * ple_state    = nullptr;
+            const axera_cmm * commit_arena = nullptr;
+            const uint16_t  * ple_src      = nullptr;
+            const uint16_t  * tail_src     = nullptr;
+        };
+
         std::mutex              commit_mu;
         std::condition_variable commit_cv;
         bool                    commit_stop           = false;
@@ -1085,8 +1162,47 @@ class qwen4exp final : public model {
         bool                    commit_started        = false;
         int64_t                 commit_job_next_c0    = 0;
         int                     commit_job_accept_row = 0;
+        std::array<commit_batch_job, 4> commit_batch_jobs{};
+        int                     commit_batch_n        = 0;
         std::thread             commit_thr;
     } df2;
+
+    // Multi-slot non-speculative batched decode (dec_loop40_batch8, B=1..8 users x 1 tok)
+    struct batch8_state {
+        bool       ready         = false;
+        bool       has_head8     = false;
+        df2_kernel k_batch8;
+        df2_kernel k_head8;
+        int        lm_w_slot     = -1;
+        int        lm_s_slot     = -1;
+        int        lm_s2_slot    = -1;
+        int        h8_lm_w_slot  = -1;
+        int        h8_lm_s_slot  = -1;
+        int        h8_lm_s2_slot = -1;
+        int        h8_out_slot   = -1;
+
+        // Owning arenas declared BEFORE child views
+        axera_cmm in_arena;
+        axera_cmm out_arena;
+        axera_cmm h_final;
+        axera_cmm own_logits;  // lazy-allocated only when !df2.ready and non-greedy batch8 runs
+
+        axera_cmm tok_embd;
+        axera_cmm ple_embd;
+        axera_cmm active_slots;
+        axera_cmm slot_ids;
+        axera_cmm state_active_f;
+        axera_cmm positions;
+        axera_cmm kv_lengths;
+        axera_cmm cache_locations;
+        axera_cmm pages;
+        axera_cmm q_cos;
+        axera_cmm q_sin;
+        axera_cmm index_cos;
+        axera_cmm index_sin;
+        axera_cmm argmax_ids;
+        axera_cmm argmax_vals;
+    } b8;
 
     bool                               has_ver4_loop40 = false;
     int                                ver4_rows = 4;
@@ -1377,8 +1493,18 @@ class qwen4exp final : public model {
         int                    df2_defer_commit_accept_row = 0;
         int64_t                df2_defer_commit_round_c0 = 0;
         int32_t                df2_defer_commit_next_pos = -1;
+        bool                   df2_use_cpu_v8_out = false;
+        std::vector<uint16_t>  df2_cpu_ctx_raw;
+        std::vector<uint16_t>  df2_cpu_ple_norm;
+        std::vector<uint16_t>  df2_cpu_qsa_tail_rows;
     };
     std::vector<slot_ctx> slots;
+
+    struct slot_run {
+        int slot = 0;
+        int r0   = 0;
+        int len  = 0;
+    };
 
     struct multi_argmax_sink {
         bool                 active = false;
@@ -1470,9 +1596,10 @@ class qwen4exp final : public model {
                       ggml_bf16_t * direct_dst = nullptr);
     void gather_token_rows(const int32_t * tokens, int T);
     void gather_token_rows_f32(const int32_t * tokens, int T, float * dst);
-    void gather_embd_rows(const ggml_tensor * embd, int T);
+    void gather_embd_rows(const ggml_tensor * embd, int T, int row_off = 0, int total_rows = -1);
     void gather_mixed_rows(const ggml_tensor * embd, const ggml_tensor * slots,
-                           const ggml_tensor * token_ids, int T, std::vector<int32_t> & real_tokens);
+                           const ggml_tensor * token_ids, int T, std::vector<int32_t> & real_tokens,
+                           int row_off = 0, int total_rows = -1);
     int32_t pos_at(int64_t cell, int axis, const int32_t * batch_pos4, int64_t batch_c0, int batch_T) const;
     void fill_rope(int64_t p, int n, int pooled, bool is_pre, const int32_t * positions = nullptr,
                    const int32_t * pos4 = nullptr, bool mrope = false, bool verify = false,
@@ -1500,6 +1627,7 @@ class qwen4exp final : public model {
     void run_dec_head_full(int64_t c0);
     bool run_dec_head_topk();
     void init_dec_head_nvfp4(bool rebind_from_df2 = false);
+    void init_batch8_kernels(bool rebind_from_df2 = false);
     void load_mtp_weights();
     void init_ver4_loop40();
     void init_mtp();
@@ -1528,13 +1656,23 @@ class qwen4exp final : public model {
     void run_df2_tap_prefill_page(const std::array<std::vector<uint16_t>, 5> & taps,
                                   const int32_t * page_pos, const uint8_t * page_valid);
     void commit_df2_cmm(int64_t next_c0, int accept_row);
+    void commit_df2_batch_job(const df2_state::commit_batch_job & job);
     void commit_df2_row(int64_t next_c0, int accept_row, int64_t round_c0);
     void df2_start_commit_async(int64_t next_c0, int accept_row);
+    void df2_start_commit_batch_async(const df2_state::commit_batch_job * jobs, int n);
     void df2_wait_commit_async();
     void run_df2_verify8(int64_t c0, int src_row, int n_valid, const int32_t * positions,
                          const int32_t * pos4, bool mrope, bool set_pending,
                          const int * graph_to_out, ggml_tensor * logits,
                          multi_argmax_sink * argmax_sink = nullptr);
+    ggml_status run_df2_verify_4x8_chunk(const slot_run * chunk, int S, const int32_t * text_tokens,
+                                         const int32_t * pos, const int32_t * p4, bool mr,
+                                         ggml_tensor * logits, const int * graph_to_out,
+                                         multi_argmax_sink * argmax_sink);
+    ggml_status run_batch8_decode_chunk(const slot_run * chunk, int B, const int32_t * text_tokens,
+                                        const int32_t * pos, const int32_t * p4, bool mr,
+                                        ggml_tensor * logits, const int * graph_to_out,
+                                        multi_argmax_sink * argmax_sink);
     int  run_df2_draft_direct(int32_t anchor_id, int32_t anchor_pos, int n_max, float p_min, int32_t * out_ids);
     int  run_df2_draft_direct_batch(int n_reqs, const int32_t * seq_ids, const int32_t * anchor_ids,
                                     const int32_t * anchor_pos, const int * n_max, float p_min,
@@ -1556,7 +1694,8 @@ class qwen4exp final : public model {
                             const int * graph_to_out, int n_out, bool used_fast_scan,
                             ggml_tensor * fast_h_nextn, ggml_tensor * fast_mixed_embd,
                             ggml_tensor * fast_mixed_slots, ggml_tensor * fast_mixed_toks,
-                            multi_argmax_sink * argmax_sink);
+                            multi_argmax_sink * argmax_sink,
+                            int row_off = 0, int batch_T = -1);
     ggml_status compute_mtp(ggml_cgraph * g);
     void enqueue_ple_prefetch_tail(const std::vector<int64_t> & tail);
     void nondet_capture_step(const qwen4exp_layers::plan & p, layered_runtime & rt,
@@ -2918,10 +3057,14 @@ size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
                     const size_t page_b = bytes / (size_t) pages_dec;
                     if (partial && name == "qsa_raw_tail") {
                         const int64_t lp = used_cells / PAGE;
-                        const int32_t pp = slot_phys_page(lp);
-                        uint8_t * p = (uint8_t *) c->vir + (size_t) pp * page_b;
-                        invalidate_range(c, p, used);
-                        std::memcpy(o, p, used);
+                        if (lp >= 0 && lp < (int64_t) cur_phys_pages.size()) {
+                            const int32_t pp = slot_phys_page(lp);
+                            uint8_t * p = (uint8_t *) c->vir + (size_t) pp * page_b;
+                            invalidate_range(c, p, used);
+                            std::memcpy(o, p, used);
+                        } else {
+                            std::memset(o, 0, used);
+                        }
                         o += used;
                     } else {
                         const int np = (int) (used / page_b);
@@ -3127,10 +3270,12 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
             const size_t page_b = (size_t) e.b.total_bytes / (size_t) pages_dec;
             if (blob_partial && std::strcmp(e.b.name, "qsa_raw_tail") == 0) {
                 const int64_t lp = h.cell / PAGE;
-                const int32_t pp = slot_phys_page(lp);
-                uint8_t * q = (uint8_t *) (*e.c)->vir + (size_t) pp * page_b;
-                std::memcpy(q, e.payload, used);
-                flush_range(*e.c, q, used);
+                if (lp >= 0 && lp < (int64_t) cur_phys_pages.size()) {
+                    const int32_t pp = slot_phys_page(lp);
+                    uint8_t * q = (uint8_t *) (*e.c)->vir + (size_t) pp * page_b;
+                    std::memcpy(q, e.payload, used);
+                    flush_range(*e.c, q, used);
+                }
             } else {
                 const int np = (int) (used / page_b);
                 axera_host_pool().run(np, [&](int64_t lp) {
@@ -3202,6 +3347,7 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
         df2.last_v8_rows       = 0;
         df2.accept_ctx_n       = 0;
         df2.defer_commit_valid = false;
+        df2.use_cpu_v8_out     = false;
         df2.last_anchor_id     = -1;
         df2.tok_embd_preloaded = false;
         df2.ple_embd_preloaded = false;
@@ -5770,6 +5916,7 @@ void qwen4exp::init_dec_head_nvfp4(bool rebind_from_df2) {
     GGML_LOG_INFO("axera qwen4exp: NVFP4 dec_head enabled (%s, %s)\n",
                   share_df2 ? "shared DFlash2 banks, 0 extra CMM" : "standalone lm_head banks",
                   kpath.c_str());
+    init_batch8_kernels(rebind_from_df2);
 }
 
 void qwen4exp::run_dec_head_full(int64_t c0) {
@@ -6875,7 +7022,8 @@ void qwen4exp::commit_ver4_row(int64_t next_c0, int accept_row) {
         auto & tail_rows = ver4_scratch.at("qsa_tail_rows_out");
         const size_t tail_row_b = ver4_scratch_b.at("qsa_tail_rows_out") / (size_t) ver4_rows;
         const int64_t dst_page = next_c0 / PAGE;
-        if (dst_page >= 0 && dst_page < pages_dec) {
+        if (dst_page >= 0 && dst_page < pages_dec &&
+            (n_slots <= 1 || dst_page < (int64_t) cur_phys_pages.size())) {
             const int32_t phys_page = slot_phys_page(dst_page);
             const size_t src_off = (size_t) accept_row * tail_row_b;
             const size_t dst_off = (size_t) phys_page * tail_row_b;
@@ -8073,31 +8221,554 @@ void qwen4exp::ensure_df2_ready() {
             for (;;) {
                 int64_t next_c0 = 0;
                 int accept_row = 0;
+                int batch_n = 0;
+                std::array<df2_state::commit_batch_job, 4> batch_jobs{};
                 {
                     std::unique_lock<std::mutex> lk(df2.commit_mu);
                     df2.commit_cv.wait(lk, [&] { return df2.commit_stop || df2.commit_busy; });
                     if (df2.commit_stop) {
                         return;
                     }
-                    next_c0    = df2.commit_job_next_c0;
-                    accept_row = df2.commit_job_accept_row;
+                    batch_n = df2.commit_batch_n;
+                    if (batch_n > 0) {
+                        for (int i = 0; i < batch_n; ++i) {
+                            batch_jobs[(size_t) i] = df2.commit_batch_jobs[(size_t) i];
+                        }
+                    } else {
+                        next_c0    = df2.commit_job_next_c0;
+                        accept_row = df2.commit_job_accept_row;
+                    }
                 }
-                commit_df2_cmm(next_c0, accept_row);
+                if (batch_n > 0) {
+                    for (int i = 0; i < batch_n; ++i) {
+                        commit_df2_batch_job(batch_jobs[(size_t) i]);
+                    }
+                } else {
+                    commit_df2_cmm(next_c0, accept_row);
+                }
                 {
                     std::lock_guard<std::mutex> lk(df2.commit_mu);
-                    df2.commit_busy = false;
+                    df2.commit_busy    = false;
+                    df2.commit_batch_n = 0;
                 }
                 df2.commit_cv.notify_one();
             }
         });
     }
 
+    // 9) Optional multi-slot 4x8 DFlash2 kernels (draft_4x8 + verify_4x8 + lm_head32) when n_slots in [2, 8]
+    if (n_slots > 1 && n_slots <= 8) {
+        auto is_reg_file = [](const std::string & p) -> bool {
+            struct stat st{};
+            return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+        };
+        const char * mu_env = std::getenv("GGML_AXERA_Q4E_MU_KERNEL_DIR");
+        const std::string mu_dir = (mu_env && *mu_env) ? std::string(mu_env) : std::string();
+        auto find_mu = [&](const char * jkey, const std::string & fname) -> std::string {
+            if (!mu_dir.empty() && is_reg_file(mu_dir + "/" + fname)) {
+                return mu_dir + "/" + fname;
+            }
+            if (jkey && kj.contains(jkey)) {
+                const std::string p = df2.dir + "/" + kj.at(jkey).get<std::string>();
+                if (is_reg_file(p)) {
+                    return p;
+                }
+            }
+            for (const std::string & d : { df2.dir, man.dir }) {
+                if (!d.empty() && is_reg_file(d + "/" + fname)) {
+                    return d + "/" + fname;
+                }
+            }
+            return {};
+        };
+        const std::string vsuf = "_v" + std::to_string(vocab) + ".axmodel";
+
+        // 9a) qwen4_dflash2_draft_4x8
+        const std::string d4_path = find_mu("draft_4x8", "qwen4_dflash2_draft_4x8" + vsuf);
+        if (!d4_path.empty() && pool_df2_kv_k && pool_df2_kv_v) {
+            df2.k_draft_4x8.load(d4_path, "df2_draft_4x8");
+            {
+                arena_builder ab;
+                const size_t o_as   = ab.add(sizeof(int32_t));
+                const size_t o_sids = ab.add(4 * sizeof(int32_t));
+                const size_t o_kvt  = ab.add(4 * sizeof(int32_t));
+                const size_t o_csl  = ab.add(4 * 8 * sizeof(int32_t));
+                const size_t o_cpos = ab.add(4 * 8 * sizeof(int32_t));
+                const size_t o_npos = ab.add(4 * 8 * sizeof(int32_t));
+                const size_t o_ccos = ab.add(4 * 8 * 128 * 2);
+                const size_t o_csin = ab.add(4 * 8 * 128 * 2);
+                const size_t o_ncos = ab.add(4 * 8 * 128 * 2);
+                const size_t o_nsin = ab.add(4 * 8 * 128 * 2);
+                const size_t o_kvp  = ab.add(4 * qwen4exp_dflash2::DF2_KV_SLOTS * sizeof(int32_t));
+                const size_t o_ctx  = ab.add(4 * 8 * 2048 * 2);
+                const size_t o_noi  = ab.add(4 * 8 * 2048 * 2);
+                df2.d4_in_arena       = axera_cmm_alloc(ab.cur);
+                df2.d4_active_slots   = axera_cmm_view(df2.d4_in_arena.get(), o_as,   sizeof(int32_t));
+                df2.d4_slot_ids       = axera_cmm_view(df2.d4_in_arena.get(), o_sids, 4 * sizeof(int32_t));
+                df2.d4_kv_tiles_active= axera_cmm_view(df2.d4_in_arena.get(), o_kvt,  4 * sizeof(int32_t));
+                df2.d4_ctx_slots      = axera_cmm_view(df2.d4_in_arena.get(), o_csl,  4 * 8 * sizeof(int32_t));
+                df2.d4_ctx_pos        = axera_cmm_view(df2.d4_in_arena.get(), o_cpos, 4 * 8 * sizeof(int32_t));
+                df2.d4_noise_pos      = axera_cmm_view(df2.d4_in_arena.get(), o_npos, 4 * 8 * sizeof(int32_t));
+                df2.d4_ctx_cos        = axera_cmm_view(df2.d4_in_arena.get(), o_ccos, 4 * 8 * 128 * 2);
+                df2.d4_ctx_sin        = axera_cmm_view(df2.d4_in_arena.get(), o_csin, 4 * 8 * 128 * 2);
+                df2.d4_noise_cos      = axera_cmm_view(df2.d4_in_arena.get(), o_ncos, 4 * 8 * 128 * 2);
+                df2.d4_noise_sin      = axera_cmm_view(df2.d4_in_arena.get(), o_nsin, 4 * 8 * 128 * 2);
+                df2.d4_kv_pos         = axera_cmm_view(df2.d4_in_arena.get(), o_kvp,  4 * qwen4exp_dflash2::DF2_KV_SLOTS * sizeof(int32_t));
+                df2.d4_ctx_raw        = axera_cmm_view(df2.d4_in_arena.get(), o_ctx,  4 * 8 * 2048 * 2);
+                df2.d4_noise_embd     = axera_cmm_view(df2.d4_in_arena.get(), o_noi,  4 * 8 * 2048 * 2);
+                // Pre-fill rows 1..7 of all 4 slots in d4_noise_embd with mask_embd_bf16 ONCE!
+                uint16_t * nd = (uint16_t *) df2.d4_noise_embd->vir;
+                for (int s = 0; s < 4; ++s) {
+                    for (int r = 1; r < 8; ++r) {
+                        std::memcpy(nd + ((size_t) s * 8 + (size_t) r) * (size_t) hidden,
+                                    df2.mask_embd_bf16.data(), (size_t) hidden * sizeof(uint16_t));
+                    }
+                }
+                flush_range(df2.d4_in_arena, df2.d4_in_arena->vir, df2.d4_in_arena->size);
+            }
+            {
+                arena_builder ab;
+                const size_t o_t16v = ab.add(4 * 7 * 16 * sizeof(float));
+                const size_t o_t16i = ab.add(4 * 7 * 16 * sizeof(int32_t));
+                const size_t o_selh = ab.add(4 * 7 * 256 * sizeof(float));
+                df2.d4_out_arena  = axera_cmm_alloc(ab.cur);
+                df2.d4_top16_vals = axera_cmm_view(df2.d4_out_arena.get(), o_t16v, 4 * 7 * 16 * sizeof(float));
+                df2.d4_top16_ids  = axera_cmm_view(df2.d4_out_arena.get(), o_t16i, 4 * 7 * 16 * sizeof(int32_t));
+                df2.d4_sel_hidden = axera_cmm_view(df2.d4_out_arena.get(), o_selh, 4 * 7 * 256 * sizeof(float));
+            }
+            df2.d4_h7_out = axera_cmm_alloc(4 * 7 * 2048 * 2);
+            const std::map<std::string, std::pair<const axera_cmm *, uint64_t>> d4_in = {
+                { "active_slots",    { &df2.d4_active_slots,    4 } },
+                { "slot_ids",        { &df2.d4_slot_ids,        4 * 4 } },
+                { "noise_embd",      { &df2.d4_noise_embd,      4 * 8 * 2048 * 2 } },
+                { "ctx_raw",         { &df2.d4_ctx_raw,         4 * 8 * 2048 * 2 } },
+                { "ctx_slots",       { &df2.d4_ctx_slots,       4 * 8 * 4 } },
+                { "ctx_pos",         { &df2.d4_ctx_pos,         4 * 8 * 4 } },
+                { "ctx_cos",         { &df2.d4_ctx_cos,         4 * 8 * 128 * 2 } },
+                { "ctx_sin",         { &df2.d4_ctx_sin,         4 * 8 * 128 * 2 } },
+                { "noise_cos",       { &df2.d4_noise_cos,       4 * 8 * 128 * 2 } },
+                { "noise_sin",       { &df2.d4_noise_sin,       4 * 8 * 128 * 2 } },
+                { "kv_pos",          { &df2.d4_kv_pos,          4 * qwen4exp_dflash2::DF2_KV_SLOTS * 4 } },
+                { "noise_pos",       { &df2.d4_noise_pos,       4 * 8 * 4 } },
+                { "kv_tiles_active", { &df2.d4_kv_tiles_active, 4 * 4 } },
+                { "draft_kv_k_pool", { &pool_df2_kv_k,          8ULL * SZ_DRAFT_KV } },
+                { "draft_kv_v_pool", { &pool_df2_kv_v,          8ULL * SZ_DRAFT_KV } },
+            };
+            bool ok = true;
+            for (AX_U32 i = 0; i < df2.k_draft_4x8.info->nInputSize; ++i) {
+                const std::string n = df2.k_draft_4x8.info->pInputs[i].pName;
+                if (d4_in.count(n)) {
+                    const auto & e = d4_in.at(n);
+                    df2.k_draft_4x8.in[i] = axera_io(*e.first, e.second);
+                } else if (df2.npu_banks.count(n)) {
+                    df2.k_draft_4x8.in[i] = axera_io(df2.npu_banks.at(n), df2.npu_bank_bytes.at(n));
+                } else {
+                    GGML_LOG_WARN("axera qwen4exp dflash2: unbound draft_4x8 input %s; disabling draft_4x8\n", n.c_str());
+                    ok = false;
+                    break;
+                }
+            }
+            for (AX_U32 i = 0; ok && i < df2.k_draft_4x8.info->nOutputSize; ++i) {
+                const std::string n = df2.k_draft_4x8.info->pOutputs[i].pName;
+                if      (n == "top16_vals_out") df2.k_draft_4x8.out[i] = axera_io(df2.d4_top16_vals, 4 * 7 * 16 * 4);
+                else if (n == "top16_ids_out")  df2.k_draft_4x8.out[i] = axera_io(df2.d4_top16_ids,  4 * 7 * 16 * 4);
+                else if (n == "sel_hidden_out") df2.k_draft_4x8.out[i] = axera_io(df2.d4_sel_hidden, 4 * 7 * 256 * 4);
+                else if (n == "h7_out")         df2.k_draft_4x8.out[i] = axera_io(df2.d4_h7_out,     4 * 7 * 2048 * 2);
+                else {
+                    GGML_LOG_WARN("axera qwen4exp dflash2: unbound draft_4x8 output %s; disabling draft_4x8\n", n.c_str());
+                    ok = false;
+                }
+            }
+            df2.has_draft_4x8 = ok;
+            if (!ok) {
+                df2.k_draft_4x8.destroy();
+            } else {
+                GGML_LOG_INFO("axera qwen4exp dflash2: loaded draft_4x8 (%s)\n", d4_path.c_str());
+            }
+        }
+
+        // 9b) qwen4_verify_4x8_fused + optional qwen4_lm_head32
+        const std::string v4_path = find_mu("verify_4x8", "qwen4_verify_4x8_fused" + vsuf);
+        if (!v4_path.empty() && pool_gdn_state && pool_gdn_conv && pool_ple_state &&
+            pool_df2_delta_k && pool_df2_delta_u && pool_df2_delta_g && pool_df2_delta_conv) {
+            df2.k_verify_4x8.load(v4_path, "df2_verify_4x8");
+            {
+                arena_builder ab;
+                const size_t o_tok  = ab.add(4 * 8 * 2048 * 2);
+                const size_t o_ple  = ab.add(4 * 8 * 2048 * 2);
+                const size_t o_as   = ab.add(sizeof(int32_t));
+                const size_t o_sids = ab.add(4 * sizeof(int32_t));
+                const size_t o_np   = ab.add(4 * sizeof(int32_t));
+                const size_t o_sa   = ab.add(4 * sizeof(float));
+                const size_t o_vr   = ab.add(4 * sizeof(int32_t));
+                const size_t o_pd   = ab.add(4 * sizeof(int32_t));
+                const size_t o_od   = ab.add(4 * sizeof(int32_t));
+                const size_t o_pos  = ab.add(4 * 8 * sizeof(int32_t));
+                const size_t o_kvl  = ab.add(4 * sizeof(int32_t));
+                const size_t o_cloc = ab.add(4 * 2 * sizeof(int32_t));
+                const size_t o_pg   = ab.add(4 * 1024 * sizeof(int32_t));
+                const size_t o_qc   = ab.add(4 * 8 * 32 * 2);
+                const size_t o_qs   = ab.add(4 * 8 * 32 * 2);
+                const size_t o_ic   = ab.add(4 * 4 * 32 * 2);
+                const size_t o_is   = ab.add(4 * 4 * 32 * 2);
+                const size_t o_cbb  = ab.add(4 * sizeof(int32_t));
+                df2.v4_in_arena        = axera_cmm_alloc(ab.cur);
+                df2.v4_tok_embd        = axera_cmm_view(df2.v4_in_arena.get(), o_tok,  4 * 8 * 2048 * 2);
+                df2.v4_ple_embd        = axera_cmm_view(df2.v4_in_arena.get(), o_ple,  4 * 8 * 2048 * 2);
+                df2.v4_active_slots    = axera_cmm_view(df2.v4_in_arena.get(), o_as,   sizeof(int32_t));
+                df2.v4_slot_ids        = axera_cmm_view(df2.v4_in_arena.get(), o_sids, 4 * sizeof(int32_t));
+                df2.v4_nprev_i         = axera_cmm_view(df2.v4_in_arena.get(), o_np,   4 * sizeof(int32_t));
+                df2.v4_state_active_f  = axera_cmm_view(df2.v4_in_arena.get(), o_sa,   4 * sizeof(float));
+                df2.v4_verify_rows     = axera_cmm_view(df2.v4_in_arena.get(), o_vr,   4 * sizeof(int32_t));
+                df2.v4_prev_delta_idx  = axera_cmm_view(df2.v4_in_arena.get(), o_pd,   4 * sizeof(int32_t));
+                df2.v4_out_delta_idx   = axera_cmm_view(df2.v4_in_arena.get(), o_od,   4 * sizeof(int32_t));
+                df2.v4_positions       = axera_cmm_view(df2.v4_in_arena.get(), o_pos,  4 * 8 * sizeof(int32_t));
+                df2.v4_kv_lengths      = axera_cmm_view(df2.v4_in_arena.get(), o_kvl,  4 * sizeof(int32_t));
+                df2.v4_cache_locations = axera_cmm_view(df2.v4_in_arena.get(), o_cloc, 4 * 2 * sizeof(int32_t));
+                df2.v4_pages           = axera_cmm_view(df2.v4_in_arena.get(), o_pg,   4 * 1024 * sizeof(int32_t));
+                df2.v4_q_cos           = axera_cmm_view(df2.v4_in_arena.get(), o_qc,   4 * 8 * 32 * 2);
+                df2.v4_q_sin           = axera_cmm_view(df2.v4_in_arena.get(), o_qs,   4 * 8 * 32 * 2);
+                df2.v4_index_cos       = axera_cmm_view(df2.v4_in_arena.get(), o_ic,   4 * 4 * 32 * 2);
+                df2.v4_index_sin       = axera_cmm_view(df2.v4_in_arena.get(), o_is,   4 * 4 * 32 * 2);
+                df2.v4_cos_block_base  = axera_cmm_view(df2.v4_in_arena.get(), o_cbb,  4 * sizeof(int32_t));
+            }
+            {
+                arena_builder ab;
+                const size_t o_ids  = ab.add(4 * 8 * sizeof(int32_t));
+                const size_t o_vals = ab.add(4 * 8 * sizeof(float));
+                const size_t o_ctx  = ab.add(4 * 8 * 2048 * 2);
+                df2.v4_out_fast_arena = axera_cmm_alloc(ab.cur);
+                df2.v4_argmax_ids     = axera_cmm_view(df2.v4_out_fast_arena.get(), o_ids,  4 * 8 * sizeof(int32_t));
+                df2.v4_argmax_vals    = axera_cmm_view(df2.v4_out_fast_arena.get(), o_vals, 4 * 8 * sizeof(float));
+                df2.v4_ctx_raw        = axera_cmm_view(df2.v4_out_fast_arena.get(), o_ctx,  4 * 8 * 2048 * 2);
+            }
+            {
+                arena_builder ab;
+                const size_t o_ple  = ab.add(4 * 8 * 8192 * 2);
+                const size_t o_tail = ab.add(4 * 8 * 10 * 4 * 128 * 2);
+                df2.v4_commit_arena  = axera_cmm_alloc(ab.cur);
+                df2.v4_ple_norm      = axera_cmm_view(df2.v4_commit_arena.get(), o_ple,  4 * 8 * 8192 * 2);
+                df2.v4_qsa_tail_rows = axera_cmm_view(df2.v4_commit_arena.get(), o_tail, 4 * 8 * 10 * 4 * 128 * 2);
+            }
+            df2.v4_h_final = axera_cmm_alloc(4 * 8 * 2048 * 2);
+
+            const uint64_t gs_b = state_dec_b.at("gdn_state");
+            const uint64_t gc_b = state_dec_b.at("gdn_conv");
+            const uint64_t pl_b = state_dec_b.at("ple_state");
+            const std::map<std::string, std::pair<const axera_cmm *, uint64_t>> v4_in_map = {
+                { "tok_embd_in",     { &df2.v4_tok_embd,        4 * 8 * 2048 * 2 } },
+                { "ple_embd",        { &df2.v4_ple_embd,        4 * 8 * 2048 * 2 } },
+                { "active_slots",    { &df2.v4_active_slots,    4 } },
+                { "slot_ids",        { &df2.v4_slot_ids,        4 * 4 } },
+                { "nprev_i",         { &df2.v4_nprev_i,         4 * 4 } },
+                { "state_active_f",  { &df2.v4_state_active_f,  4 * 4 } },
+                { "verify_rows",     { &df2.v4_verify_rows,     4 * 4 } },
+                { "prev_delta_idx",  { &df2.v4_prev_delta_idx,  4 * 4 } },
+                { "out_delta_idx",   { &df2.v4_out_delta_idx,   4 * 4 } },
+                { "positions",       { &df2.v4_positions,       4 * 8 * 4 } },
+                { "kv_lengths",      { &df2.v4_kv_lengths,      4 * 4 } },
+                { "cache_locations", { &df2.v4_cache_locations, 4 * 2 * 4 } },
+                { "pages",           { &df2.v4_pages,           4 * 1024 * 4 } },
+                { "q_cos",           { &df2.v4_q_cos,           4 * 8 * 32 * 2 } },
+                { "q_sin",           { &df2.v4_q_sin,           4 * 8 * 32 * 2 } },
+                { "index_cos",       { &df2.v4_index_cos,       4 * 4 * 32 * 2 } },
+                { "index_sin",       { &df2.v4_index_sin,       4 * 4 * 32 * 2 } },
+                { "cos_block_base",  { &df2.v4_cos_block_base,  4 * 4 } },
+                { "gdn_state_pool",  { &pool_gdn_state,         8ULL * gs_b } },
+                { "gdn_conv_pool",   { &pool_gdn_conv,          8ULL * gc_b } },
+                { "ple_state_pool",  { &pool_ple_state,         8ULL * pl_b } },
+                { "qsa_cache",       { &state_dec.at("qsa_cache"),       10240ULL * 2 * 256 * 2 * 256 * 2 } },
+                { "qsa_index_cache", { &state_dec.at("qsa_index_cache"), 10240ULL * 64 * 128 * 2 } },
+                { "qsa_raw_tail",    { &state_dec.at("qsa_raw_tail"),    10240ULL * 4 * 128 * 2 } },
+                { "delta_k_pool",    { &pool_df2_delta_k,       16ULL * SZ_DELTA_K } },
+                { "delta_u_pool",    { &pool_df2_delta_u,       16ULL * SZ_DELTA_U } },
+                { "delta_g_pool",    { &pool_df2_delta_g,       16ULL * SZ_DELTA_G } },
+                { "delta_conv_pool", { &pool_df2_delta_conv,    16ULL * SZ_DELTA_CONV } },
+            };
+            bool ok = true;
+            for (AX_U32 i = 0; i < df2.k_verify_4x8.info->nInputSize; ++i) {
+                const std::string n = df2.k_verify_4x8.info->pInputs[i].pName;
+                const std::string cn = df2_canonical_bank_name(n);
+                if (v4_in_map.count(n)) {
+                    const auto & e = v4_in_map.at(n);
+                    df2.k_verify_4x8.in[i] = axera_io(*e.first, e.second);
+                } else if (weights.count(cn)) {
+                    df2.k_verify_4x8.in[i] = axera_io(weights.at(cn), weight_bytes.at(cn));
+                } else if (df2.npu_banks.count(n)) {
+                    df2.k_verify_4x8.in[i] = axera_io(df2.npu_banks.at(n), df2.npu_bank_bytes.at(n));
+                } else {
+                    GGML_LOG_WARN("axera qwen4exp dflash2: unbound verify_4x8 input %s (canon %s); disabling verify_4x8\n",
+                                  n.c_str(), cn.c_str());
+                    ok = false;
+                    break;
+                }
+            }
+            for (AX_U32 i = 0; ok && i < df2.k_verify_4x8.info->nOutputSize; ++i) {
+                const std::string n = df2.k_verify_4x8.info->pOutputs[i].pName;
+                if      (n == "argmax_ids_out")    df2.k_verify_4x8.out[i] = axera_io(df2.v4_argmax_ids,    4 * 8 * 4);
+                else if (n == "argmax_vals_out")   df2.k_verify_4x8.out[i] = axera_io(df2.v4_argmax_vals,   4 * 8 * 4);
+                else if (n == "ctx_raw_out")       df2.k_verify_4x8.out[i] = axera_io(df2.v4_ctx_raw,       4 * 8 * 2048 * 2);
+                else if (n == "h_final_out")       df2.k_verify_4x8.out[i] = axera_io(df2.v4_h_final,       4 * 8 * 2048 * 2);
+                else if (n == "ple_norm_out")      df2.k_verify_4x8.out[i] = axera_io(df2.v4_ple_norm,      4 * 8 * 8192 * 2);
+                else if (n == "qsa_tail_rows_out") df2.k_verify_4x8.out[i] = axera_io(df2.v4_qsa_tail_rows, 4 * 8 * 10 * 4 * 128 * 2);
+                else {
+                    GGML_LOG_WARN("axera qwen4exp dflash2: unbound verify_4x8 output %s; disabling verify_4x8\n", n.c_str());
+                    ok = false;
+                }
+            }
+            df2.has_verify_4x8 = ok;
+            if (!ok) {
+                df2.k_verify_4x8.destroy();
+            } else {
+                // Pre-size per-slot CPU shadow buffers (zero runtime heap alloc, zero CMM dirty-cache hazard)
+                df2.cpu_ctx_raw.assign(8 * (size_t) hidden, 0);
+                df2.cpu_ple_norm.assign(8 * 8192, 0);
+                df2.cpu_qsa_tail_rows.assign(8 * 10 * 4 * 128, 0);
+                for (int sl = 0; sl < n_slots; ++sl) {
+                    auto & sc = slots[(size_t) sl];
+                    sc.df2_cpu_ctx_raw.assign(8 * (size_t) hidden, 0);
+                    sc.df2_cpu_ple_norm.assign(8 * 8192, 0);
+                    sc.df2_cpu_qsa_tail_rows.assign(8 * 10 * 4 * 128, 0);
+                    sc.df2_use_cpu_v8_out = false;
+                }
+                GGML_LOG_INFO("axera qwen4exp dflash2: loaded verify_4x8 (%s)\n", v4_path.c_str());
+
+                // 9c) Optional qwen4_lm_head32 (32-row NVFP4 LM Head; v4_logits allocated lazily on first non-greedy call!)
+                const std::string h32_path = find_mu("lm_head32", "qwen4_lm_head32" + vsuf);
+                if (!h32_path.empty()) {
+                    df2.k_lm_head32.load(h32_path, "df2_lm_head32");
+                    bool hok = true;
+                    for (AX_U32 i = 0; i < df2.k_lm_head32.info->nInputSize; ++i) {
+                        const std::string n = df2.k_lm_head32.info->pInputs[i].pName;
+                        if (n == "h_final_in") {
+                            df2.k_lm_head32.in[i] = axera_io(df2.v4_h_final, 32 * 2048 * 2);
+                        } else if (df2.npu_banks.count(n)) {
+                            df2.k_lm_head32.in[i] = axera_io(df2.npu_banks.at(n), df2.npu_bank_bytes.at(n));
+                        } else {
+                            hok = false;
+                            break;
+                        }
+                    }
+                    if (hok && df2.k_lm_head32.info->nOutputSize == 1) {
+                        df2.v4_h32_out_slot = 0;
+                        df2.has_lm_head32   = true;
+                        GGML_LOG_INFO("axera qwen4exp dflash2: loaded lm_head32 (%s, logits lazy)\n", h32_path.c_str());
+                    } else {
+                        df2.k_lm_head32.destroy();
+                    }
+                }
+            }
+        }
+    }
+
     reset_df2_state();
     df2.ready = true;
     init_dec_head_nvfp4(true);
-    GGML_LOG_INFO("axera qwen4exp dflash2: ready in %.2f s (mask=%d, npu_banks=%.1f MiB, cpu_sel=%.1f MiB)\n",
+    GGML_LOG_INFO("axera qwen4exp dflash2: ready in %.2f s (mask=%d, npu_banks=%.1f MiB, cpu_sel=%.1f MiB, mu4x8=%d/%d/%d)\n",
                   (ggml_time_us() - t0) / 1e6, df2.mask_token_id,
-                  df2.npu_bank_cmm->size / 1048576.0, df2.sel_buf.size() / 1048576.0);
+                  df2.npu_bank_cmm->size / 1048576.0, df2.sel_buf.size() / 1048576.0,
+                  (int) df2.has_draft_4x8, (int) df2.has_verify_4x8, (int) df2.has_lm_head32);
+}
+
+void qwen4exp::init_batch8_kernels(bool rebind_from_df2) {
+    if (n_slots <= 1 || n_slots > 8 || !layered || !qsa_paged_layout || !nvfp4_head.ready ||
+        !pool_gdn_state || !pool_gdn_conv || !pool_ple_state) {
+        return;
+    }
+    // If already loaded, just refresh lm_head_w/s/s2 (and optional df2.v8_logits) views after df2 rebind!
+    if (b8.ready) {
+        if (rebind_from_df2) {
+            if (b8.lm_w_slot  >= 0) b8.k_batch8.in[(size_t) b8.lm_w_slot]  = axera_io(nvfp4_head.lm_w,  nvfp4_head.lm_w_b);
+            if (b8.lm_s_slot  >= 0) b8.k_batch8.in[(size_t) b8.lm_s_slot]  = axera_io(nvfp4_head.lm_s,  nvfp4_head.lm_s_b);
+            if (b8.lm_s2_slot >= 0) b8.k_batch8.in[(size_t) b8.lm_s2_slot] = axera_io(nvfp4_head.lm_s2, nvfp4_head.lm_s2_b);
+            if (b8.has_head8) {
+                if (b8.h8_lm_w_slot  >= 0) b8.k_head8.in[(size_t) b8.h8_lm_w_slot]  = axera_io(nvfp4_head.lm_w,  nvfp4_head.lm_w_b);
+                if (b8.h8_lm_s_slot  >= 0) b8.k_head8.in[(size_t) b8.h8_lm_s_slot]  = axera_io(nvfp4_head.lm_s,  nvfp4_head.lm_s_b);
+                if (b8.h8_lm_s2_slot >= 0) b8.k_head8.in[(size_t) b8.h8_lm_s2_slot] = axera_io(nvfp4_head.lm_s2, nvfp4_head.lm_s2_b);
+                if (df2.ready && df2.v8_logits && b8.h8_out_slot >= 0) {
+                    b8.k_head8.out[(size_t) b8.h8_out_slot] = axera_io(df2.v8_logits, 8ULL * (size_t) vocab * sizeof(float));
+                    b8.own_logits.reset();
+                }
+            }
+        }
+        return;
+    }
+
+    auto is_reg_file = [](const std::string & p) -> bool {
+        struct stat st{};
+        return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    };
+    const char * mu_env = std::getenv("GGML_AXERA_Q4E_MU_KERNEL_DIR");
+    const std::string mu_dir = (mu_env && *mu_env) ? std::string(mu_env) : std::string();
+    const std::string base_dir = (df2.discovered && !df2.dir.empty()) ? df2.dir : man.dir;
+    auto find_k = [&](const std::string & fname) -> std::string {
+        if (!mu_dir.empty() && is_reg_file(mu_dir + "/" + fname)) {
+            return mu_dir + "/" + fname;
+        }
+        for (const std::string & d : { man.dir, base_dir }) {
+            if (!d.empty() && is_reg_file(d + "/" + fname)) {
+                return d + "/" + fname;
+            }
+        }
+        return {};
+    };
+    const std::string vsuf = "_v" + std::to_string(vocab) + ".axmodel";
+    const std::string b8_path = find_k("dec_loop40_batch8" + vsuf);
+    if (b8_path.empty()) {
+        return;
+    }
+
+    struct arena_builder {
+        size_t cur = 0;
+        size_t add(size_t bytes) {
+            const size_t off = cur;
+            cur += (bytes + AXERA_ALIGNMENT - 1) & ~(AXERA_ALIGNMENT - 1);
+            return off;
+        }
+    };
+
+    b8.k_batch8.load(b8_path, "dec_loop40_batch8");
+    {
+        arena_builder ab;
+        const size_t o_tok  = ab.add(8 * 2048 * 2);
+        const size_t o_ple  = ab.add(8 * 2048 * 2);
+        const size_t o_as   = ab.add(sizeof(int32_t));
+        const size_t o_sids = ab.add(8 * sizeof(int32_t));
+        const size_t o_sa   = ab.add(8 * sizeof(float));
+        const size_t o_pos  = ab.add(8 * sizeof(int32_t));
+        const size_t o_kvl  = ab.add(8 * sizeof(int32_t));
+        const size_t o_cloc = ab.add(8 * 2 * sizeof(int32_t));
+        const size_t o_pg   = ab.add(8 * 1024 * sizeof(int32_t));
+        const size_t o_qc   = ab.add(8 * 32 * 2);
+        const size_t o_qs   = ab.add(8 * 32 * 2);
+        const size_t o_ic   = ab.add(8 * 32 * 2);
+        const size_t o_is   = ab.add(8 * 32 * 2);
+        b8.in_arena        = axera_cmm_alloc(ab.cur);
+        b8.tok_embd        = axera_cmm_view(b8.in_arena.get(), o_tok,  8 * 2048 * 2);
+        b8.ple_embd        = axera_cmm_view(b8.in_arena.get(), o_ple,  8 * 2048 * 2);
+        b8.active_slots    = axera_cmm_view(b8.in_arena.get(), o_as,   sizeof(int32_t));
+        b8.slot_ids        = axera_cmm_view(b8.in_arena.get(), o_sids, 8 * sizeof(int32_t));
+        b8.state_active_f  = axera_cmm_view(b8.in_arena.get(), o_sa,   8 * sizeof(float));
+        b8.positions       = axera_cmm_view(b8.in_arena.get(), o_pos,  8 * sizeof(int32_t));
+        b8.kv_lengths      = axera_cmm_view(b8.in_arena.get(), o_kvl,  8 * sizeof(int32_t));
+        b8.cache_locations = axera_cmm_view(b8.in_arena.get(), o_cloc, 8 * 2 * sizeof(int32_t));
+        b8.pages           = axera_cmm_view(b8.in_arena.get(), o_pg,   8 * 1024 * sizeof(int32_t));
+        b8.q_cos           = axera_cmm_view(b8.in_arena.get(), o_qc,   8 * 32 * 2);
+        b8.q_sin           = axera_cmm_view(b8.in_arena.get(), o_qs,   8 * 32 * 2);
+        b8.index_cos       = axera_cmm_view(b8.in_arena.get(), o_ic,   8 * 32 * 2);
+        b8.index_sin       = axera_cmm_view(b8.in_arena.get(), o_is,   8 * 32 * 2);
+    }
+    {
+        arena_builder ab;
+        const size_t o_ids  = ab.add(8 * sizeof(int32_t));
+        const size_t o_vals = ab.add(8 * sizeof(float));
+        b8.out_arena   = axera_cmm_alloc(ab.cur);
+        b8.argmax_ids  = axera_cmm_view(b8.out_arena.get(), o_ids,  8 * sizeof(int32_t));
+        b8.argmax_vals = axera_cmm_view(b8.out_arena.get(), o_vals, 8 * sizeof(float));
+    }
+    b8.h_final = axera_cmm_alloc(8 * 2048 * 2);
+
+    const uint64_t gs_b = state_dec_b.at("gdn_state");
+    const uint64_t gc_b = state_dec_b.at("gdn_conv");
+    const uint64_t pl_b = state_dec_b.at("ple_state");
+    const std::map<std::string, std::pair<const axera_cmm *, uint64_t>> b8_in_map = {
+        { "tok_embd_in",     { &b8.tok_embd,        8 * 2048 * 2 } },
+        { "ple_embd",        { &b8.ple_embd,        8 * 2048 * 2 } },
+        { "active_slots",    { &b8.active_slots,    4 } },
+        { "slot_ids",        { &b8.slot_ids,        8 * 4 } },
+        { "state_active_f",  { &b8.state_active_f,  8 * 4 } },
+        { "positions",       { &b8.positions,       8 * 4 } },
+        { "kv_lengths",      { &b8.kv_lengths,      8 * 4 } },
+        { "cache_locations", { &b8.cache_locations, 8 * 2 * 4 } },
+        { "pages",           { &b8.pages,           8 * 1024 * 4 } },
+        { "q_cos",           { &b8.q_cos,           8 * 32 * 2 } },
+        { "q_sin",           { &b8.q_sin,           8 * 32 * 2 } },
+        { "index_cos",       { &b8.index_cos,       8 * 32 * 2 } },
+        { "index_sin",       { &b8.index_sin,       8 * 32 * 2 } },
+        { "gdn_state_pool",  { &pool_gdn_state,     8ULL * gs_b } },
+        { "gdn_conv_pool",   { &pool_gdn_conv,      8ULL * gc_b } },
+        { "ple_state_pool",  { &pool_ple_state,     8ULL * pl_b } },
+        { "qsa_cache",       { &state_dec.at("qsa_cache"),       10240ULL * 2 * 256 * 2 * 256 * 2 } },
+        { "qsa_index_cache", { &state_dec.at("qsa_index_cache"), 10240ULL * 64 * 128 * 2 } },
+        { "qsa_raw_tail",    { &state_dec.at("qsa_raw_tail"),    10240ULL * 4 * 128 * 2 } },
+    };
+    bool ok = true;
+    for (AX_U32 i = 0; i < b8.k_batch8.info->nInputSize; ++i) {
+        const std::string n = b8.k_batch8.info->pInputs[i].pName;
+        const std::string cn = df2_canonical_bank_name(n);
+        if (b8_in_map.count(n)) {
+            const auto & e = b8_in_map.at(n);
+            b8.k_batch8.in[i] = axera_io(*e.first, e.second);
+        } else if (n == "lm_head_w") {
+            b8.k_batch8.in[i] = axera_io(nvfp4_head.lm_w, nvfp4_head.lm_w_b);
+            b8.lm_w_slot = (int) i;
+        } else if (n == "lm_head_s") {
+            b8.k_batch8.in[i] = axera_io(nvfp4_head.lm_s, nvfp4_head.lm_s_b);
+            b8.lm_s_slot = (int) i;
+        } else if (n == "lm_head_s2") {
+            b8.k_batch8.in[i] = axera_io(nvfp4_head.lm_s2, nvfp4_head.lm_s2_b);
+            b8.lm_s2_slot = (int) i;
+        } else if (weights.count(cn)) {
+            b8.k_batch8.in[i] = axera_io(weights.at(cn), weight_bytes.at(cn));
+        } else {
+            GGML_LOG_WARN("axera qwen4exp: unbound dec_loop40_batch8 input %s (canon %s); disabling batch8\n",
+                          n.c_str(), cn.c_str());
+            ok = false;
+            break;
+        }
+    }
+    for (AX_U32 i = 0; ok && i < b8.k_batch8.info->nOutputSize; ++i) {
+        const std::string n = b8.k_batch8.info->pOutputs[i].pName;
+        if      (n == "argmax_ids_out")  b8.k_batch8.out[i] = axera_io(b8.argmax_ids,  8 * 4);
+        else if (n == "argmax_vals_out") b8.k_batch8.out[i] = axera_io(b8.argmax_vals, 8 * 4);
+        else if (n == "h_final_out")     b8.k_batch8.out[i] = axera_io(b8.h_final,     8 * 2048 * 2);
+        else {
+            GGML_LOG_WARN("axera qwen4exp: unbound dec_loop40_batch8 output %s; disabling batch8\n", n.c_str());
+            ok = false;
+        }
+    }
+    if (!ok) {
+        b8.k_batch8.destroy();
+        return;
+    }
+
+    // Optional 8-row NVFP4 LM Head for non-greedy / grammar dec_loop40_batch8
+    const std::string h8_path = find_k("qwen4_lm_head8" + vsuf);
+    if (!h8_path.empty()) {
+        b8.k_head8.load(h8_path, "batch8_lm_head8");
+        bool hok = true;
+        for (AX_U32 i = 0; i < b8.k_head8.info->nInputSize; ++i) {
+            const std::string n = b8.k_head8.info->pInputs[i].pName;
+            if (n == "h_final_in") {
+                b8.k_head8.in[i] = axera_io(b8.h_final, 8 * 2048 * 2);
+            } else if (n == "lm_head_w") {
+                b8.k_head8.in[i] = axera_io(nvfp4_head.lm_w, nvfp4_head.lm_w_b);
+                b8.h8_lm_w_slot = (int) i;
+            } else if (n == "lm_head_s") {
+                b8.k_head8.in[i] = axera_io(nvfp4_head.lm_s, nvfp4_head.lm_s_b);
+                b8.h8_lm_s_slot = (int) i;
+            } else if (n == "lm_head_s2") {
+                b8.k_head8.in[i] = axera_io(nvfp4_head.lm_s2, nvfp4_head.lm_s2_b);
+                b8.h8_lm_s2_slot = (int) i;
+            } else {
+                hok = false;
+                break;
+            }
+        }
+        if (hok && b8.k_head8.info->nOutputSize == 1) {
+            b8.h8_out_slot = 0;
+            if (df2.ready && df2.v8_logits) {
+                b8.k_head8.out[0] = axera_io(df2.v8_logits, 8ULL * (size_t) vocab * sizeof(float));
+            }
+            b8.has_head8 = true;
+        } else {
+            b8.k_head8.destroy();
+        }
+    }
+
+    b8.ready = true;
+    GGML_LOG_INFO("axera qwen4exp: multi-slot dec_loop40_batch8 enabled (%s, head8=%d)\n",
+                  b8_path.c_str(), (int) b8.has_head8);
 }
 
 void qwen4exp::reset_df2_state() {
@@ -8109,6 +8780,7 @@ void qwen4exp::reset_df2_state() {
     df2.last_v8_rows        = 0;
     df2.accept_ctx_n        = 0;
     df2.defer_commit_valid  = false;
+    df2.use_cpu_v8_out      = false;
     df2.last_anchor_id      = -1;
     df2.tok_embd_preloaded  = false;
     df2.ple_embd_preloaded  = false;
@@ -8293,20 +8965,29 @@ void qwen4exp::commit_df2_cmm(int64_t next_c0, int accept_row) {
     GGML_ASSERT(accept_row >= 0 && accept_row < 8);
     const int n_acc = accept_row + 1;
 
-    // 1) Coalesced invalidate of v8_commit_arena (v8_ple_norm + v8_qsa_tail_rows)
-    invalidate_range(df2.v8_commit_arena, df2.v8_commit_arena->vir, df2.v8_commit_arena->size);
+    // 1) Resolve PLE & QSA tail sources (CPU shadow buffer from verify_4x8 OR NPU CMM from verify8)
+    const uint16_t * ple_src  = nullptr;
+    const uint16_t * tail_src = nullptr;
+    if (df2.use_cpu_v8_out) {
+        ple_src  = df2.cpu_ple_norm.data();
+        tail_src = df2.cpu_qsa_tail_rows.data();
+    } else {
+        invalidate_range(df2.v8_commit_arena, df2.v8_commit_arena->vir, df2.v8_commit_arena->size);
+        ple_src  = (const uint16_t *) df2.v8_ple_norm->vir;
+        tail_src = (const uint16_t *) df2.v8_qsa_tail_rows->vir;
+    }
 
     // 2) Shift 9-row BF16 PLE history on CPU (144 KB)
     const axera_cmm & c_ple = state_dec.at("ple_state");
     const size_t ple_b = state_dec_b.at("ple_state");
     invalidate_range(c_ple, c_ple->vir, ple_b);
-    qwen4exp_dflash2::dflash2_commit_ple_state((uint16_t *) c_ple->vir,
-                                               (const uint16_t *) df2.v8_ple_norm->vir, n_acc);
+    qwen4exp_dflash2::dflash2_commit_ple_state((uint16_t *) c_ple->vir, ple_src, n_acc);
     flush_range(c_ple, c_ple->vir, ple_b);
 
     // 3) Commit QSA indexer 4-slot raw tail for next_c0's page (10 KB)
     const int64_t dst_page = next_c0 / PAGE;
-    if (dst_page >= 0 && dst_page < pages_dec) {
+    if (dst_page >= 0 && dst_page < pages_dec &&
+        (n_slots <= 1 || dst_page < (int64_t) cur_phys_pages.size())) {
         const int32_t phys_page = slot_phys_page(dst_page);
         constexpr size_t TAIL_ROW_B = 10ULL * 4 * 128 * sizeof(uint16_t);
         const axera_cmm & c_tail = state_dec.at("qsa_raw_tail");
@@ -8315,7 +8996,32 @@ void qwen4exp::commit_df2_cmm(int64_t next_c0, int accept_row) {
             std::memset(dst_ptr, 0, TAIL_ROW_B);
         } else {
             const size_t src_off = (size_t) accept_row * TAIL_ROW_B;
-            std::memcpy(dst_ptr, (const uint8_t *) df2.v8_qsa_tail_rows->vir + src_off, TAIL_ROW_B);
+            std::memcpy(dst_ptr, (const uint8_t *) tail_src + src_off, TAIL_ROW_B);
+        }
+        flush_range(c_tail, dst_ptr, TAIL_ROW_B);
+    }
+}
+
+void qwen4exp::commit_df2_batch_job(const df2_state::commit_batch_job & job) {
+    GGML_ASSERT(job.accept_row >= 0 && job.accept_row < 8 && job.ple_state && job.ple_src && job.tail_src);
+    const int n_acc = job.accept_row + 1;
+    if (!job.use_cpu && job.commit_arena) {
+        invalidate_range(*job.commit_arena, (*job.commit_arena)->vir, (*job.commit_arena)->size);
+    }
+    const size_t ple_b = state_dec_b.at("ple_state");
+    invalidate_range(*job.ple_state, (*job.ple_state)->vir, ple_b);
+    qwen4exp_dflash2::dflash2_commit_ple_state((uint16_t *) (*job.ple_state)->vir, job.ple_src, n_acc);
+    flush_range(*job.ple_state, (*job.ple_state)->vir, ple_b);
+
+    if (job.phys_page >= 0) {
+        constexpr size_t TAIL_ROW_B = 10ULL * 4 * 128 * sizeof(uint16_t);
+        const axera_cmm & c_tail = state_dec.at("qsa_raw_tail");
+        uint8_t * dst_ptr = (uint8_t *) c_tail->vir + (size_t) job.phys_page * TAIL_ROW_B;
+        if (job.next_c0 % PAGE == 0) {
+            std::memset(dst_ptr, 0, TAIL_ROW_B);
+        } else {
+            const size_t src_off = (size_t) job.accept_row * TAIL_ROW_B;
+            std::memcpy(dst_ptr, (const uint8_t *) job.tail_src + src_off, TAIL_ROW_B);
         }
         flush_range(c_tail, dst_ptr, TAIL_ROW_B);
     }
@@ -8324,9 +9030,23 @@ void qwen4exp::commit_df2_cmm(int64_t next_c0, int accept_row) {
 void qwen4exp::df2_start_commit_async(int64_t next_c0, int accept_row) {
     {
         std::lock_guard<std::mutex> lk(df2.commit_mu);
+        df2.commit_batch_n        = 0;
         df2.commit_job_next_c0    = next_c0;
         df2.commit_job_accept_row = accept_row;
         df2.commit_busy           = true;
+    }
+    df2.commit_cv.notify_one();
+}
+
+void qwen4exp::df2_start_commit_batch_async(const df2_state::commit_batch_job * jobs, int n) {
+    GGML_ASSERT(n > 0 && n <= 4);
+    {
+        std::lock_guard<std::mutex> lk(df2.commit_mu);
+        for (int i = 0; i < n; ++i) {
+            df2.commit_batch_jobs[(size_t) i] = jobs[i];
+        }
+        df2.commit_batch_n = n;
+        df2.commit_busy    = true;
     }
     df2.commit_cv.notify_one();
 }
@@ -8460,6 +9180,7 @@ void qwen4exp::run_df2_verify8(int64_t c0, int src_row, int n_valid, const int32
         df2.v8_in[os][(size_t) df2.v8_slot_gdn_conv].phyAddr  = c->phy;
         df2.v8_in[os][(size_t) df2.v8_slot_gdn_conv].pVirAddr = c->vir;
     }
+    df2.use_cpu_v8_out = false;
     df2.k_verify8.run_with(df2.v8_in[os], df2.v8_out[os], "qwen4exp df2_verify8");
     df2.pending_nprev = 0;
 
@@ -8587,8 +9308,10 @@ void qwen4exp::df2_notify_accept(int n_accepted_total, int32_t next_pos) {
         df2_promote_accept_to_tail();
     }
     const size_t bytes = (size_t) n_acc * (size_t) hidden * sizeof(uint16_t);
-    // v8_out_fast_arena (including v8_ctx_raw) was already invalidated right after Verify8.
-    std::memcpy(df2.accept_ctx_raw.data(), df2.v8_ctx_raw->vir, bytes);
+    // v8_out_fast_arena (including v8_ctx_raw) was already invalidated right after Verify8;
+    // when populated by verify_4x8, cpu_ctx_raw holds this slot's slice in cached RAM.
+    const uint16_t * ctx_src = df2.use_cpu_v8_out ? df2.cpu_ctx_raw.data() : (const uint16_t *) df2.v8_ctx_raw->vir;
+    std::memcpy(df2.accept_ctx_raw.data(), ctx_src, bytes);
     for (int i = 0; i < n_acc; ++i) {
         df2.accept_ctx_pos[(size_t) i] = df2.last_v8_pos[(size_t) i];
     }
@@ -8933,6 +9656,10 @@ void qwen4exp::switch_slot(int sid) {
         std::swap(df2.defer_commit_accept_row, s.df2_defer_commit_accept_row);
         std::swap(df2.defer_commit_round_c0,   s.df2_defer_commit_round_c0);
         std::swap(df2.defer_commit_next_pos,   s.df2_defer_commit_next_pos);
+        std::swap(df2.use_cpu_v8_out,          s.df2_use_cpu_v8_out);
+        std::swap(df2.cpu_ctx_raw,             s.df2_cpu_ctx_raw);
+        std::swap(df2.cpu_ple_norm,            s.df2_cpu_ple_norm);
+        std::swap(df2.cpu_qsa_tail_rows,       s.df2_cpu_qsa_tail_rows);
     };
     swap_meta(slots[(size_t) active_slot]);
     swap_meta(slots[(size_t) sid]);
@@ -8998,19 +9725,814 @@ void qwen4exp::df2_set_prefill_rem_seq(int32_t seq_id, int64_t rem_after) {
     }
 }
 
+static bool q4e_batch_kernels_enabled() {
+    const char * e = std::getenv("GGML_AXERA_Q4E_BATCH_KERNELS");
+    return !e || !*e || std::atoi(e) != 0;
+}
+
 int qwen4exp::run_df2_draft_direct_batch(int n_reqs, const int32_t * seq_ids, const int32_t * anchor_ids,
                                          const int32_t * anchor_pos, const int * n_max, float p_min,
                                          int32_t * out_ids, int * out_got) {
     if (n_reqs <= 0 || !seq_ids || !anchor_ids || !anchor_pos || !n_max || !out_ids || !out_got) {
         return -1;
     }
-    for (int r = 0; r < n_reqs; ++r) {
-        if (n_slots > 1) {
-            switch_slot(std::clamp<int>(seq_ids[r], 0, n_slots - 1));
+    if (!df2.active || !inited || !tok_data) {
+        return -1;
+    }
+    if (!df2.ready) {
+        ensure_df2_ready();
+        if (!df2.ready) {
+            return -1;
         }
-        out_got[r] = run_df2_draft_direct(anchor_ids[r], anchor_pos[r], n_max[r], p_min, out_ids + (size_t) r * 7);
+    }
+    if (n_slots <= 1 || !df2.has_draft_4x8 || !q4e_batch_kernels_enabled() || n_reqs < 2) {
+        for (int r = 0; r < n_reqs; ++r) {
+            if (n_slots > 1) {
+                switch_slot(std::clamp<int>(seq_ids[r], 0, n_slots - 1));
+            }
+            out_got[r] = run_df2_draft_direct(anchor_ids[r], anchor_pos[r], n_max[r], p_min, out_ids + (size_t) r * 7);
+        }
+        return n_reqs;
+    }
+
+    const bool overlap_on = [] {
+        const char * e = std::getenv("GGML_AXERA_DFLASH_OVERLAP");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+
+    for (int i = 0; i < n_reqs; ) {
+        // Pack up to 4 distinct-slot requests with want > 0 into one draft_4x8 launch
+        int chunk_idx[4];
+        int chunk_sid[4];
+        int chunk_want[4];
+        uint32_t used_mask = 0;
+        int S = 0;
+        while (i < n_reqs && S < 4) {
+            const int want = std::min(std::max(0, n_max[i]), qwen4exp_dflash2::DF2_DRAFT_MAX);
+            if (want == 0) {
+                out_got[i] = 0;
+                ++i;
+                continue;
+            }
+            const int sid = std::clamp<int>(seq_ids[i], 0, n_slots - 1);
+            if (used_mask & (1u << sid)) {
+                break;
+            }
+            used_mask |= (1u << sid);
+            chunk_idx[S]  = i;
+            chunk_sid[S]  = sid;
+            chunk_want[S] = want;
+            ++S;
+            ++i;
+        }
+        if (S == 0) {
+            continue;
+        }
+        if (S == 1) {
+            const int r = chunk_idx[0];
+            switch_slot(chunk_sid[0]);
+            out_got[r] = run_df2_draft_direct(anchor_ids[r], anchor_pos[r], chunk_want[0], p_min, out_ids + (size_t) r * 7);
+            continue;
+        }
+
+        // Batched S=2..4 path using qwen4_dflash2_draft_4x8
+        int32_t safe_anchors[4] = {};
+        int     saved_n_ctx[4]  = {};
+        int32_t saved_csl[4][8] = {};
+        bool    do_ov[4]        = {};
+        int64_t ov_next_c0[4]   = {};
+        int     ov_acc_row[4]   = {};
+        int64_t ov_round_c0[4]  = {};
+        int32_t ov_phys_page[4] = { -1, -1, -1, -1 };
+
+        int32_t  * sids_dst = (int32_t *)  df2.d4_slot_ids->vir;
+        int32_t  * kvt_dst  = (int32_t *)  df2.d4_kv_tiles_active->vir;
+        uint16_t * n_dst    = (uint16_t *) df2.d4_noise_embd->vir;
+        uint16_t * c_dst    = (uint16_t *) df2.d4_ctx_raw->vir;
+        int32_t  * c_sl_dst = (int32_t *)  df2.d4_ctx_slots->vir;
+        int32_t  * c_p_dst  = (int32_t *)  df2.d4_ctx_pos->vir;
+        int32_t  * n_p_dst  = (int32_t *)  df2.d4_noise_pos->vir;
+        int32_t  * kvp_dst  = (int32_t *)  df2.d4_kv_pos->vir;
+        uint16_t * ccos_dst = (uint16_t *) df2.d4_ctx_cos->vir;
+        uint16_t * csin_dst = (uint16_t *) df2.d4_ctx_sin->vir;
+        uint16_t * ncos_dst = (uint16_t *) df2.d4_noise_cos->vir;
+        uint16_t * nsin_dst = (uint16_t *) df2.d4_noise_sin->vir;
+
+        for (int s = 0; s < S; ++s) {
+            const int r   = chunk_idx[s];
+            const int sid = chunk_sid[s];
+            const int32_t apos = anchor_pos[r];
+            switch_slot(sid);
+            df2_trim_from(apos);
+            flush_df2_tail_ctx();
+
+            sids_dst[s] = sid;
+            const int32_t safe_anchor = (anchor_ids[r] >= 0 && anchor_ids[r] < tok_table->ne[1]) ? anchor_ids[r] : 0;
+            safe_anchors[s] = safe_anchor;
+            // Only overwrite row 0 of noise_embd[s]; rows 1..7 hold permanent mask_embd_bf16!
+            q8_row(tok_data + (size_t) safe_anchor * tok_row_bytes, hidden,
+                   (ggml_bf16_t *) (n_dst + (size_t) s * 8 * (size_t) hidden));
+            df2.last_anchor_id = safe_anchor;
+
+            const int n_ctx = std::min(df2.accept_ctx_n, 8);
+            saved_n_ctx[s] = n_ctx;
+            uint16_t * cs_raw = c_dst + (size_t) s * 8 * (size_t) hidden;
+            int32_t  * cs_sl  = c_sl_dst + (size_t) s * 8;
+            int32_t  * cs_pos = c_p_dst  + (size_t) s * 8;
+            int32_t  ctx_rope_pos[8];
+            if (n_ctx > 0) {
+                std::memcpy(cs_raw, df2.accept_ctx_raw.data(), (size_t) n_ctx * (size_t) hidden * sizeof(uint16_t));
+            }
+            if (n_ctx < 8) {
+                std::memset(cs_raw + (size_t) n_ctx * (size_t) hidden, 0,
+                            (size_t) (8 - n_ctx) * (size_t) hidden * sizeof(uint16_t));
+            }
+            for (int k = 0; k < 8; ++k) {
+                if (k < n_ctx && df2.accept_ctx_pos[(size_t) k] >= 0) {
+                    const int32_t p  = df2.accept_ctx_pos[(size_t) k];
+                    const int32_t sl = qwen4exp_dflash2::dflash2_kv_ring::slot_of(p);
+                    cs_sl[k]         = sl;
+                    saved_csl[s][k]  = sl;
+                    cs_pos[k]        = p;
+                    ctx_rope_pos[k]  = p;
+                    df2.kv_ring.pos[(size_t) sl] = -1;
+                } else {
+                    cs_sl[k]         = qwen4exp_dflash2::DF2_KV_SLOTS;
+                    saved_csl[s][k]  = qwen4exp_dflash2::DF2_KV_SLOTS;
+                    cs_pos[k]        = -1;
+                    ctx_rope_pos[k]  = 0;
+                }
+            }
+
+            int32_t * ns_pos = n_p_dst + (size_t) s * 8;
+            for (int k = 0; k < 8; ++k) {
+                ns_pos[k] = apos + k;
+            }
+            std::memcpy(kvp_dst + (size_t) s * qwen4exp_dflash2::DF2_KV_SLOTS,
+                        df2.kv_ring.pos.data(),
+                        qwen4exp_dflash2::DF2_KV_SLOTS * sizeof(int32_t));
+            kvt_dst[s] = df2.kv_ring.active_tiles();
+
+            qwen4exp_dflash2::dflash2_fill_rope_128(ctx_rope_pos, 8, df2.rope_theta,
+                                                    ccos_dst + (size_t) s * 8 * 128,
+                                                    csin_dst + (size_t) s * 8 * 128);
+            qwen4exp_dflash2::dflash2_fill_rope_128(ns_pos, 8, df2.rope_theta,
+                                                    ncos_dst + (size_t) s * 8 * 128,
+                                                    nsin_dst + (size_t) s * 8 * 128);
+
+            const bool ov = overlap_on && df2.commit_started && df2.defer_commit_valid &&
+                ver_pending && ver_df2_mode &&
+                df2.defer_commit_round_c0 == ver_c0 &&
+                df2.defer_commit_next_c0 == ver_c0 + df2.defer_commit_accept_row + 1 &&
+                df2.defer_commit_next_pos == apos;
+            if (ov) {
+                do_ov[s]       = true;
+                ov_next_c0[s]  = df2.defer_commit_next_c0;
+                ov_acc_row[s]  = df2.defer_commit_accept_row;
+                ov_round_c0[s] = df2.defer_commit_round_c0;
+                const int64_t dst_page = ov_next_c0[s] / PAGE;
+                const bool page_mapped = dst_page >= 0 && dst_page < pages_dec &&
+                    (n_slots <= 1 || dst_page < (int64_t) cur_phys_pages.size());
+                ov_phys_page[s] = page_mapped ? slot_phys_page(dst_page) : -1;
+            }
+        }
+        // Safely populate inactive lanes S..3
+        for (int s = S; s < 4; ++s) {
+            sids_dst[s] = chunk_sid[0];
+            kvt_dst[s]  = 0;
+            for (int k = 0; k < 8; ++k) {
+                c_sl_dst[(size_t) s * 8 + (size_t) k] = qwen4exp_dflash2::DF2_KV_SLOTS;
+                c_p_dst[(size_t) s * 8 + (size_t) k]  = -1;
+                n_p_dst[(size_t) s * 8 + (size_t) k]  = 0;
+            }
+        }
+        *(int32_t *) df2.d4_active_slots->vir = S;
+        flush_range(df2.d4_in_arena, df2.d4_in_arena->vir, df2.d4_in_arena->size);
+
+        // Capture stable pointers AFTER the slot-prep loop so no switch_slot mutates vectors during NPU run!
+        df2_state::commit_batch_job jobs[4];
+        int n_ov = 0;
+        for (int s = 0; s < S; ++s) {
+            if (!do_ov[s]) {
+                continue;
+            }
+            const int sid = chunk_sid[s];
+            const bool is_act = (sid == active_slot);
+            const bool ucpu   = is_act ? df2.use_cpu_v8_out : slots[(size_t) sid].df2_use_cpu_v8_out;
+            auto & j = jobs[n_ov++];
+            j.sid          = sid;
+            j.next_c0      = ov_next_c0[s];
+            j.accept_row   = ov_acc_row[s];
+            j.phys_page    = ov_phys_page[s];
+            j.use_cpu      = ucpu;
+            j.ple_state    = &slots[(size_t) sid].ple_state;
+            j.commit_arena = &slots[(size_t) sid].df2_v8_commit_arena;
+            j.ple_src      = ucpu
+                ? (is_act ? df2.cpu_ple_norm.data() : slots[(size_t) sid].df2_cpu_ple_norm.data())
+                : (const uint16_t *) slots[(size_t) sid].df2_v8_ple_norm->vir;
+            j.tail_src     = ucpu
+                ? (is_act ? df2.cpu_qsa_tail_rows.data() : slots[(size_t) sid].df2_cpu_qsa_tail_rows.data())
+                : (const uint16_t *) slots[(size_t) sid].df2_v8_qsa_tail_rows->vir;
+        }
+        if (n_ov > 0) {
+            df2_start_commit_batch_async(jobs, n_ov);
+        }
+
+        df2.k_draft_4x8.run("qwen4exp df2_draft_4x8");
+
+        if (n_ov > 0) {
+            df2_wait_commit_async();
+        }
+
+        invalidate_range(df2.d4_out_arena, df2.d4_out_arena->vir, df2.d4_out_arena->size);
+        const float   * t16v = (const float *)   df2.d4_top16_vals->vir;
+        const int32_t * t16i = (const int32_t *) df2.d4_top16_ids->vir;
+        const float   * selh = (const float *)   df2.d4_sel_hidden->vir;
+
+        axera_timer tsel("qwen4exp df2_selector_4x8");
+        for (int s = 0; s < S; ++s) {
+            const int r   = chunk_idx[s];
+            const int sid = chunk_sid[s];
+            switch_slot(sid);
+            if (do_ov[s]) {
+                df2.pending_nprev   = ov_acc_row[s] + 1;
+                df2.pending_prev_c0 = ov_round_c0[s];
+                df2.prev_slot       = df2.out_slot;
+                df2.out_slot        = 1 - df2.out_slot;
+                tok_hist.resize((size_t) ov_next_c0[s]);
+                pos_hist.resize((size_t) ov_next_c0[s] * 4);
+                cell           = ov_next_c0[s];
+                ver_pending    = false;
+                ver_fused_mode = false;
+                ver_df2_mode   = false;
+                ver_c0         = -1;
+                ver_pos0       = -1;
+                ver_rows       = 0;
+                df2.defer_commit_valid = false;
+            }
+            for (int k = 0; k < saved_n_ctx[s]; ++k) {
+                if (df2.accept_ctx_pos[(size_t) k] >= 0) {
+                    df2.kv_ring.record(saved_csl[s][k], df2.accept_ctx_pos[(size_t) k]);
+                }
+            }
+            df2.accept_ctx_n = 0;
+
+            out_got[r] = qwen4exp_dflash2::dflash2_selector_walk(
+                safe_anchors[s], vocab, chunk_want[s],
+                t16v + (size_t) s * 7 * 16,
+                t16i + (size_t) s * 7 * 16,
+                selh + (size_t) s * 7 * 256,
+                df2.pred_codebook,
+                df2.succ_codebook,
+                out_ids + (size_t) r * 7,
+                p_min);
+        }
     }
     return n_reqs;
+}
+
+ggml_status qwen4exp::run_df2_verify_4x8_chunk(
+    const slot_run * chunk, int S, const int32_t * text_tokens,
+    const int32_t * pos, const int32_t * p4, bool mr,
+    ggml_tensor * logits, const int * graph_to_out,
+    multi_argmax_sink * argmax_sink) {
+    GGML_ASSERT(df2.ready && df2.has_verify_4x8 && S >= 2 && S <= 4);
+
+    int64_t slot_c0[4]    = {};
+    bool    slot_mrope[4] = {};
+
+    ggml_bf16_t * tok_base  = (ggml_bf16_t *) df2.v4_tok_embd->vir;
+    ggml_bf16_t * ple_base  = (ggml_bf16_t *) df2.v4_ple_embd->vir;
+    int32_t     * sids_dst  = (int32_t *)     df2.v4_slot_ids->vir;
+    int32_t     * nprev_dst = (int32_t *)     df2.v4_nprev_i->vir;
+    float       * sa_dst    = (float *)       df2.v4_state_active_f->vir;
+    int32_t     * vr_dst    = (int32_t *)     df2.v4_verify_rows->vir;
+    int32_t     * pdel_dst  = (int32_t *)     df2.v4_prev_delta_idx->vir;
+    int32_t     * odel_dst  = (int32_t *)     df2.v4_out_delta_idx->vir;
+    int32_t     * pos_dst   = (int32_t *)     df2.v4_positions->vir;
+    int32_t     * kvl_dst   = (int32_t *)     df2.v4_kv_lengths->vir;
+    int32_t     * cloc_dst  = (int32_t *)     df2.v4_cache_locations->vir;
+    int32_t     * pg_dst    = (int32_t *)     df2.v4_pages->vir;
+    ggml_bf16_t * qc_dst    = (ggml_bf16_t *) df2.v4_q_cos->vir;
+    ggml_bf16_t * qs_dst    = (ggml_bf16_t *) df2.v4_q_sin->vir;
+    ggml_bf16_t * ic_dst    = (ggml_bf16_t *) df2.v4_index_cos->vir;
+    ggml_bf16_t * is_dst    = (ggml_bf16_t *) df2.v4_index_sin->vir;
+    int32_t     * cbb_dst   = (int32_t *)     df2.v4_cos_block_base->vir;
+
+    // 1) Prepare all S slots in-place
+    for (int s = 0; s < S; ++s) {
+        const slot_run & rn = chunk[s];
+        const int sid = rn.slot;
+        const int len = rn.len;
+        const int32_t * rtoks = text_tokens + rn.r0;
+        const int32_t * rpos  = pos + rn.r0;
+        const int32_t * rp4   = p4 + (size_t) rn.r0 * 4;
+
+        switch_slot(sid);
+        int64_t last_max_pos = -1;
+        if (cell > 0 && pos_hist.size() >= (size_t) cell * 4) {
+            const size_t base = (size_t) (cell - 1) * 4;
+            last_max_pos = std::max({ (int64_t) pos_hist[base], (int64_t) pos_hist[base + 1], (int64_t) pos_hist[base + 2] });
+        }
+        const auto route = qwen4exp_mtp::resolve_batch_route(
+            mr, false, false, (int64_t) rpos[0], cell, last_max_pos,
+            ver_pending, ver_c0, ver_pos0, ver_rows);
+        if (route.invalid || route.c0 <= 0) {
+            last_seq_status = (int) SEQ_MISS;
+            return GGML_STATUS_FAILED;
+        }
+        const int64_t c0   = route.c0;
+        const bool mrope   = route.mrope;
+        slot_c0[s]    = c0;
+        slot_mrope[s] = mrope;
+
+        if (ver_pending) {
+            verify_rewind(c0);
+        }
+        if ((int64_t) tok_hist.size() != c0 || cell != c0) {
+            last_seq_status = (int) SEQ_MISS;
+            return GGML_STATUS_FAILED;
+        }
+        if (!ensure_slot_pages(c0 + len)) {
+            last_seq_status = (int) SEQ_MISS;
+            return GGML_STATUS_FAILED;
+        }
+        last_was_mrope = mrope;
+        pos_hist.insert(pos_hist.end(), rp4, rp4 + (size_t) len * 4);
+
+        const int32_t first_lpos = mrope ? rp4[0] : rpos[0];
+        df2_trim_from(first_lpos);
+        if (len == 1) {
+            df2_promote_accept_to_tail();
+        }
+        df2.defer_commit_valid = false;
+        if (state_owner == state_side::prefill) {
+            copy_prefill_to_decode(true);
+        }
+        state_owner = state_side::decode;
+
+        // Direct Q8_0 -> BF16 token & PLE embedding gather into v4_in_arena
+        ggml_bf16_t * td = tok_base + (size_t) s * 8 * (size_t) hidden;
+        for (int r = 0; r < len; ++r) {
+            const int64_t id = rtoks[r];
+            if (id < 0 || id >= tok_table->ne[1]) {
+                GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+            }
+            q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, td + (size_t) r * (size_t) hidden);
+        }
+        if (len < 8) {
+            std::memset(td + (size_t) len * (size_t) hidden, 0, (size_t) (8 - len) * (size_t) hidden * sizeof(ggml_bf16_t));
+        }
+        ggml_bf16_t * pd = ple_base + (size_t) s * 8 * (size_t) hidden;
+        gather_ngram(rtoks, len, c0, true, false, nullptr, 0, -1, 0, pd);
+        if (len < 8) {
+            std::memset(pd + (size_t) len * (size_t) hidden, 0, (size_t) (8 - len) * (size_t) hidden * sizeof(ggml_bf16_t));
+        }
+
+        const int32_t nprev_val = df2.pending_nprev;
+        const float   sa_val    = ((nprev_val > 0 ? df2.pending_prev_c0 : c0) > 0) ? 1.0f : 0.0f;
+        const int32_t cbb       = (int32_t) std::max<int64_t>(c0 / index_compress - 1, 0);
+
+        sids_dst[s]          = sid;
+        nprev_dst[s]         = nprev_val;
+        sa_dst[s]            = sa_val;
+        vr_dst[s]            = len;
+        pdel_dst[s]          = sid * 2 + df2.prev_slot;
+        odel_dst[s]          = sid * 2 + df2.out_slot;
+        kvl_dst[s]           = (int32_t) (c0 + len);
+        cloc_dst[s * 2 + 0]  = (int32_t) (c0 / PAGE);
+        cloc_dst[s * 2 + 1]  = (int32_t) (c0 % PAGE);
+        cbb_dst[s]           = cbb;
+
+        int32_t * ps = pos_dst + (size_t) s * 8;
+        for (int r = 0; r < 8; ++r) {
+            ps[r] = (int32_t) (c0 + r);
+        }
+        int32_t * pgs = pg_dst + (size_t) s * 1024;
+        const int32_t fb_page = cur_phys_pages.empty() ? 0 : cur_phys_pages.back();
+        const int n_pp = (int) cur_phys_pages.size();
+        for (int p = 0; p < 1024; ++p) {
+            pgs[p] = (p < n_pp) ? cur_phys_pages[(size_t) p] : fb_page;
+        }
+
+        ggml_bf16_t * qc = qc_dst + (size_t) s * 8 * (size_t) rotary;
+        ggml_bf16_t * qs = qs_dst + (size_t) s * 8 * (size_t) rotary;
+        for (int r = 0; r < 8; ++r) {
+            const int rr = std::min(r, len - 1);
+            for (int j = 0; j < rotary; ++j) {
+                const int64_t a = mrope ? (int64_t) rp4[(size_t) rr * 4 + (size_t) (j % 3)] : (c0 + rr);
+                const int64_t ac = std::min(std::max<int64_t>(a, 0), context - 1);
+                qc[(size_t) r * (size_t) rotary + (size_t) j] = ggml_fp32_to_bf16(rope_cos[(size_t) ac * (size_t) rotary + (size_t) j]);
+                qs[(size_t) r * (size_t) rotary + (size_t) j] = ggml_fp32_to_bf16(rope_sin[(size_t) ac * (size_t) rotary + (size_t) j]);
+            }
+        }
+        ggml_bf16_t * ic = ic_dst + (size_t) s * 4 * (size_t) rotary;
+        ggml_bf16_t * is = is_dst + (size_t) s * 4 * (size_t) rotary;
+        for (int r = 0; r < 4; ++r) {
+            const int64_t a = std::min<int64_t>((int64_t) index_compress * ((int64_t) cbb + r), context - 1);
+            for (int j = 0; j < rotary; ++j) {
+                const int64_t pa = mrope ? (int64_t) pos_at(a, j % 3, rp4, c0, len) : a;
+                const int64_t ac = std::min(std::max<int64_t>(pa, 0), context - 1);
+                ic[(size_t) r * (size_t) rotary + (size_t) j] = ggml_fp32_to_bf16(rope_cos[(size_t) ac * (size_t) rotary + (size_t) j]);
+                is[(size_t) r * (size_t) rotary + (size_t) j] = ggml_fp32_to_bf16(rope_sin[(size_t) ac * (size_t) rotary + (size_t) j]);
+            }
+        }
+    }
+
+    // 2) Safely populate inactive lanes S..3
+    for (int s = S; s < 4; ++s) {
+        const int sid0 = chunk[0].slot;
+        sids_dst[s]         = sid0;
+        nprev_dst[s]        = 0;
+        sa_dst[s]           = 0.0f;
+        vr_dst[s]           = 1;
+        pdel_dst[s]         = sid0 * 2 + 0;
+        odel_dst[s]         = sid0 * 2 + 1;
+        kvl_dst[s]          = 1;
+        cloc_dst[s * 2 + 0] = 0;
+        cloc_dst[s * 2 + 1] = 0;
+        cbb_dst[s]          = 0;
+        for (int r = 0; r < 8; ++r) {
+            pos_dst[(size_t) s * 8 + (size_t) r] = r;
+        }
+        std::memcpy(pg_dst + (size_t) s * 1024, pg_dst, 1024 * sizeof(int32_t));
+        std::memset(tok_base + (size_t) s * 8 * (size_t) hidden, 0, 8 * (size_t) hidden * sizeof(ggml_bf16_t));
+        std::memset(ple_base + (size_t) s * 8 * (size_t) hidden, 0, 8 * (size_t) hidden * sizeof(ggml_bf16_t));
+    }
+    *(int32_t *) df2.v4_active_slots->vir = S;
+    flush_range(df2.v4_in_arena, df2.v4_in_arena->vir, df2.v4_in_arena->size);
+
+    // 3) Run fused 40L 4x8 Verify!
+    df2.k_verify_4x8.run("qwen4exp df2_verify_4x8");
+
+    // 4) Coalesced invalidate of outputs
+    invalidate_range(df2.v4_out_fast_arena, df2.v4_out_fast_arena->vir, df2.v4_out_fast_arena->size);
+    invalidate_range(df2.v4_commit_arena,   df2.v4_commit_arena->vir,   df2.v4_commit_arena->size);
+
+    // 5) Publish outputs (0.00 ms greedy argmax sink OR 1.77 ms lm_head32 OR lm_head8 fallback)
+    if (graph_to_out && logits) {
+        int src_rows[32];
+        int dst_rows[32];
+        int pub_n = 0;
+        for (int s = 0; s < S; ++s) {
+            const slot_run & rn = chunk[s];
+            for (int r = 0; r < rn.len; ++r) {
+                const int dr = graph_to_out[rn.r0 + r];
+                if (dr >= 0) {
+                    src_rows[pub_n] = s * 8 + r;
+                    dst_rows[pub_n] = dr;
+                    ++pub_n;
+                }
+            }
+        }
+        if (pub_n > 0) {
+            bool fast_published = false;
+            if (axera::argmax_wanted() && argmax_sink && argmax_sink->active && argmax_sink->all_ok) {
+                const int32_t * raw_ids  = (const int32_t *) df2.v4_argmax_ids->vir;
+                const float   * raw_vals = (const float *)   df2.v4_argmax_vals->vir;
+                int32_t pids[32];
+                float   pvals[32];
+                for (int i = 0; i < pub_n; ++i) {
+                    pids[i]  = raw_ids[src_rows[i]];
+                    pvals[i] = raw_vals[src_rows[i]];
+                }
+                if (axera::argmax_can_publish(pids, pub_n)) {
+                    for (int i = 0; i < pub_n; ++i) {
+                        const int dr = dst_rows[i];
+                        argmax_sink->pids[(size_t) dr]  = pids[i];
+                        argmax_sink->pvals[(size_t) dr] = pvals[i];
+                        ++argmax_sink->filled;
+                        float * d = (float *) ((char *) logits->data + (size_t) dr * logits->nb[1]);
+                        if (pids[i] >= 0 && pids[i] < vocab) {
+                            d[pids[i]] = pvals[i];
+                        }
+                    }
+                    fast_published = true;
+                } else {
+                    argmax_sink->all_ok = false;
+                }
+            }
+            if (!fast_published) {
+                if (argmax_sink) {
+                    argmax_sink->all_ok = false;
+                }
+                bool used_h32 = false;
+                if (df2.has_lm_head32 && df2.v4_h32_out_slot >= 0) {
+                    if (!df2.v4_logits) {
+                        const size_t need = 32ULL * (size_t) vocab * sizeof(float);
+                        size_t cmm_free = 0, cmm_total = 0;
+                        axera_cmm_memory(&cmm_free, &cmm_total);
+                        if (cmm_free == 0 || cmm_free >= need + (16ULL << 20)) {
+                            df2.v4_logits = axera_cmm_alloc_raw(need);
+                            df2.k_lm_head32.out[(size_t) df2.v4_h32_out_slot] = axera_io(df2.v4_logits, need);
+                            GGML_LOG_INFO("axera qwen4exp dflash2: lazy-allocated v4_logits (%.1f MiB)\n",
+                                          need / 1048576.0);
+                        }
+                    }
+                    if (df2.v4_logits) {
+                        df2.k_lm_head32.run("qwen4exp df2_lm_head32");
+                        publish_many(df2.v4_logits, src_rows, dst_rows, pub_n, logits, slot_c0[0]);
+                        used_h32 = true;
+                    }
+                }
+                if (!used_h32) {
+                    // CMM-safe fallback using existing 8-row lm_head8 + v8_logits per active slot
+                    constexpr size_t SLICE_H_B = 8ULL * 2048 * 2;
+                    invalidate_range(df2.v4_h_final, df2.v4_h_final->vir, (size_t) S * SLICE_H_B);
+                    for (int s = 0; s < S; ++s) {
+                        const slot_run & rn = chunk[s];
+                        int s_src[8], s_dst[8], s_n = 0;
+                        for (int r = 0; r < rn.len; ++r) {
+                            const int dr = graph_to_out[rn.r0 + r];
+                            if (dr >= 0) {
+                                s_src[s_n] = r;
+                                s_dst[s_n] = dr;
+                                ++s_n;
+                            }
+                        }
+                        if (s_n == 0) continue;
+                        std::memcpy(df2.v8_h_final->vir, (const uint8_t *) df2.v4_h_final->vir + (size_t) s * SLICE_H_B, SLICE_H_B);
+                        flush_range(df2.v8_h_final, df2.v8_h_final->vir, SLICE_H_B);
+                        df2.k_lm_head8.run("qwen4exp df2_lm_head8");
+                        publish_many(df2.v8_logits, s_src, s_dst, s_n, logits, slot_c0[s]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 6) Copy per-slot outputs into cached CPU shadow buffers & update slot state
+    const uint16_t * ctx_base  = (const uint16_t *) df2.v4_ctx_raw->vir;
+    const uint16_t * ple_out   = (const uint16_t *) df2.v4_ple_norm->vir;
+    const uint16_t * tail_out  = (const uint16_t *) df2.v4_qsa_tail_rows->vir;
+    for (int s = 0; s < S; ++s) {
+        const slot_run & rn = chunk[s];
+        const int sid = rn.slot;
+        const int len = rn.len;
+        const int64_t c0 = slot_c0[s];
+        const bool mrope = slot_mrope[s];
+        const int32_t * rtoks = text_tokens + rn.r0;
+        const int32_t * rpos  = pos + rn.r0;
+        const int32_t * rp4   = p4 + (size_t) rn.r0 * 4;
+
+        switch_slot(sid);
+        df2.pending_nprev = 0;
+        df2.last_v8_rows  = len;
+        for (int r = 0; r < len; ++r) {
+            df2.last_v8_pos[(size_t) r] = mrope ? rp4[(size_t) r * 4] : rpos[r];
+        }
+
+        if (df2.cpu_ctx_raw.size() < 8 * (size_t) hidden) {
+            df2.cpu_ctx_raw.resize(8 * (size_t) hidden);
+            df2.cpu_ple_norm.resize(8 * 8192);
+            df2.cpu_qsa_tail_rows.resize(8 * 10 * 4 * 128);
+        }
+        std::memcpy(df2.cpu_ctx_raw.data(),
+                    ctx_base + (size_t) s * 8 * (size_t) hidden,
+                    (size_t) len * (size_t) hidden * sizeof(uint16_t));
+        std::memcpy(df2.cpu_ple_norm.data(),
+                    ple_out + (size_t) s * 8 * 8192,
+                    (size_t) len * 8192 * sizeof(uint16_t));
+        std::memcpy(df2.cpu_qsa_tail_rows.data(),
+                    tail_out + (size_t) s * 8 * 10 * 4 * 128,
+                    (size_t) len * 10 * 4 * 128 * sizeof(uint16_t));
+        df2.use_cpu_v8_out = true;
+
+        if (len >= 2) {
+            ver_c0         = c0;
+            ver_pos0       = mrope ? (int64_t) rp4[0] : (int64_t) rpos[0];
+            ver_rows       = len;
+            ver_pending    = true;
+            ver_fused_mode = false;
+            ver_df2_mode   = true;
+        } else {
+            commit_df2_row(c0 + 1, 0, c0);
+            if (!warmup_active()) {
+                const size_t old_n = df2.tail_ctx_pos.size();
+                df2.tail_ctx_pos.resize(old_n + 1);
+                df2.tail_ctx_raw.resize((old_n + 1) * (size_t) hidden);
+                df2.tail_ctx_pos[old_n] = df2.last_v8_pos[0];
+                std::memcpy(df2.tail_ctx_raw.data() + old_n * (size_t) hidden,
+                            df2.cpu_ctx_raw.data(), (size_t) hidden * sizeof(uint16_t));
+                if (df2.tail_ctx_pos.size() >= PREFILL_ROWS) {
+                    flush_df2_tail_ctx();
+                }
+            }
+        }
+
+        cell = c0 + len;
+        tok_hist.insert(tok_hist.end(), rtoks, rtoks + len);
+        if ((int64_t) tok_hist.size() != cell) {
+            GGML_ABORT("axera qwen4exp: verify_4x8 history %zu != cell %lld (slot=%d)\n",
+                       tok_hist.size(), (long long) cell, sid);
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+ggml_status qwen4exp::run_batch8_decode_chunk(
+    const slot_run * chunk, int B, const int32_t * text_tokens,
+    const int32_t * pos, const int32_t * p4, bool mr,
+    ggml_tensor * logits, const int * graph_to_out,
+    multi_argmax_sink * argmax_sink) {
+    GGML_ASSERT(b8.ready && B >= 2 && B <= 8);
+
+    int64_t slot_c0[8] = {};
+    ggml_bf16_t * tok_base  = (ggml_bf16_t *) b8.tok_embd->vir;
+    ggml_bf16_t * ple_base  = (ggml_bf16_t *) b8.ple_embd->vir;
+    int32_t     * sids_dst  = (int32_t *)     b8.slot_ids->vir;
+    float       * sa_dst    = (float *)       b8.state_active_f->vir;
+    int32_t     * pos_dst   = (int32_t *)     b8.positions->vir;
+    int32_t     * kvl_dst   = (int32_t *)     b8.kv_lengths->vir;
+    int32_t     * cloc_dst  = (int32_t *)     b8.cache_locations->vir;
+    int32_t     * pg_dst    = (int32_t *)     b8.pages->vir;
+    ggml_bf16_t * qc_dst    = (ggml_bf16_t *) b8.q_cos->vir;
+    ggml_bf16_t * qs_dst    = (ggml_bf16_t *) b8.q_sin->vir;
+    ggml_bf16_t * ic_dst    = (ggml_bf16_t *) b8.index_cos->vir;
+    ggml_bf16_t * is_dst    = (ggml_bf16_t *) b8.index_sin->vir;
+
+    for (int b = 0; b < B; ++b) {
+        const slot_run & rn = chunk[b];
+        GGML_ASSERT(rn.len == 1);
+        const int sid = rn.slot;
+        const int32_t * rtoks = text_tokens + rn.r0;
+        const int32_t * rpos  = pos + rn.r0;
+        const int32_t * rp4   = p4 + (size_t) rn.r0 * 4;
+
+        switch_slot(sid);
+        int64_t last_max_pos = -1;
+        if (cell > 0 && pos_hist.size() >= (size_t) cell * 4) {
+            const size_t base = (size_t) (cell - 1) * 4;
+            last_max_pos = std::max({ (int64_t) pos_hist[base], (int64_t) pos_hist[base + 1], (int64_t) pos_hist[base + 2] });
+        }
+        const auto route = qwen4exp_mtp::resolve_batch_route(
+            mr, false, false, (int64_t) rpos[0], cell, last_max_pos,
+            ver_pending, ver_c0, ver_pos0, ver_rows);
+        if (route.invalid || route.c0 <= 0) {
+            last_seq_status = (int) SEQ_MISS;
+            return GGML_STATUS_FAILED;
+        }
+        const int64_t c0 = route.c0;
+        const bool mrope = route.mrope;
+        slot_c0[b] = c0;
+
+        if (ver_pending) {
+            verify_rewind(c0);
+        }
+        flush_df2_gdn_deltas();
+        if ((int64_t) tok_hist.size() != c0 || cell != c0) {
+            last_seq_status = (int) SEQ_MISS;
+            return GGML_STATUS_FAILED;
+        }
+        if (!ensure_slot_pages(c0 + 1)) {
+            last_seq_status = (int) SEQ_MISS;
+            return GGML_STATUS_FAILED;
+        }
+        if (df2.ready) {
+            const int32_t first_lpos = mrope ? rp4[0] : rpos[0];
+            df2_trim_from(first_lpos);
+            df2_promote_accept_to_tail();
+            df2.defer_commit_valid = false;
+        }
+        last_was_mrope = mrope;
+        pos_hist.insert(pos_hist.end(), rp4, rp4 + 4);
+        if (state_owner == state_side::prefill) {
+            copy_prefill_to_decode(true);
+        }
+        state_owner = state_side::decode;
+
+        const int64_t id = rtoks[0];
+        if (id < 0 || id >= tok_table->ne[1]) {
+            GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+        }
+        q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, tok_base + (size_t) b * (size_t) hidden);
+        gather_ngram(rtoks, 1, c0, false, false, nullptr, 0, -1, 0, ple_base + (size_t) b * (size_t) hidden);
+
+        sids_dst[b]         = sid;
+        sa_dst[b]           = 1.0f;
+        pos_dst[b]          = (int32_t) c0;
+        kvl_dst[b]          = (int32_t) (c0 + 1);
+        cloc_dst[b * 2 + 0] = (int32_t) (c0 / PAGE);
+        cloc_dst[b * 2 + 1] = (int32_t) (c0 % PAGE);
+
+        int32_t * pgb = pg_dst + (size_t) b * 1024;
+        const int32_t fb_page = cur_phys_pages.empty() ? 0 : cur_phys_pages.back();
+        const int n_pp = (int) cur_phys_pages.size();
+        for (int p = 0; p < 1024; ++p) {
+            pgb[p] = (p < n_pp) ? cur_phys_pages[(size_t) p] : fb_page;
+        }
+
+        ggml_bf16_t * qc = qc_dst + (size_t) b * (size_t) rotary;
+        ggml_bf16_t * qs = qs_dst + (size_t) b * (size_t) rotary;
+        ggml_bf16_t * ic = ic_dst + (size_t) b * (size_t) rotary;
+        ggml_bf16_t * is = is_dst + (size_t) b * (size_t) rotary;
+        const int64_t blk_pos = std::min<int64_t>((int64_t) index_compress * (c0 / index_compress), context - 1);
+        for (int j = 0; j < rotary; ++j) {
+            const int64_t aq = mrope ? (int64_t) rp4[(size_t) (j % 3)] : c0;
+            const int64_t aqc = std::min(std::max<int64_t>(aq, 0), context - 1);
+            qc[j] = ggml_fp32_to_bf16(rope_cos[(size_t) aqc * (size_t) rotary + (size_t) j]);
+            qs[j] = ggml_fp32_to_bf16(rope_sin[(size_t) aqc * (size_t) rotary + (size_t) j]);
+
+            const int64_t ai = mrope ? (int64_t) pos_at(blk_pos, j % 3, rp4, c0, 1) : blk_pos;
+            const int64_t aic = std::min(std::max<int64_t>(ai, 0), context - 1);
+            ic[j] = ggml_fp32_to_bf16(rope_cos[(size_t) aic * (size_t) rotary + (size_t) j]);
+            is[j] = ggml_fp32_to_bf16(rope_sin[(size_t) aic * (size_t) rotary + (size_t) j]);
+        }
+    }
+
+    for (int b = B; b < 8; ++b) {
+        sids_dst[b]         = chunk[0].slot;
+        sa_dst[b]           = 0.0f;
+        pos_dst[b]          = 0;
+        kvl_dst[b]          = 1;
+        cloc_dst[b * 2 + 0] = 0;
+        cloc_dst[b * 2 + 1] = 0;
+        std::memcpy(pg_dst + (size_t) b * 1024, pg_dst, 1024 * sizeof(int32_t));
+        std::memset(tok_base + (size_t) b * (size_t) hidden, 0, (size_t) hidden * sizeof(ggml_bf16_t));
+        std::memset(ple_base + (size_t) b * (size_t) hidden, 0, (size_t) hidden * sizeof(ggml_bf16_t));
+    }
+    *(int32_t *) b8.active_slots->vir = B;
+    flush_range(b8.in_arena, b8.in_arena->vir, b8.in_arena->size);
+
+    b8.k_batch8.run("qwen4exp dec_loop40_batch8");
+    invalidate_range(b8.out_arena, b8.out_arena->vir, b8.out_arena->size);
+
+    // Publish outputs (0.00 ms greedy argmax OR 1.50 ms NVFP4 lm_head8)
+    if (graph_to_out && logits) {
+        int src_rows[8];
+        int dst_rows[8];
+        int pub_n = 0;
+        for (int b = 0; b < B; ++b) {
+            const int dr = graph_to_out[chunk[b].r0];
+            if (dr >= 0) {
+                src_rows[pub_n] = b;
+                dst_rows[pub_n] = dr;
+                ++pub_n;
+            }
+        }
+        if (pub_n > 0) {
+            bool fast_published = false;
+            if (axera::argmax_wanted() && argmax_sink && argmax_sink->active && argmax_sink->all_ok) {
+                const int32_t * raw_ids  = (const int32_t *) b8.argmax_ids->vir;
+                const float   * raw_vals = (const float *)   b8.argmax_vals->vir;
+                int32_t pids[8];
+                float   pvals[8];
+                for (int i = 0; i < pub_n; ++i) {
+                    pids[i]  = raw_ids[src_rows[i]];
+                    pvals[i] = raw_vals[src_rows[i]];
+                }
+                if (axera::argmax_can_publish(pids, pub_n)) {
+                    for (int i = 0; i < pub_n; ++i) {
+                        const int dr = dst_rows[i];
+                        argmax_sink->pids[(size_t) dr]  = pids[i];
+                        argmax_sink->pvals[(size_t) dr] = pvals[i];
+                        ++argmax_sink->filled;
+                        float * d = (float *) ((char *) logits->data + (size_t) dr * logits->nb[1]);
+                        if (pids[i] >= 0 && pids[i] < vocab) {
+                            d[pids[i]] = pvals[i];
+                        }
+                    }
+                    fast_published = true;
+                } else {
+                    argmax_sink->all_ok = false;
+                }
+            }
+            if (!fast_published) {
+                if (argmax_sink) {
+                    argmax_sink->all_ok = false;
+                }
+                GGML_ASSERT(b8.has_head8 && b8.h8_out_slot >= 0);
+                const axera_cmm * lbuf = nullptr;
+                const size_t lbytes = 8ULL * (size_t) vocab * sizeof(float);
+                if (df2.ready && df2.v8_logits) {
+                    b8.k_head8.out[(size_t) b8.h8_out_slot] = axera_io(df2.v8_logits, lbytes);
+                    lbuf = &df2.v8_logits;
+                } else {
+                    if (!b8.own_logits) {
+                        b8.own_logits = axera_cmm_alloc_raw(lbytes);
+                        GGML_LOG_INFO("axera qwen4exp: lazy-allocated batch8 logits (%.1f MiB)\n",
+                                      lbytes / 1048576.0);
+                    }
+                    b8.k_head8.out[(size_t) b8.h8_out_slot] = axera_io(b8.own_logits, lbytes);
+                    lbuf = &b8.own_logits;
+                }
+                b8.k_head8.run("qwen4exp batch8_lm_head8");
+                publish_many(*lbuf, src_rows, dst_rows, pub_n, logits, slot_c0[0]);
+            }
+        }
+    }
+
+    for (int b = 0; b < B; ++b) {
+        const slot_run & rn = chunk[b];
+        switch_slot(rn.slot);
+        cell = slot_c0[b] + 1;
+        tok_hist.push_back(text_tokens[rn.r0]);
+        if ((int64_t) tok_hist.size() != cell) {
+            GGML_ABORT("axera qwen4exp: batch8 history %zu != cell %lld (slot=%d)\n",
+                       tok_hist.size(), (long long) cell, rn.slot);
+        }
+    }
+    return GGML_STATUS_SUCCESS;
 }
 
 void qwen4exp::gather_token_rows(const int32_t * tokens, int T) {
@@ -9054,18 +10576,20 @@ void qwen4exp::gather_token_rows_f32(const int32_t * tokens, int T, float * dst)
     }
 }
 
-void qwen4exp::gather_embd_rows(const ggml_tensor * embd, int T) {
+void qwen4exp::gather_embd_rows(const ggml_tensor * embd, int T, int row_off, int total_rows) {
     axera_timer timer("qwen4exp host_gather_embd_rows");
-    if (embd->type != GGML_TYPE_F32 || embd->ne[0] != hidden || embd->ne[1] != T || !ggml_is_contiguous(embd)) {
-        GGML_ABORT("axera qwen4exp: image embedding is %s [%lld,%lld]%s, expected contiguous F32 [%d,%d]\n",
+    const int tot = total_rows < 0 ? T : total_rows;
+    if (embd->type != GGML_TYPE_F32 || embd->ne[0] != hidden || embd->ne[1] != tot ||
+        row_off < 0 || row_off + T > tot || !ggml_is_contiguous(embd)) {
+        GGML_ABORT("axera qwen4exp: image embedding is %s [%lld,%lld]%s, expected contiguous F32 [%d,%d] (slice %d+%d)\n",
                    ggml_type_name(embd->type), (long long) embd->ne[0], (long long) embd->ne[1],
-                   ggml_is_contiguous(embd) ? "" : " non-contiguous", hidden, T);
+                   ggml_is_contiguous(embd) ? "" : " non-contiguous", hidden, tot, row_off, T);
     }
     xb.resize((size_t) T * branches * hidden);
     const float * src = (const float *) embd->data;
     axera_host_pool().run(T, [&](int64_t r) {
         std::vector<ggml_bf16_t> row((size_t) hidden);
-        ggml_fp32_to_bf16_row(src + r * hidden, row.data(), hidden);
+        ggml_fp32_to_bf16_row(src + (size_t) (row_off + r) * hidden, row.data(), hidden);
         for (int b = 0; b < branches; ++b) {
             memcpy(xb.data() + ((size_t) r * branches + b) * hidden, row.data(),
                    (size_t) hidden * sizeof(ggml_bf16_t));
@@ -9075,34 +10599,38 @@ void qwen4exp::gather_embd_rows(const ggml_tensor * embd, int T) {
 
 void qwen4exp::gather_mixed_rows(const ggml_tensor * embd, const ggml_tensor * slots,
                                  const ggml_tensor * token_ids, int T,
-                                 std::vector<int32_t> & real_tokens) {
+                                 std::vector<int32_t> & real_tokens, int row_off, int total_rows) {
     axera_timer timer("qwen4exp host_gather_mixed_rows");
-    if (embd->type != GGML_TYPE_F32 || embd->ne[0] != hidden || embd->ne[1] != T || !ggml_is_contiguous(embd)) {
-        GGML_ABORT("axera qwen4exp: mixed embedding is %s [%lld,%lld]%s, expected contiguous F32 [%d,%d]\n",
+    const int tot = total_rows < 0 ? T : total_rows;
+    if (embd->type != GGML_TYPE_F32 || embd->ne[0] != hidden || embd->ne[1] != tot ||
+        row_off < 0 || row_off + T > tot || !ggml_is_contiguous(embd)) {
+        GGML_ABORT("axera qwen4exp: mixed embedding is %s [%lld,%lld]%s, expected contiguous F32 [%d,%d] (slice %d+%d)\n",
                    ggml_type_name(embd->type), (long long) embd->ne[0], (long long) embd->ne[1],
-                   ggml_is_contiguous(embd) ? "" : " non-contiguous", hidden, T);
+                   ggml_is_contiguous(embd) ? "" : " non-contiguous", hidden, tot, row_off, T);
     }
     // The sanitized mixed batch stores token 0 on every embedding row (a valid
     // id), so inp_tokens cannot tell an image row from text.  inp_mixed_slots
     // and inp_mixed_tokens are the graph's exact token-row list: every other
     // row is an embedding row.
     if (!slots || !token_ids || slots->type != GGML_TYPE_I64 || token_ids->type != GGML_TYPE_I32 ||
-        slots->ne[0] != token_ids->ne[0] || slots->ne[0] > T) {
+        slots->ne[0] != token_ids->ne[0] || slots->ne[0] > tot) {
         GGML_ABORT("axera qwen4exp: mixed batch has bad slots/token ids (%s [%lld], %s [%lld]) for %d rows\n",
                    slots ? ggml_type_name(slots->type) : "none", slots ? (long long) slots->ne[0] : -1,
                    token_ids ? ggml_type_name(token_ids->type) : "none",
-                   token_ids ? (long long) token_ids->ne[0] : -1, T);
+                   token_ids ? (long long) token_ids->ne[0] : -1, tot);
     }
     std::vector<int32_t> row_token((size_t) T, -1);  // -1: embedding row
     const int64_t * slot_data = (const int64_t *) slots->data;
     const int32_t * id_data   = (const int32_t *) token_ids->data;
     for (int64_t j = 0; j < slots->ne[0]; ++j) {
-        const int64_t r = slot_data[j];
-        if (r < 0 || r >= T) {
+        const int64_t gr = slot_data[j];
+        if (gr < 0 || gr >= tot) {
             GGML_ABORT("axera qwen4exp: mixed token row %lld points at %lld of %d\n",
-                       (long long) j, (long long) r, T);
+                       (long long) j, (long long) gr, tot);
         }
-        row_token[(size_t) r] = id_data[j];
+        if (gr >= row_off && gr < row_off + T) {
+            row_token[(size_t) (gr - row_off)] = id_data[j];
+        }
     }
     real_tokens.resize((size_t) T);
     xb.resize((size_t) T * branches * hidden);
@@ -9117,7 +10645,7 @@ void qwen4exp::gather_mixed_rows(const ggml_tensor * embd, const ggml_tensor * s
             q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, row.data());
             real_tokens[(size_t) r] = id;
         } else {
-            ggml_fp32_to_bf16_row(src + r * hidden, row.data(), hidden);
+            ggml_fp32_to_bf16_row(src + (size_t) (row_off + r) * hidden, row.data(), hidden);
             real_tokens[(size_t) r] = ngram.image;
         }
         for (int b = 0; b < branches; ++b) {
@@ -10095,27 +11623,21 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         graph_to_out[out_rows[r]] = r;
     }
 
-    struct slot_run {
-        int slot = 0;
-        int r0   = 0;
-        int len  = 0;
-    };
     std::vector<slot_run> runs;
     const int32_t * sids = n_slots > 1 ? axera_ubatch_seq_ids(T) : nullptr;
-    if (sids && !image_rows) {
+    if (sids) {
         for (int i = 0; i < T; ) {
             const int sl = std::clamp<int>(sids[i], 0, n_slots - 1);
             int j = i + 1;
             while (j < T && std::clamp<int>(sids[j], 0, n_slots - 1) == sl &&
-                   (mr || pos[j] == pos[i] + (j - i))) {
+                   (mr || image_rows || pos[j] == pos[i] + (j - i))) {
                 ++j;
             }
             runs.push_back({ sl, i, j - i });
             i = j;
         }
     } else {
-        const int sl0 = sids ? std::clamp<int>(sids[0], 0, n_slots - 1) : 0;
-        runs.push_back({ sl0, 0, T });
+        runs.push_back({ 0, 0, T });
     }
 
     if (runs.size() == 1) {
@@ -10132,28 +11654,218 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     if (df2.active && !df2.ready && inited) {
         ensure_df2_ready();
     }
+    const bool batch_k_on = q4e_batch_kernels_enabled();
+    const bool diag_off = !warmup_active() && !image_rows && !nonuniform &&
+        !std::getenv("GGML_AXERA_Q38FN_STATE_EACH_DIR") &&
+        !std::getenv("GGML_AXERA_Q38FN_STATE_DIR") &&
+        !std::getenv("GGML_AXERA_Q4E_DUMP") &&
+        !std::getenv("GGML_AXERA_Q4E_SELFCHECK") &&
+        !std::getenv("GGML_AXERA_Q4E_NONDET");
+    const size_t ple_row_elems = (size_t) (ngram.ngram_size - 1) * (size_t) ngram.heads_per_ngram * (size_t) index_row;
+    const bool fast_batch_env_ok = layered && diag_off && !mtp_spec_active && ple_row_elems == (size_t) hidden;
     const bool df2_multi_ok = layered && df2.active && df2.ready && !warmup_active() &&
         !image_rows && !nonuniform && !std::getenv("GGML_AXERA_Q38FN_STATE_EACH_DIR");
-    bool all_df2_rows = df2_multi_ok && n_out == T;
+    const bool want_argmax = n_out > 0 && n_out <= 64 && axera::argmax_wanted() && !axera::argmax_has_suppress();
+
+    // Classify every run for multi-slot batch kernels (verify_4x8 & dec_loop40_batch8)
+    std::vector<int> slot_counts((size_t) std::max(1, n_slots), 0);
     for (const auto & run : runs) {
-        if (run.len < 1 || run.len > 8) {
-            all_df2_rows = false;
-            break;
+        if (run.slot >= 0 && run.slot < n_slots) {
+            ++slot_counts[(size_t) run.slot];
+        }
+    }
+    const int64_t max_cell_lim = n_slots > 1 ? seq_context : context;
+    std::vector<uint8_t> can_v4(runs.size(), 0);
+    std::vector<uint8_t> can_b8(runs.size(), 0);
+    std::vector<uint8_t> can_v8_single(runs.size(), 0);
+    int n_v4_multi = 0;
+    int n_b8_elig  = 0;
+
+    if (fast_batch_env_ok && n_slots > 1 && n_slots <= 8) {
+        for (size_t ri = 0; ri < runs.size(); ++ri) {
+            const auto & run = runs[ri];
+            const int sid = run.slot;
+            if (sid < 0 || sid >= n_slots) continue;
+            int run_n_out = 0;
+            for (int k = 0; k < run.len; ++k) {
+                if (graph_to_out[run.r0 + k] >= 0) ++run_n_out;
+            }
+            // Peek slot state without mutating active_slot
+            const bool is_act = (sid == active_slot);
+            const int64_t sl_cell       = is_act ? cell          : slots[(size_t) sid].cell;
+            const size_t  sl_tok_n      = is_act ? tok_hist.size() : slots[(size_t) sid].tok_hist.size();
+            const auto &  sl_pos_hist   = is_act ? pos_hist      : slots[(size_t) sid].pos_hist;
+            const bool    sl_ver_pend   = is_act ? ver_pending   : slots[(size_t) sid].ver_pending;
+            const int64_t sl_ver_c0     = is_act ? ver_c0        : slots[(size_t) sid].ver_c0;
+            const int64_t sl_ver_pos0   = is_act ? ver_pos0      : slots[(size_t) sid].ver_pos0;
+            const int     sl_ver_rows   = is_act ? ver_rows      : slots[(size_t) sid].ver_rows;
+            const bool    sl_ver_df2    = is_act ? ver_df2_mode  : slots[(size_t) sid].ver_df2_mode;
+            const bool    sl_ver_fused  = is_act ? ver_fused_mode : slots[(size_t) sid].ver_fused_mode;
+            int64_t sl_last_max_pos = -1;
+            if (sl_cell > 0 && sl_pos_hist.size() >= (size_t) sl_cell * 4) {
+                const size_t base = (size_t) (sl_cell - 1) * 4;
+                sl_last_max_pos = std::max({ (int64_t) sl_pos_hist[base], (int64_t) sl_pos_hist[base + 1], (int64_t) sl_pos_hist[base + 2] });
+            }
+            const auto route = qwen4exp_mtp::resolve_batch_route(
+                mr, false, false, (int64_t) pos[run.r0], sl_cell, sl_last_max_pos,
+                sl_ver_pend, sl_ver_c0, sl_ver_pos0, sl_ver_rows);
+            bool route_ok = !route.invalid && route.c0 > 0 && route.c0 + run.len <= max_cell_lim;
+            if (route_ok && !route.mrope) {
+                for (int k = 1; k < run.len; ++k) {
+                    if (pos[run.r0 + k] != pos[run.r0] + k) {
+                        route_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (route_ok) {
+                if (sl_ver_pend) {
+                    route_ok = route.verify_rewind && route.c0 > sl_ver_c0 && route.c0 <= sl_ver_c0 + sl_ver_rows;
+                } else {
+                    route_ok = ((int64_t) sl_tok_n == route.c0 && sl_cell == route.c0);
+                }
+            }
+            if (!route_ok) continue;
+
+            const bool unique_slot = (slot_counts[(size_t) sid] == 1);
+            if (df2_multi_ok && run.len >= 1 && run.len <= 8 && (run.len == 1 || run_n_out == run.len) &&
+                (!sl_ver_pend || sl_ver_df2)) {
+                can_v8_single[ri] = 1;
+                if (unique_slot && batch_k_on && df2.has_verify_4x8) {
+                    can_v4[ri] = 1;
+                    if (run.len >= 2) {
+                        ++n_v4_multi;
+                    }
+                }
+            }
+            if (unique_slot && batch_k_on && b8.ready && run.len == 1 &&
+                (!sl_ver_pend || sl_ver_df2 || sl_ver_fused) &&
+                (b8.has_head8 || want_argmax)) {
+                can_b8[ri] = 1;
+                ++n_b8_elig;
+            }
+        }
+    }
+
+    // Decide execution plan across runs:
+    //  - Pure single-token multi-user decode (n_v4_multi == 0 && n_b8_elig >= 2): route to dec_loop40_batch8 (B<=8, 39ms/8u!)
+    //  - Speculative verify (n_v4_multi >= 1): batch verify runs via verify_4x8 (S<=4, 67ms/4u);
+    //    piggyback len==1 runs into verify_4x8 if total <= 4, otherwise split len==1 runs to dec_loop40_batch8!
+    std::vector<slot_run> v4_queue;
+    std::vector<slot_run> b8_queue;
+    std::vector<slot_run> seq_queue;
+    const bool use_b8_for_len1 = (n_b8_elig >= 2) &&
+        (n_v4_multi == 0 || (n_v4_multi + n_b8_elig > 4));
+    for (size_t ri = 0; ri < runs.size(); ++ri) {
+        if (use_b8_for_len1 && can_b8[ri]) {
+            b8_queue.push_back(runs[ri]);
+        } else if (can_v4[ri]) {
+            v4_queue.push_back(runs[ri]);
+        } else {
+            seq_queue.push_back(runs[ri]);
+        }
+    }
+    // If a queue only has 1 run, let single-slot compute_run handle it (lower S=1 latency)
+    if (v4_queue.size() == 1) {
+        seq_queue.push_back(v4_queue[0]);
+        v4_queue.clear();
+    }
+    if (b8_queue.size() == 1) {
+        seq_queue.push_back(b8_queue[0]);
+        b8_queue.clear();
+    }
+
+    // Determine if ALL runs in this graph have fused NPU argmax (atomic 0.00 ms greedy publish)
+    bool all_argmax_capable = want_argmax && (n_out == T);
+    if (all_argmax_capable) {
+        for (size_t ri = 0; ri < runs.size(); ++ri) {
+            const bool in_b8 = use_b8_for_len1 && can_b8[ri] && !b8_queue.empty();
+            const bool in_v4 = !in_b8 && can_v4[ri] && !v4_queue.empty();
+            if (!in_b8 && !in_v4 && !can_v8_single[ri]) {
+                all_argmax_capable = false;
+                break;
+            }
         }
     }
     multi_argmax_sink sink;
-    if (all_df2_rows && axera::argmax_wanted() && !axera::argmax_has_suppress()) {
+    if (all_argmax_capable) {
         sink.active = true;
         sink.all_ok = true;
         sink.pids.assign((size_t) n_out, -1);
         sink.pvals.assign((size_t) n_out, 0.0f);
     }
-    for (const auto & run : runs) {
+
+    // Execute batched verify_4x8 chunks (S = 2..4; leftover S=1 falls through to seq_queue)
+    for (size_t i = 0; i < v4_queue.size(); ) {
+        const size_t rem = v4_queue.size() - i;
+        if (rem == 1) {
+            seq_queue.push_back(v4_queue[i]);
+            break;
+        }
+        const int S = (int) std::min<size_t>(4, rem);
+        const ggml_status st = run_df2_verify_4x8_chunk(
+            &v4_queue[i], S, text_tokens, pos.data(), p4.data(), mr,
+            logits, graph_to_out.data(), &sink);
+        if (st != GGML_STATUS_SUCCESS) {
+            return st;
+        }
+        i += (size_t) S;
+    }
+
+    // Execute batched dec_loop40_batch8 chunks (B = 2..8; leftover B=1 falls through to seq_queue)
+    for (size_t i = 0; i < b8_queue.size(); ) {
+        const size_t rem = b8_queue.size() - i;
+        if (rem == 1) {
+            seq_queue.push_back(b8_queue[i]);
+            break;
+        }
+        const int B = (int) std::min<size_t>(8, rem);
+        const ggml_status st = run_batch8_decode_chunk(
+            &b8_queue[i], B, text_tokens, pos.data(), p4.data(), mr,
+            logits, graph_to_out.data(), &sink);
+        if (st != GGML_STATUS_SUCCESS) {
+            return st;
+        }
+        i += (size_t) B;
+    }
+
+    // Execute any remaining runs (prefills, c0==0, singletons, duplicate-slot runs) sequentially
+    std::vector<uint8_t> row_is_img;
+    if (image_rows) {
+        row_is_img.assign((size_t) T, 1);
+        if (mixed_batch) {
+            const ggml_tensor * mslots = used_fast_scan ? fast_mixed_slots : names.find("inp_mixed_slots");
+            if (mslots && mslots->type == GGML_TYPE_I64 && mslots->data) {
+                const int64_t * sd = (const int64_t *) mslots->data;
+                for (int64_t j = 0; j < mslots->ne[0]; ++j) {
+                    const int64_t gr = sd[j];
+                    if (gr >= 0 && gr < T) {
+                        row_is_img[(size_t) gr] = 0;
+                    }
+                }
+            }
+        }
+    }
+    for (const auto & run : seq_queue) {
+        bool run_nonuniform = false;
+        bool run_image_rows = false;
+        for (int i = 0; i < run.len; ++i) {
+            if (!run_nonuniform) {
+                const size_t base = (size_t) (run.r0 + i) * 4;
+                run_nonuniform = p4[base + 1] != p4[base] || p4[base + 2] != p4[base];
+            }
+            if (!run_image_rows && !row_is_img.empty()) {
+                run_image_rows = row_is_img[(size_t) (run.r0 + i)] != 0;
+            }
+            if (run_nonuniform && (row_is_img.empty() || run_image_rows)) {
+                break;
+            }
+        }
         const ggml_status st = compute_run(
             g, run.slot, run.len, text_tokens + run.r0, pos.data() + run.r0, p4.data() + (size_t) run.r0 * 4,
-            mr, image_rows, nonuniform, input_embed, logits, graph_to_out.data() + run.r0, n_out,
+            mr, run_image_rows, run_nonuniform, input_embed, logits, graph_to_out.data() + run.r0, n_out,
             used_fast_scan, fast_h_nextn, fast_mixed_embd, fast_mixed_slots, fast_mixed_toks,
-            &sink);
+            &sink, run.r0, T);
         if (st != GGML_STATUS_SUCCESS) {
             return st;
         }
@@ -10180,7 +11892,7 @@ ggml_status qwen4exp::compute_run(
     ggml_tensor * input_embed, ggml_tensor * logits, const int * graph_to_out, int n_out,
     bool used_fast_scan, ggml_tensor * fast_h_nextn, ggml_tensor * fast_mixed_embd,
     ggml_tensor * fast_mixed_slots, ggml_tensor * fast_mixed_toks,
-    multi_argmax_sink * argmax_sink) {
+    multi_argmax_sink * argmax_sink, int row_off, int batch_T) {
     if (n_slots > 1) {
         switch_slot(slot_id);
     }
@@ -10398,7 +12110,7 @@ ggml_status qwen4exp::compute_run(
     if (embd_batch) {
         image_tokens.assign((size_t) T, ngram.image);
         tokens = image_tokens.data();
-        gather_embd_rows(input_embed, T);
+        gather_embd_rows(input_embed, T, row_off, batch_T);
     } else if (mixed_batch) {
         ggml_tensor * mixed_embd = used_fast_scan ? fast_mixed_embd : names.find("inp_mixed_embd");
         if (!mixed_embd) {
@@ -10409,7 +12121,7 @@ ggml_status qwen4exp::compute_run(
         if (!mixed_slots || !mixed_ids) {
             GGML_ABORT("axera qwen4exp: mixed batch has no inp_mixed_slots/inp_mixed_tokens\n");
         }
-        gather_mixed_rows(mixed_embd, mixed_slots, mixed_ids, T, image_tokens);
+        gather_mixed_rows(mixed_embd, mixed_slots, mixed_ids, T, image_tokens, row_off, batch_T);
         tokens = image_tokens.data();
     } else {
         const bool df2_direct_tok = layered && df2.active && df2.ready && !warmup_active() &&
@@ -10496,12 +12208,23 @@ ggml_status qwen4exp::compute_run(
         active_h_nextn = nullptr;
     }
     if (active_h_nextn) {
-        GGML_ASSERT(active_h_nextn->type == GGML_TYPE_F32 &&
-                    active_h_nextn->ne[0] == (int64_t) branches * hidden &&
-                    (active_h_nextn->ne[1] == T || active_h_nextn->ne[1] == n_out));
-        if (active_h_nextn->ne[1] != T) {
-            run_g2o_vec.assign(graph_to_out, graph_to_out + T);
-            active_h_nextn_map = &run_g2o_vec;
+        if (n_slots > 1 && !mtp_spec_active) {
+            active_h_nextn = nullptr;
+        } else {
+            const bool is_full_batch = (batch_T > 0 && active_h_nextn->ne[1] == batch_T && batch_T != T);
+            GGML_ASSERT(active_h_nextn->type == GGML_TYPE_F32 &&
+                        active_h_nextn->ne[0] == (int64_t) branches * hidden &&
+                        (active_h_nextn->ne[1] == T || active_h_nextn->ne[1] == n_out || is_full_batch));
+            if (is_full_batch) {
+                run_g2o_vec.resize((size_t) T);
+                for (int r = 0; r < T; ++r) {
+                    run_g2o_vec[(size_t) r] = row_off + r;
+                }
+                active_h_nextn_map = &run_g2o_vec;
+            } else if (active_h_nextn->ne[1] != T) {
+                run_g2o_vec.assign(graph_to_out, graph_to_out + T);
+                active_h_nextn_map = &run_g2o_vec;
+            }
         }
     }
     struct h_nextn_guard {
