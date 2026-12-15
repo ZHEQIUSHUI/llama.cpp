@@ -1944,12 +1944,6 @@ private:
         const int voxcpm2_n_gpu_layers = voxcpm2_ngl;
 
         params_base = params;
-        const bool spec_dflash = std::find(params_base.speculative.types.begin(),
-                                           params_base.speculative.types.end(),
-                                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
-        if (spec_dflash && !params_base.speculative.draft.n_max_explicit) {
-            params_base.speculative.draft.n_max = 7;
-        }
         if (voxcpm2_enabled) {
             // The VoxCPM2 runtime owns its own BaseLM context and NPU KV/banks.
             // Keep the generic llama_server context on CPU so the 28-layer model
@@ -1979,6 +1973,9 @@ private:
         const bool spec_dflash = std::find(params_base.speculative.types.begin(),
                                            params_base.speculative.types.end(),
                                            COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
+        if (spec_dflash && !has_draft && !params_base.speculative.draft.n_max_explicit) {
+            params_base.speculative.draft.n_max = 7;
+        }
         const bool has_spec = has_draft || spec_mtp;
 
         if (callback_state) {
@@ -2335,7 +2332,7 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec          = spec.get();
             slot.spec_mtp      = spec_mtp;
-            slot.spec_dflash   = spec_dflash;
+            slot.spec_dflash   = spec_dflash && ctx_dft != nullptr;
             slot.spec_adaptive = spec_adaptive;
             slot.n_ctx         = n_ctx_slot();
 
@@ -5344,17 +5341,17 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
-                    // On the Axera NPU a checkpoint forces a prompt batch to end at the last user message (and at the
-                    // near-end offsets), which leaves the tail unaligned. qwen4exp can only prefill a whole 256-token
-                    // page, so plan_batch() decodes that unaligned tail one token at a time: a <256 token prompt then
-                    // costs 27 ms/token instead of one page, and every longer prompt pays a fixed ~7 s for its last
-                    // ~256 tokens. A pure append still reuses the live state at the prompt tip; a rewritten prefix
-                    // replays the prompt in one batch. LLAMA_SERVER_CKPT_AXERA=1 restores checkpoints for debugging.
-                    static const bool ckpt_axera = [] {
+                    // On the Axera NPU the backend state API owns one private sequence state, so checkpoints are
+                    // enabled for single-slot servers (n_parallel == 1) and disabled for multi-slot batches.
+                    // Mid-prompt batch splits stay off on Axera (see ckpt_split / ckpt_tail below) so 4K prefill
+                    // pages are never split; an end-of-prompt lightweight PARTIAL_ONLY checkpoint is saved in
+                    // post_decode() right after prompt prefill finishes. LLAMA_SERVER_CKPT_AXERA=0 disables.
+                    static const bool ckpt_axera_enable = [] {
                         const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
-                        return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") != nullptr;
+                        return e ? atoi(e) != 0 : true;
                     }();
-                    if (ckpt_axera) {
+                    if (ggml_backend_reg_by_name("AXERA") != nullptr &&
+                            (!ckpt_axera_enable || params_base.n_parallel != 1)) {
                         do_checkpoint = false;
                     }
 
@@ -5421,7 +5418,9 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
-                    // Keep long prompts (> 512 rem) page-aligned (256-tok boundary) when batching alongside other slots.
+                    // Keep long prompts (> 512 rem) page-aligned (256-tok boundary) when batching alongside other slots,
+                    // and on Axera end any multi-batch prompt chunk on a 256-tok page boundary so subsequent 4K batches
+                    // start aligned instead of repeating a mid-page decode gap and partial tail on every batch.
                     const int n_rem = slot.task->n_tokens() - slot.prompt.n_tokens();
                     const int room  = n_batch - batch.size();
                     int       b_lim = n_batch;
@@ -5431,6 +5430,13 @@ private:
                         }
                         if (n_rem > room && (slot.prompt.n_tokens() % 256) == 0) {
                             b_lim = batch.size() + (room & ~255);
+                        }
+                    } else if (batch.size() == 0 && n_rem > room && (slot.prompt.n_tokens() % 256) != 0 &&
+                            ggml_backend_reg_by_name("AXERA") != nullptr) {
+                        const int end_tok     = slot.prompt.n_tokens() + room;
+                        const int aligned_end = end_tok & ~255;
+                        if (aligned_end > slot.prompt.n_tokens()) {
+                            b_lim = aligned_end - slot.prompt.n_tokens();
                         }
                     }
 
@@ -5501,8 +5507,14 @@ private:
                         }
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // break at the last user message, or at user messages at least min step past the last checkpoint.
+                        // On Axera, avoid splitting prompt batches mid-way so 4K prefill pages stay aligned;
+                        // end-of-prompt checkpoints in post_decode() cover multi-turn and tool-call rollbacks.
+                        static const bool ckpt_split = [] {
+                            const char * e = getenv("LLAMA_SERVER_CKPT_SPLIT");
+                            return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") == nullptr;
+                        }();
+                        if (do_checkpoint && ckpt_split && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -5600,6 +5612,12 @@ private:
                         do_checkpoint = false;
                     }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
+
+                    // skip duplicating an already-saved checkpoint at the exact same token count
+                    if (do_checkpoint && !slot.prompt.checkpoints.empty() &&
+                            slot.prompt.checkpoints.back().n_tokens == n_tokens_start) {
+                        do_checkpoint = false;
+                    }
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
@@ -5957,6 +5975,36 @@ private:
                 }
 
                 GGML_ASSERT(slot.task->need_sampling());
+
+                // Save a lightweight PARTIAL_ONLY checkpoint right after the full prompt has been evaluated
+                // (before generating any tokens). This incurs zero prompt-batch splitting while guaranteeing
+                // O(1) rollback on subsequent multi-turn / coding-agent tool-call turns whose assistant tail
+                // is re-serialized or has <think> stripped (e.g. f_keep = 0.999).
+                {
+                    static const bool ckpt_axera_enable = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
+                        return e ? atoi(e) != 0 : true;
+                    }();
+                    const bool axera_ok = ggml_backend_reg_by_name("AXERA") == nullptr ||
+                        (ckpt_axera_enable && params_base.n_parallel == 1);
+                    const bool do_eop_ckpt =
+                        axera_ok &&
+                        params_base.n_ctx_checkpoints > 0 &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        slot.prompt.n_tokens() >= 2 &&
+                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                         n_swa > 0);
+                    if (do_eop_ckpt &&
+                            (slot.prompt.checkpoints.empty() ||
+                             slot.prompt.checkpoints.back().n_tokens != slot.prompt.n_tokens())) {
+                        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                        if (pos_min >= 0 && pos_max > 0 && pos_max + 1 == slot.prompt.tokens.pos_next()) {
+                            create_checkpoint(slot, /* n_tokens_cur = */ 0, pos_min, pos_max);
+                        }
+                    }
+                }
 
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;

@@ -118,6 +118,22 @@ size_t qsa_paged_prefix_bytes(size_t bank_bytes, int pages, int64_t cells) {
     return page_bytes * (size_t) used_pages;
 }
 
+void qsa_paged_active_tail_slice(size_t bank_bytes, int pages, int64_t cell,
+                                 size_t & byte_offset, size_t & used_bytes) {
+    if (pages <= 0 || cell < 0 || bank_bytes % (size_t) pages) {
+        throw std::invalid_argument("invalid paged QSA tail extent");
+    }
+    const size_t page_bytes = bank_bytes / (size_t) pages;
+    const int64_t page = cell / 256;
+    if (page >= pages) {
+        byte_offset = 0;
+        used_bytes  = 0;
+        return;
+    }
+    byte_offset = (size_t) page * page_bytes;
+    used_bytes  = page_bytes;
+}
+
 void reset(void * p, size_t bytes, const range_ops & ops, bool invalidate) {
     if (invalidate && ops.invalidate) {
         ops.invalidate(p, bytes);

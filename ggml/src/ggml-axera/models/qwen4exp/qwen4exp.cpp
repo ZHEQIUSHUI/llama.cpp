@@ -92,6 +92,9 @@ struct q4e_state_header {
     uint64_t banks;
     uint32_t owner;
     uint32_t shared;
+    uint32_t flags;
+    uint32_t reserved;
+    uint64_t sequence_uid;
 };
 
 struct q4e_state_bank {
@@ -101,7 +104,25 @@ struct q4e_state_bank {
     uint64_t total_bytes;
     uint64_t stride;
     uint64_t used_bytes;
+    uint64_t byte_offset;
 };
+
+static uint64_t next_q4e_sequence_uid() {
+    static std::atomic<uint64_t> seq{ 0 };
+    static const uint64_t seed = [] {
+        const uint64_t t = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+        const uint64_t p = (uint64_t) getpid();
+        uint64_t x = t ^ (p * 0x9e3779b97f4a7c15ULL);
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return x ? x : 1ULL;
+    }();
+    uint64_t v = seed + (++seq) * 0x9e3779b97f4a7c15ULL;
+    return v ? v : 1ULL;
+}
 
 const std::set<std::string> dynamic_names = {
     "x", "ple_embd", "positions", "prefix", "kv_length", "query_count", "cache_location", "pages",
@@ -1234,6 +1255,7 @@ class qwen4exp final : public model {
     int64_t              prof_full_pages = 0;
     int64_t              prof_tail_tokens = 0;
     uint64_t             sequence_id = 0;
+    uint64_t             sequence_uid = 0;
     bool                 sequence_decode_dumped = false;
     state_side           state_owner = state_side::none;
     bool                 dump_first_group = true;
@@ -2251,7 +2273,7 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
             }
         }
         const char * hr_env = std::getenv("GGML_AXERA_Q4E_PLE_CMM_HEADROOM_MIB");
-        const size_t headroom = (size_t) (hr_env && *hr_env ? std::max(0, std::atoi(hr_env)) : 512) << 20;
+        const size_t headroom = (size_t) (hr_env && *hr_env ? std::max(0, std::atoi(hr_env)) : 1536) << 20;
         bool want_ple_cmm = (ple_cmm_mode == PLE_CMM_ON);
         if (ple_cmm_mode == PLE_CMM_AUTO) {
             const size_t remain_b = read_cmm_remain_bytes();
@@ -2487,16 +2509,25 @@ void qwen4exp::reset_state() {
 }
 
 size_t qwen4exp::state_size(uint32_t flags) const {
-    (void) flags;
     if (!inited || state_pre.empty()) {
         return 0;
     }
-    const int64_t used_cells = cell < 0 ? 0 : std::min<int64_t>(cell, context);
-    const int32_t qsa_pages = qsa_pages_for_context();
-    size_t total = sizeof(q4e_state_header) + tok_hist.size() * sizeof(int32_t) +
-                   pos_hist.size() * sizeof(int32_t);
+    const bool partial = (flags & state_flags_partial_only) != 0 && qsa_paged_layout;
+    int64_t eff_cell = cell;
+    if (ver_pending && ver_df2_mode && df2.defer_commit_valid &&
+        df2.defer_commit_next_c0 > ver_c0 && df2.defer_commit_next_c0 <= ver_c0 + ver_rows) {
+        eff_cell = df2.defer_commit_next_c0;
+    }
+    const int64_t used_cells = eff_cell < 0 ? 0 : std::min<int64_t>(eff_cell, context);
+    const size_t  tok_n      = (size_t) std::min<int64_t>(used_cells, (int64_t) tok_hist.size());
+    const size_t  pos_n      = (size_t) std::min<int64_t>(used_cells * 4, (int64_t) pos_hist.size());
+    const int32_t qsa_pages  = qsa_pages_for_context();
+    size_t total = sizeof(q4e_state_header) + tok_n * sizeof(int32_t) + pos_n * sizeof(int32_t);
     auto add_map = [&](const std::map<std::string, size_t> & sizes) {
         for (const auto & [name, bytes] : sizes) {
+            if (partial && (name == "qsa_cache" || name == "qsa_index_cache")) {
+                continue;
+            }
             const bool is_paged_qsa = qsa_paged_layout &&
                 (name == "qsa_cache" || name == "qsa_index_cache" || name == "qsa_raw_tail");
             const int layers = is_paged_qsa ? 1 : std::max(1, qwen4exp_state::layers(name, { n_gdn, n_qsa }));
@@ -2505,7 +2536,14 @@ size_t qwen4exp::state_size(uint32_t flags) const {
             }
             const size_t stride = bytes / (size_t) layers;
             size_t used = stride;
-            if (is_paged_qsa) {
+            if (partial && name == "qsa_raw_tail") {
+                try {
+                    size_t boff = 0;
+                    qwen4exp_state::qsa_paged_active_tail_slice(bytes, pages_dec, used_cells, boff, used);
+                } catch (const std::invalid_argument &) {
+                    return false;
+                }
+            } else if (is_paged_qsa) {
                 try {
                     used = qwen4exp_state::qsa_paged_prefix_bytes(bytes, pages_dec, used_cells);
                 } catch (const std::invalid_argument &) {
@@ -2543,33 +2581,55 @@ void qwen4exp::state_commit(int64_t n_cells) {
 }
 
 size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
-    (void) flags;
-    const size_t total = state_size(0);
-    if (!total || !dst || size < total) {
+    if (!inited || state_pre.empty() || !dst || cell < 0 || cell > context) {
         return 0;
     }
-    if (cell < 0 || cell > context) {
-        return 0;
-    }
-    if (ver_pending && cell > ver_c0 && cell <= ver_c0 + ver_rows) {
-        verify_rewind(cell);
+    if (ver_pending) {
+        const int64_t target_c = (ver_df2_mode && df2.defer_commit_valid &&
+            df2.defer_commit_next_c0 > ver_c0 && df2.defer_commit_next_c0 <= ver_c0 + ver_rows)
+            ? df2.defer_commit_next_c0
+            : cell;
+        if (target_c > ver_c0 && target_c <= ver_c0 + ver_rows) {
+            verify_rewind(target_c);
+        }
     }
     flush_df2_gdn_deltas();
+    const bool partial = (flags & state_flags_partial_only) != 0 && qsa_paged_layout;
+    const size_t total = state_size(flags);
+    if (!total || size < total) {
+        return 0;
+    }
+    if (sequence_uid == 0) {
+        sequence_uid = next_q4e_sequence_uid();
+    }
     const int64_t used_cells = cell;
     const int32_t qsa_pages = qsa_pages_for_context();
+    auto count_banks = [&](const std::map<std::string, size_t> & sizes) {
+        uint64_t n = 0;
+        for (const auto & [name, bytes] : sizes) {
+            (void) bytes;
+            if (partial && (name == "qsa_cache" || name == "qsa_index_cache")) {
+                continue;
+            }
+            ++n;
+        }
+        return n;
+    };
     uint8_t * o = (uint8_t *) dst;
     q4e_state_header h;
     std::memset(&h, 0, sizeof(h));
     std::memcpy(h.magic, "Q4ESTAT", 7);
-    h.version      = 1;
+    h.version      = 2;
     h.header_bytes = sizeof(h);
     h.context      = (uint64_t) context;
     h.cell         = cell;
     h.tok_n        = tok_hist.size();
     h.pos_n        = pos_hist.size();
-    h.banks        = (state_pre_b.size() + (state_shared ? 0 : state_dec_b.size()));
+    h.banks        = count_banks(state_pre_b) + (state_shared ? 0 : count_banks(state_dec_b));
     h.owner        = (uint32_t) state_owner;
     h.shared       = state_shared ? 1u : 0u;
+    h.flags        = partial ? state_flags_partial_only : 0u;
+    h.sequence_uid = sequence_uid;
     std::memcpy(o, &h, sizeof(h));
     o += sizeof(h);
     if (!tok_hist.empty()) {
@@ -2583,12 +2643,18 @@ size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
     auto write_map = [&](const std::map<std::string, size_t> & sizes,
                          const std::map<std::string, axera_cmm> & state, uint32_t side) {
         for (const auto & [name, bytes] : sizes) {
+            if (partial && (name == "qsa_cache" || name == "qsa_index_cache")) {
+                continue;
+            }
             const bool is_paged_qsa = qsa_paged_layout &&
                 (name == "qsa_cache" || name == "qsa_index_cache" || name == "qsa_raw_tail");
             const int layers = is_paged_qsa ? 1 : std::max(1, qwen4exp_state::layers(name, { n_gdn, n_qsa }));
             const size_t stride = bytes / (size_t) layers;
             size_t used = stride;
-            if (is_paged_qsa) {
+            size_t boff = 0;
+            if (partial && name == "qsa_raw_tail") {
+                qwen4exp_state::qsa_paged_active_tail_slice(bytes, pages_dec, used_cells, boff, used);
+            } else if (is_paged_qsa) {
                 used = qwen4exp_state::qsa_paged_prefix_bytes(bytes, pages_dec, used_cells);
             } else if (name == "qsa_cache" || name == "qsa_raw" || name == "qsa_pooled") {
                 used = qwen4exp_state::qsa_prefix_bytes(name, bytes, layers, qsa_pages, used_cells);
@@ -2601,14 +2667,39 @@ size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
             b.total_bytes = bytes;
             b.stride      = stride;
             b.used_bytes  = used;
+            b.byte_offset = boff;
             std::memcpy(o, &b, sizeof(b));
             o += sizeof(b);
             const axera_cmm & c = state.at(name);
-            for (int l = 0; l < layers; ++l) {
-                uint8_t * p = (uint8_t *) c->vir + (size_t) l * stride;
-                invalidate_range(c, p, used);
-                std::memcpy(o, p, used);
-                o += used;
+            if (used > 0) {
+                if (layers >= 4 && used >= (256u << 10)) {
+                    uint8_t * out_base = o;
+                    axera_host_pool().run(layers, [&](int64_t l) {
+                        uint8_t * p = (uint8_t *) c->vir + (size_t) l * stride + boff;
+                        invalidate_range(c, p, used);
+                        std::memcpy(out_base + (size_t) l * used, p, used);
+                    });
+                    o += (size_t) layers * used;
+                } else if (layers == 1 && used >= (4u << 20)) {
+                    constexpr size_t CHUNK = 4u << 20;
+                    const int64_t nchunks = (int64_t) ((used + CHUNK - 1) / CHUNK);
+                    uint8_t * out_base = o;
+                    uint8_t * src_base = (uint8_t *) c->vir + boff;
+                    axera_host_pool().run(nchunks, [&](int64_t ci) {
+                        const size_t co = (size_t) ci * CHUNK;
+                        const size_t cl = std::min(CHUNK, used - co);
+                        invalidate_range(c, src_base + co, cl);
+                        std::memcpy(out_base + co, src_base + co, cl);
+                    });
+                    o += used;
+                } else {
+                    for (int l = 0; l < layers; ++l) {
+                        uint8_t * p = (uint8_t *) c->vir + (size_t) l * stride + boff;
+                        invalidate_range(c, p, used);
+                        std::memcpy(o, p, used);
+                        o += used;
+                    }
+                }
             }
         }
     };
@@ -2621,15 +2712,17 @@ size_t qwen4exp::state_write(void * dst, size_t size, uint32_t flags) {
 }
 
 size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
-    (void) flags;
     if (!src || size < sizeof(q4e_state_header) || state_pre.empty()) {
         return 0;
     }
     q4e_state_header h;
     std::memcpy(&h, src, sizeof(h));
-    if (std::memcmp(h.magic, "Q4ESTAT", 7) != 0 || h.version != 1 ||
+    const bool want_partial = (flags & state_flags_partial_only) != 0 && qsa_paged_layout;
+    const bool blob_partial = (h.flags & state_flags_partial_only) != 0;
+    if (std::memcmp(h.magic, "Q4ESTAT", 7) != 0 || h.version != 2 ||
         h.header_bytes != sizeof(h) || h.context != (uint64_t) context ||
         h.shared != (state_shared ? 1u : 0u) || h.owner > 2 ||
+        blob_partial != want_partial ||
         h.cell < 0 || h.cell > context || h.tok_n != (uint64_t) h.cell ||
         h.pos_n != h.tok_n * 4) {
         return 0;
@@ -2637,6 +2730,36 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
     const size_t base = sizeof(h) + (size_t) h.tok_n * sizeof(int32_t) +
                         (size_t) h.pos_n * sizeof(int32_t);
     if (base > size) {
+        return 0;
+    }
+    const uint8_t * tok_src = (const uint8_t *) src + sizeof(h);
+    const uint8_t * pos_src = tok_src + (size_t) h.tok_n * sizeof(int32_t);
+    if (blob_partial) {
+        // A partial checkpoint relies on the append-only QSA KV prefix [0, h.cell) still being
+        // live in CMM for the exact same sequence.  Verify sequence_uid, cell bound, and token/pos prefix.
+        if (h.sequence_uid == 0 || h.sequence_uid != sequence_uid ||
+            h.cell > cell || h.tok_n > tok_hist.size() || h.pos_n > pos_hist.size()) {
+            return 0;
+        }
+        if (h.tok_n > 0 && std::memcmp(tok_src, tok_hist.data(), (size_t) h.tok_n * sizeof(int32_t)) != 0) {
+            return 0;
+        }
+        if (h.pos_n > 0 && std::memcmp(pos_src, pos_hist.data(), (size_t) h.pos_n * sizeof(int32_t)) != 0) {
+            return 0;
+        }
+    }
+    auto expected_bank_count = [&](const std::map<std::string, size_t> & sizes) {
+        uint64_t n = 0;
+        for (const auto & [name, bytes] : sizes) {
+            (void) bytes;
+            if (blob_partial && (name == "qsa_cache" || name == "qsa_index_cache")) {
+                continue;
+            }
+            ++n;
+        }
+        return n;
+    };
+    if (h.banks != expected_bank_count(state_pre_b) + (state_shared ? 0 : expected_bank_count(state_dec_b))) {
         return 0;
     }
     struct entry {
@@ -2647,8 +2770,7 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
     std::vector<entry> entries;
     entries.reserve((size_t) h.banks);
     const int32_t qsa_pages = qsa_pages_for_context();
-    const uint8_t * p = (const uint8_t *) src + sizeof(h);
-    p += (size_t) h.tok_n * sizeof(int32_t) + (size_t) h.pos_n * sizeof(int32_t);
+    const uint8_t * p = pos_src + (size_t) h.pos_n * sizeof(int32_t);
     const uint8_t * end = (const uint8_t *) src + size;
     for (uint64_t i = 0; i < h.banks; ++i) {
         if ((size_t) (end - p) < sizeof(q4e_state_bank)) {
@@ -2661,6 +2783,9 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
             return 0;
         }
         const std::string name(e.b.name);
+        if (blob_partial && (name == "qsa_cache" || name == "qsa_index_cache")) {
+            return 0;
+        }
         const auto & sizes = e.b.side == 0 ? state_pre_b : state_dec_b;
         const auto & state = e.b.side == 0 ? state_pre : state_dec;
         if (state_shared && (e.b.side != 0)) {
@@ -2678,7 +2803,14 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
             return 0;
         }
         size_t expect = e.b.stride;
-        if (is_paged_qsa) {
+        size_t expect_off = 0;
+        if (blob_partial && name == "qsa_raw_tail") {
+            try {
+                qwen4exp_state::qsa_paged_active_tail_slice(bytes, pages_dec, h.cell, expect_off, expect);
+            } catch (const std::invalid_argument &) {
+                return 0;
+            }
+        } else if (is_paged_qsa) {
             try {
                 expect = qwen4exp_state::qsa_paged_prefix_bytes(bytes, pages_dec, h.cell);
             } catch (const std::invalid_argument &) {
@@ -2691,7 +2823,8 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
                 return 0;
             }
         }
-        if (e.b.used_bytes != expect ||
+        if (e.b.byte_offset != expect_off || e.b.used_bytes != expect ||
+            expect_off + expect > e.b.stride ||
             (uint64_t) (end - p) < e.b.layers * e.b.used_bytes) {
             return 0;
         }
@@ -2705,20 +2838,43 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
     }
     for (const entry & e : entries) {
         const bool pooled = std::strcmp(e.b.name, "qsa_pooled") == 0;
-        for (uint32_t l = 0; l < e.b.layers; ++l) {
-            uint8_t * q = (uint8_t *) (*e.c)->vir + (size_t) l * e.b.stride;
-            const size_t prep = pooled ? e.b.stride : e.b.used_bytes;
-            invalidate_range(*e.c, q, prep);
-            if (pooled) {
-                std::memset(q + e.b.used_bytes, 0, e.b.stride - e.b.used_bytes);
+        const size_t used = (size_t) e.b.used_bytes;
+        const size_t boff = (size_t) e.b.byte_offset;
+        if (used == 0 && !pooled) {
+            continue;
+        }
+        if (!pooled && e.b.layers >= 4 && used >= (256u << 10)) {
+            axera_host_pool().run((int64_t) e.b.layers, [&](int64_t l) {
+                uint8_t * q = (uint8_t *) (*e.c)->vir + (size_t) l * (size_t) e.b.stride + boff;
+                std::memcpy(q, e.payload + (size_t) l * used, used);
+                flush_range(*e.c, q, used);
+            });
+        } else if (!pooled && e.b.layers == 1 && used >= (4u << 20)) {
+            constexpr size_t CHUNK = 4u << 20;
+            const int64_t nchunks = (int64_t) ((used + CHUNK - 1) / CHUNK);
+            uint8_t * dst_base = (uint8_t *) (*e.c)->vir + boff;
+            axera_host_pool().run(nchunks, [&](int64_t ci) {
+                const size_t co = (size_t) ci * CHUNK;
+                const size_t cl = std::min(CHUNK, used - co);
+                std::memcpy(dst_base + co, e.payload + co, cl);
+                flush_range(*e.c, dst_base + co, cl);
+            });
+        } else {
+            for (uint32_t l = 0; l < e.b.layers; ++l) {
+                uint8_t * q = (uint8_t *) (*e.c)->vir + (size_t) l * (size_t) e.b.stride + boff;
+                const size_t prep = pooled ? (size_t) e.b.stride : used;
+                if (pooled) {
+                    invalidate_range(*e.c, q, prep);
+                    std::memset(q + used, 0, (size_t) e.b.stride - used);
+                }
+                if (used > 0) {
+                    std::memcpy(q, e.payload + (size_t) l * used, used);
+                }
+                flush_range(*e.c, q, prep);
             }
-            std::memcpy(q, e.payload + (size_t) l * e.b.used_bytes, (size_t) e.b.used_bytes);
-            flush_range(*e.c, q, prep);
         }
     }
-    tok_hist.assign((const int32_t *) ((const uint8_t *) src + sizeof(h)),
-                    (const int32_t *) ((const uint8_t *) src + sizeof(h)) + h.tok_n);
-    const uint8_t * pos_src = (const uint8_t *) src + sizeof(h) + (size_t) h.tok_n * sizeof(int32_t);
+    tok_hist.assign((const int32_t *) tok_src, (const int32_t *) tok_src + h.tok_n);
     pos_hist.assign((const int32_t *) pos_src, (const int32_t *) pos_src + h.pos_n);
     cell = h.cell;
     state_owner = (state_side) h.owner;
@@ -2730,7 +2886,30 @@ size_t qwen4exp::state_read(const void * src, size_t size, uint32_t flags) {
     ver_rows = 0;
     mtp_spec_active = false;
     reset_mtp_state();
-    reset_df2_state();
+    if (blob_partial) {
+        // Keep the warm DFlash2 historical Draft KV ring up to the restored position!
+        int32_t restored_pos_from = 0;
+        if (h.cell > 0 && pos_hist.size() >= (size_t) h.cell * 4) {
+            const size_t b0 = (size_t) (h.cell - 1) * 4;
+            restored_pos_from = std::max({ pos_hist[b0], pos_hist[b0 + 1], pos_hist[b0 + 2] }) + 1;
+        }
+        if (df2.ready) {
+            df2_trim_from(restored_pos_from);
+        }
+        df2.pending_nprev      = 0;
+        df2.pending_prev_c0    = 0;
+        df2.last_v8_rows       = 0;
+        df2.accept_ctx_n       = 0;
+        df2.defer_commit_valid = false;
+        df2.last_anchor_id     = -1;
+        df2.tok_embd_preloaded = false;
+        df2.ple_embd_preloaded = false;
+        df2.tail_ctx_pos.clear();
+        df2.tail_ctx_raw.clear();
+    } else {
+        sequence_uid = h.sequence_uid ? h.sequence_uid : next_q4e_sequence_uid();
+        reset_df2_state();
+    }
     sequence_decode_dumped = false;
     dump_group = false;
     dump_pages = 0;
@@ -7111,6 +7290,14 @@ void qwen4exp::ensure_df2_ready() {
             GGML_ABORT("axera qwen4exp dflash2: bad stat on %s\n", npu_bin_path.c_str());
         }
         const size_t fbytes = (size_t) st.st_size;
+        if (nvfp4_head.own_bank_cmm) {
+            // Release standalone NVFP4 lm_head bank (286 MiB) before allocating dflash2 npu_bank_cmm;
+            // init_dec_head_nvfp4(true) below re-binds lm_w/lm_s/lm_s2 as zero-copy views into df2.npu_banks.
+            nvfp4_head.lm_w.reset();
+            nvfp4_head.lm_s.reset();
+            nvfp4_head.lm_s2.reset();
+            nvfp4_head.own_bank_cmm.reset();
+        }
         df2.npu_bank_cmm = axera_cmm_alloc_raw(fbytes);
         constexpr size_t CHUNK = 32u << 20;
         const int64_t nchunks = (int64_t) ((fbytes + CHUNK - 1) / CHUNK);
@@ -8868,42 +9055,24 @@ void qwen4exp::publish_many(const axera_cmm & out, const int * src_rows, const i
     const size_t row_b = (size_t) vocab * sizeof(float);
     const uint8_t * base = (const uint8_t *) out->vir;
 
-    bool src_contig = true;
-    for (int i = 1; i < n; ++i) {
-        if (src_rows[i] != src_rows[0] + i) {
-            src_contig = false;
-            break;
-        }
-    }
-    if (src_contig) {
-        axera_timer ti("qwen4exp host_publish_invalidate");
-        invalidate_range(out, (void *) (base + (size_t) src_rows[0] * row_b), (size_t) n * row_b);
-        ti.stop();
-    } else {
-        axera_timer ti("qwen4exp host_publish_invalidate");
-        for (int i = 0; i < n; ++i) {
-            invalidate_range(out, (void *) (base + (size_t) src_rows[i] * row_b), row_b);
-        }
-        ti.stop();
-    }
-
-    bool dst_contig = logits->nb[1] == (int64_t) row_b;
-    for (int i = 1; i < n && dst_contig; ++i) {
-        if (graph_rows[i] != graph_rows[0] + i) {
-            dst_contig = false;
-        }
-    }
-    if (src_contig && dst_contig) {
-        axera_timer tm("qwen4exp host_publish_memcpy");
-        memcpy((char *) logits->data + (size_t) graph_rows[0] * logits->nb[1],
-               base + (size_t) src_rows[0] * row_b, (size_t) n * row_b);
+    if (n >= 2) {
+        // Parallel per-row invalidate + memcpy across host pool (e.g. 8 x 993 KB Verify8 logits on 16x A55).
+        axera_timer tm("qwen4exp host_publish_par");
+        axera_host_pool().run(n, [&](int64_t i) {
+            const uint8_t * s = base + (size_t) src_rows[i] * row_b;
+            char *          d = (char *) logits->data + (size_t) graph_rows[i] * logits->nb[1];
+            invalidate_range(out, (void *) s, row_b);
+            memcpy(d, s, row_b);
+        });
         tm.stop();
     } else {
+        const uint8_t * s = base + (size_t) src_rows[0] * row_b;
+        char *          d = (char *) logits->data + (size_t) graph_rows[0] * logits->nb[1];
+        axera_timer ti("qwen4exp host_publish_invalidate");
+        invalidate_range(out, (void *) s, row_b);
+        ti.stop();
         axera_timer tm("qwen4exp host_publish_memcpy");
-        for (int i = 0; i < n; ++i) {
-            memcpy((char *) logits->data + (size_t) graph_rows[i] * logits->nb[1],
-                   base + (size_t) src_rows[i] * row_b, row_b);
-        }
+        memcpy(d, s, row_b);
         tm.stop();
     }
     for (int i = 0; i < n; ++i) {
@@ -8923,13 +9092,10 @@ void qwen4exp::publish_many(const axera_cmm & out, const int * src_rows, const i
                 hi = d + row_b;
             }
         }
-        const size_t span = (size_t) (hi - lo);
-        {
-            axera_timer tf("qwen4exp host_publish_flush");
-            ctx->flush(lo, span);
-        }
+        // Only the host CPU reads these logits back during sampling: no CMM write-back needed,
+        // and clean_epoch skips redundant flush/invalidate in ggml_backend_axera_buffer_get_tensor().
         ctx->clean_p     = lo;
-        ctx->clean_n     = span;
+        ctx->clean_n     = (size_t) (hi - lo);
         ctx->clean_epoch = axera_graph_epoch;
     }
 }
@@ -9280,6 +9446,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             reset_state();
         }
         ++sequence_id;
+        sequence_uid = next_q4e_sequence_uid();
         sequence_decode_dumped = false;
         if (nondet_capture) {
             using qwen4exp_nondet::fnv1a;

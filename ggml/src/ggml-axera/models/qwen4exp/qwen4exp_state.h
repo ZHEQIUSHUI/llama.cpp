@@ -64,6 +64,12 @@ size_t qsa_reset_bytes(const std::string & name, size_t bank_bytes, int layers, 
 // prefix is a single span from byte 0.
 size_t qsa_paged_prefix_bytes(size_t bank_bytes, int pages, int64_t cells);
 
+// Byte offset and byte length of the single active page of a paged QSA bank
+// (such as ``qsa_raw_tail``) at ``cell``.  Returns used_bytes = 0 when
+// ``cell == pages * 256`` (full context).
+void qsa_paged_active_tail_slice(size_t bank_bytes, int pages, int64_t cell,
+                                 size_t & byte_offset, size_t & used_bytes);
+
 // memset to zero followed by a cache flush.  When invalidate is false, the
 // caller promises that the whole range is overwritten by the memset, so stale
 // cache lines cannot survive.  That saves the invalidate pass on a large CMM

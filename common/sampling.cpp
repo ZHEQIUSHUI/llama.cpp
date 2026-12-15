@@ -139,6 +139,10 @@ struct common_sampler {
     // greedy decoding with no sampler that can change the argmax (see common_sampler_init): the token of the largest
     // logit straight from the logits, without the candidate array over the vocabulary and the chain
     bool greedy_fast = false;
+    // greedy chain with optional grammar / idle reasoning-budget: fast argmax + single-token grammar rejection check
+    bool greedy_fast_grmr = false;
+    // exact parallel top-K pre-filter when top_k <= 64 leads the active chain (skips 248K struct fill + nth_element)
+    int32_t topk_fast_k = 0;
     // pure greedy chain and the combined lm_head wrote an NPU argmax: take its (id, logit), not the full row
     bool npu_argmax = false;
     // (greedy_fast) the logit-bias sampler's biases, added in the argmax: one per token (the sum of its biases), in
@@ -760,6 +764,8 @@ struct common_sampler * common_sampler_init(
         /* .cur     = */ {},
         /* .cur_p   = */ {},
         /* .greedy_fast = */ false,
+        /* .greedy_fast_grmr = */ false,
+        /* .topk_fast_k = */ 0,
         /* .npu_argmax  = */ false,
         /* .fast_bias   = */ fast_bias,
         // mix it, the chain and the draft are seeded from this one too
@@ -782,9 +788,49 @@ struct common_sampler * common_sampler_init(
         return e == nullptr || strcmp(e, "0") != 0;
     }();
     result->greedy_fast = fast_env && greedy_chain && !grmr && !rbudget && !params.backend_sampling;
-    LOG_INF("%s: greedy fast path %s (greedy chain %d, %zu logit biases, grammar %d, reasoning budget %d, backend sampling %d)\n",
+    result->greedy_fast_grmr = fast_env && greedy_chain && !result->greedy_fast && !params.backend_sampling;
+    if (fast_env && !greedy_chain && params.mirostat == 0 && params.n_probs == 0 &&
+            !params.backend_sampling && fast_bias.empty() &&
+            params.top_k > 0 && params.top_k <= 64 && params.top_k >= (int32_t) params.min_keep) {
+        bool ok = true;
+        bool seen_topk = false;
+        for (const auto & cnstr : params.samplers) {
+            switch (cnstr) {
+                case COMMON_SAMPLER_TYPE_TOP_K:
+                    seen_topk = true;
+                    break;
+                case COMMON_SAMPLER_TYPE_PENALTIES:
+                    ok = ok && (params.penalty_last_n == 0 || (params.penalty_repeat == 1.0f &&
+                                params.penalty_freq == 0.0f && params.penalty_present == 0.0f));
+                    break;
+                case COMMON_SAMPLER_TYPE_DRY:
+                    ok = ok && params.dry_multiplier == 0.0f;
+                    break;
+                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    ok = ok && params.top_n_sigma <= 0.0f;
+                    break;
+                case COMMON_SAMPLER_TYPE_TOP_P:
+                case COMMON_SAMPLER_TYPE_MIN_P:
+                case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                case COMMON_SAMPLER_TYPE_XTC:
+                case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                    // Any active filter before top_k could alter top_k membership; only allow them after top_k.
+                    if (!seen_topk) {
+                        ok = false;
+                    }
+                    break;
+                default: // infill, adaptive-p
+                    ok = false;
+                    break;
+            }
+        }
+        if (ok && seen_topk) {
+            result->topk_fast_k = params.top_k;
+        }
+    }
+    LOG_INF("%s: greedy fast path %s (greedy chain %d, %zu logit biases, grammar %d, reasoning budget %d, backend sampling %d, topk_fast %d)\n",
             __func__, result->greedy_fast ? "on" : "off", greedy_chain, fast_bias.size(), grmr != nullptr, rbudget != nullptr,
-            params.backend_sampling);
+            params.backend_sampling, result->topk_fast_k);
 
     // the fused lm_head.topk: the backend applies the penalty state and keeps the exact top-K, and the chain above runs
     // on those candidates. Only when every sampler in it is covered exactly (see npu_plan_chain).
@@ -948,6 +994,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .greedy_fast = */ gsmpl->greedy_fast,
+        /* .greedy_fast_grmr = */ gsmpl->greedy_fast_grmr,
+        /* .topk_fast_k = */ gsmpl->topk_fast_k,
         /* .npu_argmax  = */ gsmpl->npu_argmax,
         /* .fast_bias   = */ gsmpl->fast_bias,
         /* .rng     = */ gsmpl->rng,
@@ -1093,18 +1141,22 @@ static int first_of(const float * x, int b, int e, float m) {
     return -1;
 }
 
-// the greedy fast path's argmax over a vocabulary row (1 MB for 248k tokens): the maximum in parts on persistent
-// workers, then only the winning part is scanned again for the first index
+// the greedy / top-K fast path over a vocabulary row (1 MB for 248k tokens): persistent 16-thread pool
+// (15 workers + caller = 16 threads matching AX8860's 16x Cortex-A55 cores).
 struct argmax_pool {
-    static constexpr int     NW = 15; // workers; the caller takes part 0 (16 threads for a 1 MiB row)
+    static constexpr int     NW    = 15; // workers; the caller takes part 0
+    static constexpr int     MAX_K = 64;
     std::mutex               mu;
     std::condition_variable  cv;
     std::vector<std::thread> th;
     const float *            x     = nullptr;
     int                      n     = 0;
+    int                      req_k = 0; // 0 = argmax, >0 = top-K
     int64_t                  gen   = 0;
     std::atomic<int>         left{ 0 };
     float                    part[NW + 1];
+    llama_token_data         part_tk[NW + 1][MAX_K];
+    int                      part_tk_n[NW + 1];
 
     argmax_pool() {
         for (int w = 1; w <= NW; ++w) {
@@ -1115,7 +1167,11 @@ struct argmax_pool {
                     cv.wait(lk, [&] { return gen != seen; });
                     seen = gen;
                     lk.unlock();
-                    part[w] = run(w);
+                    if (req_k > 0) {
+                        part_tk_n[w] = run_topk(w, req_k, part_tk[w]);
+                    } else {
+                        part[w] = run(w);
+                    }
                     left.fetch_sub(1, std::memory_order_release);
                 }
             });
@@ -1126,6 +1182,69 @@ struct argmax_pool {
         const int per = (n + NW) / (NW + 1);
         const int b = std::min(n, w * per), e = std::min(n, b + per);
         return max_of(x + b, e - b);
+    }
+    static int scan_topk_range(const float * v, int b, int e, int K, llama_token_data * dst) {
+        if (b >= e || K <= 0) {
+            return 0;
+        }
+        int cnt = 0;
+        int i = b;
+        for (; i < e && cnt < K; ++i) {
+            dst[cnt++] = llama_token_data{ (llama_token) i, v[i], 0.0f };
+        }
+        if (i >= e) {
+            return cnt;
+        }
+        auto find_min = [&]() -> int {
+            int mi = 0;
+            for (int k = 1; k < K; ++k) {
+                if (dst[k].logit < dst[mi].logit || (dst[k].logit == dst[mi].logit && dst[k].id > dst[mi].id)) {
+                    mi = k;
+                }
+            }
+            return mi;
+        };
+        int   mi     = find_min();
+        float thresh = dst[mi].logit;
+        auto  push   = [&](int idx, float val) {
+            if (val > thresh || (val == thresh && idx < dst[mi].id)) {
+                dst[mi] = llama_token_data{ (llama_token) idx, val, 0.0f };
+                mi      = find_min();
+                thresh  = dst[mi].logit;
+            }
+        };
+#if defined(__ARM_NEON)
+        float32x4_t tv = vdupq_n_f32(thresh);
+        for (; i + 16 <= e; i += 16) {
+            const float32x4_t v0 = vld1q_f32(v + i);
+            const float32x4_t v1 = vld1q_f32(v + i + 4);
+            const float32x4_t v2 = vld1q_f32(v + i + 8);
+            const float32x4_t v3 = vld1q_f32(v + i + 12);
+            const uint32x4_t  m0 = vcgtq_f32(v0, tv);
+            const uint32x4_t  m1 = vcgtq_f32(v1, tv);
+            const uint32x4_t  m2 = vcgtq_f32(v2, tv);
+            const uint32x4_t  m3 = vcgtq_f32(v3, tv);
+            if (vmaxvq_u32(vorrq_u32(vorrq_u32(m0, m1), vorrq_u32(m2, m3)))) {
+                for (int j = i; j < i + 16; ++j) {
+                    if (v[j] > thresh) {
+                        push(j, v[j]);
+                    }
+                }
+                tv = vdupq_n_f32(thresh);
+            }
+        }
+#endif
+        for (; i < e; ++i) {
+            if (v[i] > thresh) {
+                push(i, v[i]);
+            }
+        }
+        return cnt;
+    }
+    int run_topk(int w, int K, llama_token_data * dst) const {
+        const int per = (n + NW) / (NW + 1);
+        const int b = std::min(n, w * per), e = std::min(n, b + per);
+        return scan_topk_range(x, b, e, K, dst);
     }
     llama_token argmax(const float * v, int nv, float * best_v) {
         if (nv < 65536) {
@@ -1140,8 +1259,9 @@ struct argmax_pool {
         }
         {
             std::lock_guard<std::mutex> lk(mu);
-            x = v;
-            n = nv;
+            x     = v;
+            n     = nv;
+            req_k = 0;
             left.store(NW, std::memory_order_relaxed);
             ++gen;
         }
@@ -1164,7 +1284,49 @@ struct argmax_pool {
         }
         return first_of(v, w0 * per, std::min(nv, w0 * per + per), m);
     }
+    void topk(const float * v, int nv, int K, std::vector<llama_token_data> & out) {
+        K = std::min(std::min(K, MAX_K), nv);
+        auto cmp = [](const llama_token_data & a, const llama_token_data & b) {
+            return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+        };
+        if (nv < 4096) {
+            out.resize((size_t) K);
+            const int got = scan_topk_range(v, 0, nv, K, out.data());
+            out.resize((size_t) got);
+            std::sort(out.begin(), out.end(), cmp);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            x     = v;
+            n     = nv;
+            req_k = K;
+            left.store(NW, std::memory_order_relaxed);
+            ++gen;
+        }
+        cv.notify_all();
+        part_tk_n[0] = run_topk(0, K, part_tk[0]);
+        while (left.load(std::memory_order_acquire) > 0) {
+        }
+        llama_token_data merged[(NW + 1) * MAX_K];
+        int total = 0;
+        for (int w = 0; w <= NW; ++w) {
+            const int cnt = part_tk_n[w];
+            if (cnt > 0) {
+                std::memcpy(merged + total, part_tk[w], (size_t) cnt * sizeof(llama_token_data));
+                total += cnt;
+            }
+        }
+        const int keep = std::min(K, total);
+        std::partial_sort(merged, merged + keep, merged + total, cmp);
+        out.assign(merged, merged + keep);
+    }
 };
+
+static argmax_pool & get_argmax_pool() {
+    static argmax_pool & pool = *new argmax_pool; // (never destroyed: its workers wait on its condition variable)
+    return pool;
+}
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
@@ -1261,8 +1423,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
-    if (gsmpl->greedy_fast && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
-        !llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx)) {
+    const bool no_backend_smpl = llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        !llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx);
+    const bool rbudget_idle = !rbudget || !common_reasoning_budget_force(rbudget);
+    if ((gsmpl->greedy_fast || (gsmpl->greedy_fast_grmr && !grammar_first && rbudget_idle)) &&
+            !have_full && no_backend_smpl) {
         const float * logits  = llama_get_logits_ith(ctx, idx);
         const int     n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
         GGML_ASSERT(logits != nullptr);
@@ -1272,7 +1437,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         float       bv   = -INFINITY;
         llama_token i    = 0;
         if (gsmpl->fast_bias.empty()) {
-            static argmax_pool & pool = *new argmax_pool;  // (never destroyed: its workers wait on its condition variable)
+            argmax_pool & pool = get_argmax_pool();
             static const bool prof = getenv("LLAMA_GRAPH_PROF") != nullptr;
             static int64_t prof_n = 0, prof_us = 0;
             const int64_t  prof_t0 = prof ? ggml_time_us() : 0;
@@ -1308,7 +1473,51 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         gsmpl->cur.resize(1);
         gsmpl->cur[0] = llama_token_data{ best, bv, 1.0f };
         cur_p         = { gsmpl->cur.data(), 1, 0, true };
-        return best;
+        if (gsmpl->greedy_fast || !grammar_should_apply(gsmpl)) {
+            return best;
+        }
+        // greedy_fast_grmr: check single argmax token against grammar; fall back to full logits only on rejection
+        llama_token_data       single_token_data       = { best, 1.0f, 0.0f };
+        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+        llama_sampler_apply(grmr, &single_token_data_array);
+        if (single_token_data_array.data[0].logit != -INFINITY) {
+            return best;
+        }
+        gsmpl->set_logits(ctx, idx);
+        llama_sampler_apply(rbudget, &cur_p);
+        llama_sampler_apply(grmr, &cur_p);
+        llama_sampler_apply(chain, &cur_p);
+        GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+        return cur_p.data[cur_p.selected].id;
+    }
+
+    // Parallel exact top-K pre-filter for non-greedy sampling (e.g. Coding Agents with top_k=20 + grammar/rbudget):
+    // reduces 248K-vocab CPU scan + std::nth_element (~2.2 ms/tok) to ~0.08 ms/tok with bit-identical top-K distribution.
+    if (gsmpl->topk_fast_k > 0 && !have_full && !grammar_first && rbudget_idle && no_backend_smpl) {
+        const float * logits  = llama_get_logits_ith(ctx, idx);
+        const int     n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        GGML_ASSERT(logits != nullptr);
+        argmax_pool & pool = get_argmax_pool();
+        pool.topk(logits, n_vocab, gsmpl->topk_fast_k, gsmpl->cur);
+        cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, true };
+        llama_sampler_apply(chain, &cur_p);
+        id = cur_p.data[cur_p.selected].id;
+        if (!grammar_should_apply(gsmpl)) {
+            return id;
+        }
+        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+        llama_sampler_apply(grmr, &single_token_data_array);
+        if (single_token_data_array.data[0].logit != -INFINITY) {
+            return id;
+        }
+        // Rejected by grammar: fall through to full-vocab grammar-first resampling below
+        gsmpl->set_logits(ctx, idx);
+        llama_sampler_apply(rbudget, &cur_p);
+        llama_sampler_apply(grmr, &cur_p);
+        llama_sampler_apply(chain, &cur_p);
+        GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+        return cur_p.data[cur_p.selected].id;
     }
 
     if (!have_full) {

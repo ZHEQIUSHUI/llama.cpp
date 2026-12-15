@@ -515,7 +515,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
-        if (!find_slot(ubatch)) {
+        if (!find_slot(ubatch, /* warn = */ false)) {
             success = false;
             break;
         }
@@ -529,7 +529,7 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     return success;
 }
 
-bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
+bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool warn) {
     std::vector<std::pair<uint32_t, uint32_t>> seq_runs;
     if (ubatch.equal_seqs()) {
         seq_runs.reserve(ubatch.n_seqs);
@@ -693,7 +693,16 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (cell.pos >= 0 && last_pos != cell.pos + (llama_pos) slen) {
+        bool consecutive = (last_pos == cell.pos + (llama_pos) slen);
+        if (!consecutive && hparams.use_mrope() && slen > 0) {
+            // 2D/3D M-RoPE multimodal batches share temporal positions across spatial patch tokens
+            // and jump by max(H, W) after an image block; only backtracking is unexpected.
+            const llama_pos first_pos = ubatch.pos[i];
+            if (first_pos >= cell.pos && last_pos >= first_pos) {
+                consecutive = true;
+            }
+        }
+        if (warn && cell.pos >= 0 && !consecutive) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
