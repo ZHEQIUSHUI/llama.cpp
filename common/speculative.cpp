@@ -148,16 +148,34 @@ static int spec_dflash2_draft_direct(int32_t anchor_id, int32_t anchor_pos, int 
     return (api && api->dflash2_draft_direct) ? api->dflash2_draft_direct(anchor_id, anchor_pos, n_max, p_min, out_ids) : -1;
 }
 
-static void spec_dflash2_notify_accept(int n_accepted_total, int32_t next_pos) {
+static int spec_dflash2_draft_direct_batch(int n_reqs, const int32_t * seq_ids, const int32_t * anchor_ids,
+                                           const int32_t * anchor_pos, const int * n_max, float p_min,
+                                           int32_t * out_ids, int * out_got) {
     const ggml_axera_argmax * api = spec_axera_api();
-    if (api && api->dflash2_notify_accept) {
+    if (api && api->dflash2_draft_direct_batch) {
+        return api->dflash2_draft_direct_batch(n_reqs, seq_ids, anchor_ids, anchor_pos, n_max, p_min, out_ids, out_got);
+    }
+    if (n_reqs == 1 && api && api->dflash2_draft_direct) {
+        out_got[0] = api->dflash2_draft_direct(anchor_ids[0], anchor_pos[0], n_max[0], p_min, out_ids);
+        return out_got[0] >= 0 ? 1 : -1;
+    }
+    return -1;
+}
+
+static void spec_dflash2_notify_accept_seq(int32_t seq_id, int n_accepted_total, int32_t next_pos) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    if (api && api->dflash2_notify_accept_seq) {
+        api->dflash2_notify_accept_seq(seq_id, n_accepted_total, next_pos);
+    } else if (api && api->dflash2_notify_accept && seq_id == 0) {
         api->dflash2_notify_accept(n_accepted_total, next_pos);
     }
 }
 
-void common_speculative_dflash2_set_prefill_rem(int64_t rem_after) {
+void common_speculative_dflash2_set_prefill_rem(int64_t rem_after, int32_t seq_id) {
     const ggml_axera_argmax * api = spec_axera_api();
-    if (api && api->dflash2_set_prefill_rem) {
+    if (api && api->dflash2_set_prefill_rem_seq) {
+        api->dflash2_set_prefill_rem_seq(seq_id, rem_after);
+    } else if (api && api->dflash2_set_prefill_rem) {
         api->dflash2_set_prefill_rem(rem_after);
     }
 }
@@ -1171,6 +1189,19 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        static const int direct_max_conc = [] {
+            const char * e = std::getenv("LLAMA_DFLASH_DIRECT_MAX_CONC");
+            return e && *e ? std::atoi(e) : 0;  // 0 = unlimited (up to n_seq)
+        }();
+        std::vector<int32_t> req_sids;
+        std::vector<int32_t> req_anchors;
+        std::vector<int32_t> req_pos;
+        std::vector<int>     req_want;
+        req_sids.reserve(n_seq);
+        req_anchors.reserve(n_seq);
+        req_pos.reserve(n_seq);
+        req_want.reserve(n_seq);
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1182,8 +1213,6 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
             if (want <= 0) {
                 continue;
             }
-            // Adaptive n_max: on low-AL chat, drafting 3..5 tokens instead of 7 lets Verify8 skip
-            // ~12-18 inactive-row MoE experts (~5-8 ms/round savings) while high-AL code/math keeps 7.
             if (adaptive_n && ema_rounds[(size_t) seq_id] >= 3 && want > 3) {
                 const float ema = ema_acc[(size_t) seq_id];
                 if (ema < 1.3f) {
@@ -1194,16 +1223,57 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
                     want = std::min(want, 5);
                 }
             }
+            req_sids.push_back((int32_t) seq_id);
+            req_anchors.push_back((int32_t) dp.id_last);
+            req_pos.push_back(pos0);
+            req_want.push_back(want);
+        }
+        const int n_reqs = (int) req_sids.size();
+        if (n_reqs == 0) {
+            return;
+        }
+        // Optional concurrency threshold to drop straight into dec_loop40_batch8 plain decode above max_conc
+        if (direct_max_conc > 0 && n_reqs > direct_max_conc) {
+            for (int r = 0; r < n_reqs; ++r) {
+                last_drafted[(size_t) req_sids[(size_t) r]] = 0;
+            }
+            return;
+        }
+        if (n_reqs == 1 && req_sids[0] == 0) {
             int32_t ids[7] = {};
-            const int got = spec_dflash2_draft_direct(dp.id_last, pos0, want, params.p_min, ids);
-            last_drafted[(size_t) seq_id] = std::max(0, got);
+            const int got = spec_dflash2_draft_direct(req_anchors[0], req_pos[0], req_want[0], params.p_min, ids);
+            last_drafted[0] = std::max(0, got);
+            if (got > 0) {
+                auto & result = *dparams[0].result;
+                result.reserve((size_t) got);
+                for (int i = 0; i < got; ++i) {
+                    result.push_back((llama_token) ids[i]);
+                }
+                if ((int) result.size() < params.n_min) {
+                    result.clear();
+                }
+            }
+            return;
+        }
+        std::vector<int32_t> out_ids((size_t) n_reqs * 7, 0);
+        std::vector<int>     out_got((size_t) n_reqs, 0);
+        const int ok = spec_dflash2_draft_direct_batch(
+            n_reqs, req_sids.data(), req_anchors.data(), req_pos.data(),
+            req_want.data(), params.p_min, out_ids.data(), out_got.data());
+        if (ok < 0) {
+            return;
+        }
+        for (int r = 0; r < n_reqs; ++r) {
+            const int32_t sid = req_sids[(size_t) r];
+            const int got = out_got[(size_t) r];
+            last_drafted[(size_t) sid] = std::max(0, got);
             if (got <= 0) {
                 continue;
             }
-            auto & result = *dp.result;
+            auto & result = *dparams[(size_t) sid].result;
             result.reserve((size_t) got);
             for (int i = 0; i < got; ++i) {
-                result.push_back((llama_token) ids[i]);
+                result.push_back((llama_token) out_ids[(size_t) r * 7 + (size_t) i]);
             }
             if ((int) result.size() < params.n_min) {
                 result.clear();
@@ -1217,7 +1287,7 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
         }
         const size_t sid = (size_t) seq_id;
         const int n_total = (int) n_accepted + 1;
-        spec_dflash2_notify_accept(n_total, last_pos0[sid] + n_total);
+        spec_dflash2_notify_accept_seq((int32_t) seq_id, n_total, last_pos0[sid] + n_total);
         // If we hit the reduced draft ceiling, boost the EMA so a shift into code/math scales right back to 7.
         float eff = (float) n_accepted;
         if (last_drafted[sid] > 0 && (int) n_accepted >= last_drafted[sid] && last_drafted[sid] < n_max) {

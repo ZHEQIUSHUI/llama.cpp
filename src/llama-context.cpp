@@ -464,12 +464,10 @@ llama_context::llama_context(
             ctx_seq_fn(cparams.n_ctx_seq);
         }
 
-        // The Qwen4 adapter sizes its paged QSA state from this value.  Pass
-        // the per-sequence padded context so a -c below the package maximum
-        // does not allocate the maximum-sized bank.
+        // The Qwen4 adapter sizes its paged QSA pool from total n_ctx (equals n_ctx_seq when n_seq_max == 1).
         auto * nctx_fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_ctx");
         if (nctx_fn) {
-            nctx_fn(cparams.n_ctx_seq);
+            nctx_fn(cparams.n_ctx);
         }
 
         auto * limit_fn = (uint32_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_n_seq_max_limit");
@@ -2452,6 +2450,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t  dp_t6          = 0;
     uint32_t n_ubatch_last  = 0;
 
+    auto set_argmax_direct = [&](bool ok) {
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (void (*)(bool))
+                ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_set_argmax_direct_ok");
+            if (fn) {
+                fn(ok);
+            }
+        }
+    };
+    struct argmax_direct_guard {
+        decltype(set_argmax_direct) & fn;
+        ~argmax_direct_guard() { fn(true); }
+    } argmax_direct_reset{ set_argmax_direct };
+
     do {
         const auto & ubatch = mctx->get_ubatch();
         n_ubatch_last = ubatch.n_tokens;
@@ -2471,6 +2483,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
         }
+
+        const bool argmax_direct_ok =
+            n_outputs_prev == 0 && n_outputs_all == n_outputs && ubatch.n_tokens == (uint32_t) n_outputs;
+        set_argmax_direct(argmax_direct_ok);
 
         ggml_status status;
 
@@ -4267,6 +4283,24 @@ static void * llama_backend_state_proc(ggml_backend_t backend, const char * name
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    struct seq_scope {
+        std::vector<void (*)(int32_t)> fns;
+        explicit seq_scope(const std::vector<ggml_backend_ptr> & bs, int32_t sid) {
+            for (const auto & b : bs) {
+                auto * fn = (void (*)(int32_t)) llama_backend_state_proc(b.get(), "ggml_backend_set_state_seq_id");
+                if (fn) {
+                    fn(sid);
+                    fns.push_back(fn);
+                }
+            }
+        }
+        ~seq_scope() {
+            for (auto * fn : fns) {
+                fn(0);
+            }
+        }
+    } scope(backends, (int32_t) seq_id);
+
     if (memory) {
         const llama_pos pmax = memory->seq_pos_max(seq_id);
         if (pmax >= 0) {
@@ -4287,6 +4321,24 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    struct seq_scope {
+        std::vector<void (*)(int32_t)> fns;
+        explicit seq_scope(const std::vector<ggml_backend_ptr> & bs, int32_t sid) {
+            for (const auto & b : bs) {
+                auto * fn = (void (*)(int32_t)) llama_backend_state_proc(b.get(), "ggml_backend_set_state_seq_id");
+                if (fn) {
+                    fn(sid);
+                    fns.push_back(fn);
+                }
+            }
+        }
+        ~seq_scope() {
+            for (auto * fn : fns) {
+                fn(0);
+            }
+        }
+    } scope(backends, (int32_t) seq_id);
+
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }

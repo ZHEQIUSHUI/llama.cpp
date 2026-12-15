@@ -897,6 +897,10 @@ struct common_sampler * common_sampler_init(
     return result;
 }
 
+bool common_sampler_uses_npu_argmax(const struct common_sampler * gsmpl) {
+    return gsmpl && gsmpl->npu_argmax && gsmpl->fast_bias.empty();
+}
+
 void common_sampler_free(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;

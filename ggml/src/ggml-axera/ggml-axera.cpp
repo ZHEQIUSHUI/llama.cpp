@@ -477,6 +477,28 @@ static int ggml_backend_axera_last_state_status(ggml_backend_t backend) {
 static std::atomic<uint32_t> g_axera_n_seq_max{ 0 };
 static std::atomic<uint32_t> g_axera_n_ctx_seq{ 0 };
 static thread_local std::vector<int32_t> g_axera_ubatch_sids;
+static thread_local int32_t              g_axera_state_seq_id = 0;
+
+static void ggml_backend_axera_set_state_seq_id(int32_t seq_id) {
+    g_axera_state_seq_id = seq_id >= 0 ? seq_id : 0;
+}
+
+int32_t axera_state_seq_id() {
+    return g_axera_state_seq_id;
+}
+
+static bool ggml_backend_axera_supports_multi_slot_state() {
+    const axera::manifest * m = axera::kernels();
+    return m && m->model == "qwen4_moe";
+}
+
+static void ggml_backend_axera_set_argmax_direct_ok(bool ok) {
+    axera::argmax_set_direct_ok(ok);
+}
+
+static void ggml_backend_axera_set_argmax_batch_mode(int mode) {
+    axera::argmax_set_batch_mode(mode);
+}
 
 static void ggml_backend_axera_set_n_seq_max(uint32_t n) {
     uint32_t cur = g_axera_n_seq_max.load();
@@ -494,6 +516,9 @@ static void ggml_backend_axera_set_ubatch_seq_ids(const int32_t * ids, uint32_t 
 
 static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
     const axera::manifest * m = axera::kernels();
+    if (m && m->model == "qwen4_moe") {
+        return 8;
+    }
     if (m && m->has("decode.batch")) {
         const auto & ins = m->kernels.at("decode.batch").in;
         for (const auto & d : ins) {
@@ -583,6 +608,24 @@ static void argmax_dflash2_set_prefill_rem_c(int64_t rem_after) {
     axera::dflash2_set_prefill_rem(rem_after);
 }
 
+static int argmax_dflash2_draft_direct_batch_c(int n_reqs, const int32_t * seq_ids, const int32_t * anchor_ids,
+                                               const int32_t * anchor_pos, const int * n_max, float p_min,
+                                               int32_t * out_ids, int * out_got) {
+    return axera::dflash2_draft_direct_batch(n_reqs, seq_ids, anchor_ids, anchor_pos, n_max, p_min, out_ids, out_got);
+}
+
+static void argmax_dflash2_notify_accept_seq_c(int32_t seq_id, int n_accepted_total, int32_t next_pos) {
+    axera::dflash2_notify_accept_seq(seq_id, n_accepted_total, next_pos);
+}
+
+static void argmax_dflash2_notify_reset_seq_c(int32_t seq_id, int32_t pos_from) {
+    axera::dflash2_notify_reset_seq(seq_id, pos_from);
+}
+
+static void argmax_dflash2_set_prefill_rem_seq_c(int32_t seq_id, int64_t rem_after) {
+    axera::dflash2_set_prefill_rem_seq(seq_id, rem_after);
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -600,6 +643,10 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .dflash2_notify_accept = */ argmax_dflash2_notify_accept_c,
     /* .dflash2_notify_reset = */ argmax_dflash2_notify_reset_c,
     /* .dflash2_set_prefill_rem = */ argmax_dflash2_set_prefill_rem_c,
+    /* .dflash2_draft_direct_batch = */ argmax_dflash2_draft_direct_batch_c,
+    /* .dflash2_notify_accept_seq = */ argmax_dflash2_notify_accept_seq_c,
+    /* .dflash2_notify_reset_seq = */ argmax_dflash2_notify_reset_seq_c,
+    /* .dflash2_set_prefill_rem_seq = */ argmax_dflash2_set_prefill_rem_seq_c,
 };
 
 static int dflash_active_c() {
@@ -853,6 +900,18 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_set_ubatch_seq_ids") == 0) {
         return (void *) ggml_backend_axera_set_ubatch_seq_ids;
+    }
+    if (strcmp(name, "ggml_backend_set_state_seq_id") == 0) {
+        return (void *) ggml_backend_axera_set_state_seq_id;
+    }
+    if (strcmp(name, "ggml_backend_supports_multi_slot_state") == 0) {
+        return (void *) ggml_backend_axera_supports_multi_slot_state;
+    }
+    if (strcmp(name, "ggml_backend_set_argmax_direct_ok") == 0) {
+        return (void *) ggml_backend_axera_set_argmax_direct_ok;
+    }
+    if (strcmp(name, "ggml_backend_set_argmax_batch_mode") == 0) {
+        return (void *) ggml_backend_axera_set_argmax_batch_mode;
     }
     if (strcmp(name, "ggml_backend_get_n_seq_max_limit") == 0) {
         return (void *) ggml_backend_axera_get_n_seq_max_limit;

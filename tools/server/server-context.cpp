@@ -5350,8 +5350,13 @@ private:
                         const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
                         return e ? atoi(e) != 0 : true;
                     }();
+                    static const bool axera_multi_slot_state = [] {
+                        ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+                        auto * fn = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_supports_multi_slot_state") : nullptr;
+                        return fn && fn();
+                    }();
                     if (ggml_backend_reg_by_name("AXERA") != nullptr &&
-                            (!ckpt_axera_enable || params_base.n_parallel != 1)) {
+                            (!ckpt_axera_enable || (params_base.n_parallel != 1 && !axera_multi_slot_state))) {
                         do_checkpoint = false;
                     }
 
@@ -5733,22 +5738,53 @@ private:
         }
 
         bool has_output = false;
+        bool argmax_all_greedy = true;
         for (int i = off; i < off + batch.view.size(); ++i) {
-            has_output |= batch.tokens[i].output;
+            if (batch.tokens[i].output) {
+                has_output = true;
+                const int32_t sid = batch.tokens[i].id_slot;
+                if (sid < 0 || (size_t) sid >= slots.size() || !common_sampler_uses_npu_argmax(slots[(size_t) sid].smpl.get())) {
+                    argmax_all_greedy = false;
+                }
+            }
+        }
+        static auto * axera_set_argmax_batch_mode = []() -> void (*)(int) {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+            return reg ? (void (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_argmax_batch_mode") : nullptr;
+        }();
+        if (axera_set_argmax_batch_mode) {
+            axera_set_argmax_batch_mode((has_output && argmax_all_greedy) ? 1 : 0);
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int64_t df2_rem_after = 0;
-        if (spec_dflash_direct && batch.slot_batched && batch.slot_batched->task &&
-            (batch.slot_batched->state == SLOT_STATE_PROCESSING_PROMPT ||
-             batch.slot_batched->state == SLOT_STATE_DONE_PROMPT)) {
-            const int64_t rem_task  = std::max<int64_t>(0, (int64_t) batch.slot_batched->task->n_tokens() - (int64_t) batch.slot_batched->prompt.n_tokens());
-            const int64_t rem_batch = std::max<int64_t>(0, (int64_t) batch.size() - (int64_t) (off + batch.view.size()));
-            df2_rem_after = rem_task + rem_batch;
+        int32_t df2_rem_sid   = -1;
+        if (spec_dflash_direct && batch.view.size() > 0 && off < (int32_t) batch.tokens.size()) {
+            const int32_t sid0 = batch.tokens[off].id_slot;
+            bool same_slot = sid0 >= 0 && (size_t) sid0 < slots.size();
+            for (int32_t k = 1; same_slot && k < batch.view.size(); ++k) {
+                if (batch.tokens[off + k].id_slot != sid0) {
+                    same_slot = false;
+                }
+            }
+            if (same_slot) {
+                const auto & sl = slots[(size_t) sid0];
+                if (sl.task && (sl.state == SLOT_STATE_PROCESSING_PROMPT || sl.state == SLOT_STATE_DONE_PROMPT)) {
+                    const int64_t rem_task = std::max<int64_t>(0, (int64_t) sl.task->n_tokens() - (int64_t) sl.prompt.n_tokens());
+                    int64_t rem_batch = 0;
+                    for (int32_t k = off + batch.view.size(); k < (int32_t) batch.tokens.size(); ++k) {
+                        if (batch.tokens[k].id_slot == sid0) {
+                            ++rem_batch;
+                        }
+                    }
+                    df2_rem_after = rem_task + rem_batch;
+                    df2_rem_sid   = sid0;
+                }
+            }
         }
         if (spec_dflash_direct) {
-            common_speculative_dflash2_set_prefill_rem(df2_rem_after);
+            common_speculative_dflash2_set_prefill_rem(df2_rem_after, df2_rem_sid >= 0 ? df2_rem_sid : 0);
         }
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
@@ -5758,7 +5794,10 @@ private:
             }
         });
         if (spec_dflash_direct) {
-            common_speculative_dflash2_set_prefill_rem(0);
+            common_speculative_dflash2_set_prefill_rem(0, df2_rem_sid >= 0 ? df2_rem_sid : 0);
+        }
+        if (axera_set_argmax_batch_mode) {
+            axera_set_argmax_batch_mode(-1);
         }
 
         if (ret != 0) {
@@ -5985,8 +6024,13 @@ private:
                         const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
                         return e ? atoi(e) != 0 : true;
                     }();
+                    static const bool axera_multi_slot_state = [] {
+                        ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+                        auto * fn = reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_supports_multi_slot_state") : nullptr;
+                        return fn && fn();
+                    }();
                     const bool axera_ok = ggml_backend_reg_by_name("AXERA") == nullptr ||
-                        (ckpt_axera_enable && params_base.n_parallel == 1);
+                        (ckpt_axera_enable && (params_base.n_parallel == 1 || axera_multi_slot_state));
                     const bool do_eop_ckpt =
                         axera_ok &&
                         params_base.n_ctx_checkpoints > 0 &&

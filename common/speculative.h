@@ -141,4 +141,4 @@ using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_in
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
 
 // Optional hint for direct NPU DFlash2 prefill: remaining prompt tokens after the upcoming decode sub-batch.
-void common_speculative_dflash2_set_prefill_rem(int64_t rem_after);
+void common_speculative_dflash2_set_prefill_rem(int64_t rem_after, int32_t seq_id = 0);

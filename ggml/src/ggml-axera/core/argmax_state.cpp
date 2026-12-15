@@ -34,6 +34,8 @@ state & s() {
 
 static thread_local bool t_draft = false;
 static thread_local int  t_chain = 0;
+static thread_local bool t_argmax_direct_ok = true;
+static thread_local int  t_argmax_batch_mode = -1;  // -1: default (v.enabled), 0: force off, 1: force on (all slots greedy, no suppress)
 static std::mutex        g_chain_mu;
 static bool              g_chain_available = false;
 static std::vector<int32_t>   g_chain_ids;
@@ -181,6 +183,28 @@ int dflash2_draft_direct(int32_t anchor_id, int32_t anchor_pos, int n_max, float
     return fn ? fn(anchor_id, anchor_pos, n_max, p_min, out_ids, user) : -1;
 }
 
+int dflash2_draft_direct_batch(int n_reqs, const int32_t * seq_ids, const int32_t * anchor_ids,
+                               const int32_t * anchor_pos, const int * n_max, float p_min,
+                               int32_t * out_ids, int * out_got) {
+    dflash2_draft_direct_batch_fn bfn = nullptr;
+    dflash2_draft_direct_fn sfn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        bfn  = g_df2_hooks.draft_direct_batch;
+        sfn  = g_df2_hooks.draft_direct;
+        user = g_df2_hooks.user;
+    }
+    if (bfn) {
+        return bfn(n_reqs, seq_ids, anchor_ids, anchor_pos, n_max, p_min, out_ids, out_got, user);
+    }
+    if (sfn && n_reqs == 1) {
+        out_got[0] = sfn(anchor_ids[0], anchor_pos[0], n_max[0], p_min, out_ids, user);
+        return out_got[0] >= 0 ? 1 : -1;
+    }
+    return -1;
+}
+
 void dflash2_notify_accept(int n_accepted_total, int32_t next_pos) {
     dflash2_notify_accept_fn fn = nullptr;
     void * user = nullptr;
@@ -190,6 +214,23 @@ void dflash2_notify_accept(int n_accepted_total, int32_t next_pos) {
         user = g_df2_hooks.user;
     }
     if (fn) {
+        fn(n_accepted_total, next_pos, user);
+    }
+}
+
+void dflash2_notify_accept_seq(int32_t seq_id, int n_accepted_total, int32_t next_pos) {
+    dflash2_notify_accept_seq_fn sfn = nullptr;
+    dflash2_notify_accept_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        sfn  = g_df2_hooks.notify_accept_seq;
+        fn   = g_df2_hooks.notify_accept;
+        user = g_df2_hooks.user;
+    }
+    if (sfn) {
+        sfn(seq_id, n_accepted_total, next_pos, user);
+    } else if (fn && seq_id == 0) {
         fn(n_accepted_total, next_pos, user);
     }
 }
@@ -207,6 +248,23 @@ void dflash2_notify_reset(int32_t pos_from) {
     }
 }
 
+void dflash2_notify_reset_seq(int32_t seq_id, int32_t pos_from) {
+    dflash2_notify_reset_seq_fn sfn = nullptr;
+    dflash2_notify_reset_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        sfn  = g_df2_hooks.notify_reset_seq;
+        fn   = g_df2_hooks.notify_reset;
+        user = g_df2_hooks.user;
+    }
+    if (sfn) {
+        sfn(seq_id, pos_from, user);
+    } else if (fn && seq_id == 0) {
+        fn(pos_from, user);
+    }
+}
+
 void dflash2_set_prefill_rem(int64_t rem_after) {
     dflash2_set_prefill_rem_fn fn = nullptr;
     void * user = nullptr;
@@ -220,6 +278,23 @@ void dflash2_set_prefill_rem(int64_t rem_after) {
     }
 }
 
+void dflash2_set_prefill_rem_seq(int32_t seq_id, int64_t rem_after) {
+    dflash2_set_prefill_rem_seq_fn sfn = nullptr;
+    dflash2_set_prefill_rem_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        sfn  = g_df2_hooks.set_prefill_rem_seq;
+        fn   = g_df2_hooks.set_prefill_rem;
+        user = g_df2_hooks.user;
+    }
+    if (sfn) {
+        sfn(seq_id, rem_after, user);
+    } else if (fn) {
+        fn(rem_after, user);
+    }
+}
+
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
@@ -227,7 +302,7 @@ int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 16;
+    v.R = 64;
     v.pubs.clear();
     v.suppress.clear();
     if (ids && n > 0) {
@@ -252,15 +327,67 @@ void argmax_reset() {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 16;
+    v.R = 64;
     v.pubs.clear();
     v.suppress.clear();
 }
 
+void argmax_set_direct_ok(bool ok) {
+    t_argmax_direct_ok = ok;
+    if (!ok && !t_draft) {
+        state & v = s();
+        std::lock_guard<std::mutex> lk(v.mu);
+        v.pubs.clear();
+    }
+}
+
+void argmax_set_batch_mode(int mode) {
+    t_argmax_batch_mode = mode;
+    if (mode == 0 && !t_draft) {
+        state & v = s();
+        std::lock_guard<std::mutex> lk(v.mu);
+        v.pubs.clear();
+    }
+}
+
+bool argmax_has_suppress() {
+    if (t_argmax_batch_mode == 1) {
+        return false;
+    }
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    return !v.suppress.empty();
+}
+
 bool argmax_wanted() {
+    if (!t_argmax_direct_ok || t_argmax_batch_mode == 0) {
+        return false;
+    }
+    if (t_argmax_batch_mode == 1) {
+        return true;
+    }
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
     return v.enabled;
+}
+
+bool argmax_can_publish(const int32_t * ids, int32_t rows) {
+    if (!t_argmax_direct_ok || t_argmax_batch_mode == 0) {
+        return false;
+    }
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    if ((t_argmax_batch_mode < 0 && !v.enabled) || !ids || rows <= 0 || rows > v.R) {
+        return false;
+    }
+    if (t_argmax_batch_mode != 1) {
+        for (int32_t r = 0; r < rows; ++r) {
+            if (std::binary_search(v.suppress.begin(), v.suppress.end(), ids[r])) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool argmax_publish(const int32_t * ids, const float * logits, int32_t rows, const void * rows_base, size_t row_stride) {
@@ -275,10 +402,12 @@ bool argmax_publish(const int32_t * ids, const float * logits, int32_t rows, con
     auto drop_rows = [&]() {
         v.pubs.erase(std::remove_if(v.pubs.begin(), v.pubs.end(), same_rows), v.pubs.end());
     };
-    for (int32_t r = 0; r < rows; ++r) {
-        if (std::binary_search(v.suppress.begin(), v.suppress.end(), ids[r])) {
-            drop_rows();
-            return false;
+    if (t_argmax_batch_mode != 1) {
+        for (int32_t r = 0; r < rows; ++r) {
+            if (std::binary_search(v.suppress.begin(), v.suppress.end(), ids[r])) {
+                drop_rows();
+                return false;
+            }
         }
     }
     auto it = std::find_if(v.pubs.begin(), v.pubs.end(), same_rows);
@@ -330,7 +459,7 @@ int argmax_take(int idx, const void * row_logits, int32_t * id, float * logit) {
             // a backend without a zero-copy host alias hands the sampler a copy of the graph row.  The row index the
             // caller passes is the graph row; the copied value at the published id still matches bit-exactly.
             const bool direct = (const char *) row_logits == it->base + (size_t) row * it->stride;
-            if (!direct && idx != row) {
+            if (!direct && (idx != row || it->epoch != axera_graph_epoch)) {
                 continue;
             }
             // The same host buffer can be reused by a later graph while an older publication still names it.  Only

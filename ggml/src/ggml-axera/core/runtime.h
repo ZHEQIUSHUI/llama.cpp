@@ -84,6 +84,7 @@ struct axera_mapped_drop_guard {
 uint32_t axera_n_seq_max();
 uint32_t axera_n_ctx_seq();
 const int32_t * axera_ubatch_seq_ids(int T);
+int32_t axera_state_seq_id();
 
 // The context length told by the most recently created llama.cpp context (0:
 // no context told the backend).  The qwen4exp adapter uses this to allocate
