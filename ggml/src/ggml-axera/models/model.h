@@ -66,6 +66,8 @@ bool scheduler_llm_graph(const ggml_cgraph * g);
 
 std::shared_ptr<model> make_qwen35_fused(const manifest & m);  // Qwen3.5 2B / 4B on the upstream fused kernels
 std::shared_ptr<model> make_qwen38_27b(const manifest & m);  // Qwen3.8-27B: the whole-model prefill kernel
+// Qwen3.8-Flash-Next on the upstream Flash entries: fused decode, 4096 / 256-row prefill rounds
+std::shared_ptr<model> make_qwen38_flash(const manifest & m);
 // Qwen4 text tower (Flash-Next qwen4_exp and 35B-A3B qwen4_moe): host-scheduled layers.
 std::shared_ptr<model> make_qwen4exp(const manifest & m);
 // True once qwen4exp has bound weights for anchor_data (blk.0.hc_attn_norm.weight->data) and stub graphs are enabled.
