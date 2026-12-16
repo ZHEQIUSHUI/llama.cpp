@@ -142,3 +142,6 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
 
 // Optional hint for direct NPU DFlash2 prefill: remaining prompt tokens after the upcoming decode sub-batch.
 void common_speculative_dflash2_set_prefill_rem(int64_t rem_after, int32_t seq_id = 0);
+
+// True when multi-slot 8x4 direct NPU DFlash2 kernels (draft_8x4 + verify_8x4) are active.
+bool common_speculative_dflash2_has_8x4();

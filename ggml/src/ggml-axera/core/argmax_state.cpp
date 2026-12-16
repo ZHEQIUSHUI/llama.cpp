@@ -158,6 +158,17 @@ bool dflash2_available() {
     return g_df2_hooks.draft_direct != nullptr;
 }
 
+bool dflash2_has_8x4() {
+    dflash2_has_8x4_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.has_8x4;
+        user = g_df2_hooks.user;
+    }
+    return fn ? fn(user) : false;
+}
+
 void dflash2_set_active(bool active) {
     dflash2_set_active_fn fn = nullptr;
     void * user = nullptr;

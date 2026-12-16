@@ -1003,6 +1003,12 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
+        // Single-pass 8x4 DFlash2 mode for 5..8 active generating users: cap draft length to 3
+        // (1 anchor + 3 draft = 4 rows/slot -> 8 x 4 = 32 rows in ONE draft_8x4 + ONE verify_8x4 launch!).
+        if (spec_dflash_direct && n_active_gen >= 5 && common_speculative_dflash2_has_8x4()) {
+            n_draft_max = std::min(n_draft_max, 3);
+        }
+
         // Keep fixed T=8 verify shape at the tail for DFlash (process_token stops at exact n_predict),
         // avoiding 4-5x 18ms target graph rebuilds & split_equal batch shattering for the final 1..7 tokens.
         if (n_remaining() > 0 && !spec_dflash && !spec_dflash_direct) {
@@ -4785,10 +4791,11 @@ private:
             static const bool df_mu_adapt = getenv("LLAMA_DFLASH_MU_ADAPTIVE") == nullptr ||
                                             atoi(getenv("LLAMA_DFLASH_MU_ADAPTIVE")) != 0;
             if (df_mu_adapt) {
+                const bool has_8x4 = common_speculative_dflash2_has_8x4();
                 static const float close_tau_4 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")
                     ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")) : 2.50f;
-                static const float close_tau_8 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")
-                    ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")) : 2.85f;
+                const float close_tau_8 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")
+                    ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")) : (has_8x4 ? 1.85f : 2.85f);
                 static const int min_rounds = getenv("LLAMA_DFLASH_MU_MIN_ROUNDS")
                     ? std::max(3, atoi(getenv("LLAMA_DFLASH_MU_MIN_ROUNDS"))) : 6;
 
@@ -4822,6 +4829,18 @@ private:
                                 }
                                 SRV_INF("adaptive DFlash2-MU group->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
                                         unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_4);
+                            }
+                        } else if (has_8x4) {
+                            // 5..8 users with single-pass Draft_8x4 + Verify_8x4: atomic group switch to batch8
+                            // only when group mean tau drops below break-even (~1.85).
+                            if (mean_win < close_tau_8 && mean_all < close_tau_8 + 0.15f) {
+                                for (server_slot * sl : unlocked) {
+                                    sl->spec_gate_on     = false;
+                                    sl->spec_gate_locked = true;
+                                    sl->spec_draft.clear();
+                                }
+                                SRV_INF("adaptive DFlash2-MU 8x4->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                        unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_8);
                             }
                         } else {
                             // 5..8 users (pre-Verify_8x4): either switch all to batch8 B=8, or split
