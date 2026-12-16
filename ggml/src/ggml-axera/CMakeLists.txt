@@ -28,6 +28,7 @@ ggml_add_backend_library(ggml-axera
                          ops/gdn_state.cpp
                          models/model.cpp
                          models/qwen38_27b/qwen38_27b.cpp
+                         models/qwen38_flash/qwen38_flash.cpp
                          models/qwen4exp/qwen4exp.cpp
                          models/qwen4exp/qwen4exp_layers.cpp
                          models/qwen4exp/qwen4exp_state.cpp
