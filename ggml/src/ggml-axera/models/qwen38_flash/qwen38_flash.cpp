@@ -43,10 +43,10 @@
 namespace axera {
 namespace {
 
-constexpr int PG = 256, ROUND = 4096, SMALL = 256, H = 2560, BR = 4, VOCAB = 248320, NL = 48, NQ = 12, NG = 36;
+constexpr int PG = 256, ROUND = 4096, H = 2560, BR = 4, VOCAB = 248320, NL = 48, NQ = 12, NG = 36;
 constexpr int QPAGES = 1024;            // pages per QSA layer (the decode kernel's page_capacity)
 constexpr int GATHER_MIN = 32768;       // upstream's BF16 profile: page mask below, token gather from here
-constexpr int SMALL_MAX = 1024;         // rows left at most this: 256-row rounds instead of a 4096-row round
+constexpr int SETS[] = { 256, 512, 1024, 2048, ROUND };  // the round sizes (r<rows>.* roles; 4096: the plain ones)
 constexpr size_t ROW_B = (size_t) BR * H * sizeof(ggml_bf16_t);  // one residual row
 
 using iov = std::vector<AX_ENGINE_IO_BUFFER_T>;
@@ -125,7 +125,8 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
     };
     // [round kind][role] per layer of the role (qsa: by QSA layer, gdn: by GDN layer)
     std::map<std::string, std::vector<call>> calls;
-    call embed_call[2], head_call;
+    std::map<int, call> embed_call;  // by round size
+    call                head_call;
 
     // n-gram
     ngram_cfg            ng;
@@ -150,7 +151,7 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
         return axera_io(c.get(), (char *) c->vir + off, n);
     }
     void   ngram_rows(int64_t c0, int n, ggml_bf16_t * dst);
-    void   round(int64_t s, int rows_valid, bool small, bool head);
+    void   round(int64_t s, int rows_valid, int set, bool head);
     void   publish(ggml_tensor * logits, int graph_row);
     size_t image_bytes() const { return GST->size + GQ->size + GK->size + GV->size + PST->size; }
 };
@@ -315,7 +316,7 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
 
     // The chain: embed writes ACT[0]; layer 0 attention ACT[0] -> ACT[1], its MoE back to ACT[0]; the PLE
     // ACT[0] -> ACT[1]; layers 1 .. 47 attention ACT[1] -> ACT[0], MoE ACT[0] -> ACT[1]; the head reads ACT[1].
-    auto build = [&](const std::string & key, const std::string & role, bool small) {
+    auto build = [&](const std::string & key, const std::string & role, int set_rows) {
         const kernel &         k      = man.get(role);
         const auto &           layers = bind.at("roles").at(role).at("layers");
         std::vector<call> &    v      = calls[key];
@@ -324,7 +325,7 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
             const int L   = layers[i].get<int>();
             const int src = L == 0 ? 0 : 1, oth = 1 - src;
             const int blk = L / 4, grow = blk * 3 + L % 4;
-            const size_t rows = small ? SMALL : ROUND;
+            const size_t rows = (size_t) set_rows;
             std::map<std::string, AX_ENGINE_IO_BUFFER_T> rt;
             const bool is_qsa = role.find("qsa") != std::string::npos && role.find("moe") == std::string::npos;
             const bool is_moe = role.find("moe") != std::string::npos;
@@ -362,20 +363,23 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
             c.out.push_back(io(ACT[is_moe ? src : oth], 0, rows * ROW_B));
         }
     };
-    for (const auto & [role, d] : man.kernels) {
-        if (role == "gdn" || role == "moe_gdn" || role == "moe_qsa" || role.rfind("qsa.", 0) == 0) {
-            build(role, role, false);
-        } else if (role.rfind("r256.", 0) == 0 && role != "r256.embed") {
-            build(role, role, true);
+    for (const int set : SETS) {
+        const std::string pre = set == ROUND ? "" : "r" + std::to_string(set) + ".";
+        for (const auto & [role, d] : man.kernels) {
+            if (role.rfind(pre, 0) != 0) {
+                continue;
+            }
+            const std::string st = role.substr(pre.size());
+            if (st == "gdn" || st == "moe_gdn" || st == "moe_qsa" || st.rfind("qsa.", 0) == 0) {
+                build(role, role, set);
+            }
         }
-    }
-    for (int s = 0; s < 2; ++s) {
-        const std::string role = s ? "r256.embed" : "embed";
+        const std::string role = pre + "embed";
         const kernel &    k    = man.get(role);
-        const size_t      rows = s ? SMALL : ROUND;
-        embed_call[s].k = &k;
-        bind_weights(role, 0, k, embed_call[s].in, { { "token_ids", io(TOKR, 0, rows * sizeof(int32_t)) } });
-        embed_call[s].out = { io(ACT[0], 0, rows * ROW_B) };
+        call &            ec   = embed_call[set];
+        ec.k                   = &k;
+        bind_weights(role, 0, k, ec.in, { { "token_ids", io(TOKR, 0, (size_t) set * sizeof(int32_t)) } });
+        ec.out = { io(ACT[0], 0, (size_t) set * ROW_B) };
     }
     head_call.k = &hk;  // residual: the round's last row (bound per call)
     bind_weights("head", 0, hk, head_call.in,
@@ -397,7 +401,6 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
 // the n-gram embedding rows of cells c0 .. c0 + n - 1 (their tokens in hist)
 void qwen38_flash::ngram_rows(int64_t c0, int n, ggml_bf16_t * dst) {
     axera_timer tm("host n-gram");
-    const int heads = (int) ng.offsets.size();
     axera_host_pool().run(n, [&](int64_t i) {
         const int64_t p = c0 + i;
         int64_t       ctx[8];
@@ -438,9 +441,11 @@ void qwen38_flash::ngram_rows(int64_t c0, int n, ggml_bf16_t * dst) {
 }
 
 // One prefill round: cells s .. s + rows_valid - 1 (tokens in hist), s a page's first cell.
-void qwen38_flash::round(int64_t s, int rows_valid, bool small, bool head) {
-    axera_timer   tr(small ? "prefill round 256" : "prefill round 4096");
-    const int     rows = small ? SMALL : ROUND;
+void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head) {
+    static const std::map<int, std::string> tn = { { 256, "prefill round 256" }, { 512, "prefill round 512" },
+        { 1024, "prefill round 1024" }, { 2048, "prefill round 2048" }, { 4096, "prefill round 4096" } };
+    axera_timer   tr(tn.at(set).c_str());
+    const int     rows = set;
     const int64_t e    = s + rows_valid;
     GGML_ASSERT(s % PG == 0 && rows_valid > 0 && rows_valid <= rows && e <= man.context);
     int32_t * tok = (int32_t *) TOKR->vir;
@@ -468,22 +473,22 @@ void qwen38_flash::round(int64_t s, int rows_valid, bool small, bool head) {
     // the QSA variant of the round (its K/V reach and how the round's rows end)
     std::string qsa;
     const char * mode = e < GATHER_MIN ? "pm" : e <= 65536 ? "g256" : e <= 131072 ? "g512" : "g1024";
-    if (small) {
-        qsa = std::string("r256.qsa.") + mode;
+    const std::string pre = set == ROUND ? "" : "r" + std::to_string(set) + ".";
+    if (set != ROUND) {
+        qsa = pre + "qsa." + mode;
     } else if (rows_valid == ROUND) {
         qsa = s == 0 ? "qsa.tuned" : std::string("qsa.") + mode;
     } else {
         qsa = std::string("qsa.") + mode + ".qo";
     }
-    const std::string gdn = small ? "r256.gdn" : "gdn", mg = small ? "r256.moe_gdn" : "moe_gdn",
-                      mq = small ? "r256.moe_qsa" : "moe_qsa";
+    const std::string gdn = pre + "gdn", mg = pre + "moe_gdn", mq = pre + "moe_qsa";
     auto & cq = calls.at(qsa);
     auto & cg = calls.at(gdn);
     auto & cmg = calls.at(mg);
     auto & cmq = calls.at(mq);
 
     axera_npu_batch b(true);
-    call & ec = embed_call[small ? 1 : 0];
+    call & ec = embed_call.at(set);
     b.add(*ec.k, ec.in, ec.out, "qwen38_flash embed");
     std::vector<iov> ple_in, ple_out;  // (kept alive until the batch is waited for)
     int gi_l = 0, qi_l = 0;
@@ -589,10 +594,16 @@ bool qwen38_flash::seq_run_pages(int64_t c0, int n, const uint16_t * x, const in
     const int64_t split = snap && snap->cell > c0 ? snap->cell : end;  // the restart point's cell: a round boundary
     auto run_span = [&](int64_t s, int64_t e, bool head_at_end) {
         while (s < e) {
-            const int64_t left  = e - s;
-            const bool    small = left <= SMALL_MAX;
-            const int     rows  = (int) std::min<int64_t>(left, small ? SMALL : ROUND);
-            round(s, rows, small, head_at_end && s + rows == e);
+            const int64_t left = e - s;
+            int           set  = ROUND;  // the smallest round that holds the rest
+            for (const int z : SETS) {
+                if (z >= left) {
+                    set = z;
+                    break;
+                }
+            }
+            const int rows = (int) std::min<int64_t>(left, set);
+            round(s, rows, set, head_at_end && s + rows == e);
             s += rows;
         }
     };
