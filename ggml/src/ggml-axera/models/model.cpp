@@ -141,7 +141,7 @@ struct adapter_row {
 
 constexpr adapter_row adapters[] = {
     { "qwen38_27b",     make_qwen38,         make_qwen35_vit_full,      true,  true,  true,  true  },
-    { "qwen38_flash",   make_qwen38_flash,   nullptr,                   true,  true,  true,  true  },
+    { "qwen38_flash",   make_qwen38_flash,   make_qwen35_vit_full,      true,  true,  true,  true  },
     { "qwen4exp",       make_qwen4exp,       make_qwen35_vit_full,      true,  true,  true,  true  },
     // Qwen4's GGUF model_type spellings share this adapter.  qwen4_exp is the
     // Flash-Next name; qwen4_moe is the 35B-A3B text tower.  The HF text

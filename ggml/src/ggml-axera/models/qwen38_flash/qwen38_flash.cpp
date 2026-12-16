@@ -6,16 +6,22 @@
 //   embed, gdn, moe_gdn, moe_qsa, qsa.*, ple.*, head
 //                     a 4096-row prefill round, one call per stage and layer; qsa.<mode> by the round's last cell
 //                     (qsa.tuned: the first full round; .qo: a round whose valid rows end inside it)
-//   r256.*            the same stages for a 256-row round (the page after a restart point, short prompts)
+//   r<rows>.*         the same stages for 256 / 512 / 1024 / 2048-row rounds: a run's rest goes to the smallest round
+//                     that holds it, the page after a restart point to a round of its own
 //   ple.<rows>        the PLE for 1 .. 4096 rows: a round's valid rows run as a binary decomposition of them, the
 //                     convolution state chained in place, so padding never enters the state
+//   vit               the vision encoder (the mmproj GGUF's weights; models/qwen35_vit)
 //   bind.json         each role's weight ports per layer: [file, offset, bytes] in dense.bin / experts_seg*.bin /
 //                     rope.bin (all read into CMM once)
 //   ngram.json        the n-gram hash metadata; the table itself is the GGUF's per_layer_token_embd (Q8_0)
 // The state is this adapter's CMM: the QSA K/V, index and raw-tail pages ([12 layers][1024 pages]), the GDN recurrent
 // and convolution state ([36 layers]) and the PLE convolution history, shared by decode and prefill. core/seqstate keeps
-// the restart points: every prefill run starts at a page's first cell, the page a run ends inside starts a 256-row
-// round of its own, so its restart point is the state between two rounds.
+// the restart points: every prefill run starts at a page's first cell, the page a run ends inside starts a round of
+// its own, so its restart point is the state between two rounds.
+//
+// The kernels take a cell's position as its cell (the causal mask, the page). Its rotation comes from the by-cell
+// rotary tables this adapter writes from llama.cpp's positions: M-RoPE (an image's rows and the text after it) lives
+// there. An image's rows are their embeddings, written over the embed kernel's rows of the round.
 //
 // The kernels' last read applies a unit-gain RMSNorm before the LM head that the checkpoint does not have; the logits
 // are scaled back by the RMS of that read (hidden_buffer / scratch row 0).
@@ -48,6 +54,8 @@ constexpr int QPAGES = 1024;            // pages per QSA layer (the decode kerne
 constexpr int GATHER_MIN = 32768;       // upstream's BF16 profile: page mask below, token gather from here
 constexpr int SETS[] = { 256, 512, 1024, 2048, ROUND };  // the round sizes (r<rows>.* roles; 4096: the plain ones)
 constexpr size_t ROW_B = (size_t) BR * H * sizeof(ggml_bf16_t);  // one residual row
+constexpr int    XW    = 2 + H;  // a seqstate row: the token id (int32; -1: an embedding row), the embedding (bf16)
+constexpr int    ROT   = 32;     // rotary lanes of a cos / sin row
 
 using iov = std::vector<AX_ENGINE_IO_BUFFER_T>;
 
@@ -71,7 +79,7 @@ static float rms_bf16(const axera_cmm & c, int n) {
 
 struct ngram_cfg {
     int                  size = 3, heads_per = 8;
-    int32_t              eos  = 248044;
+    int32_t              eos  = 248044, image = 248056;
     std::vector<int64_t> mult, offsets, sizes;
 };
 
@@ -116,6 +124,10 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
     // decode
     axera_cmm TOK1, POS1, PAGES, IND1, PEMB1, HB, LOGITS, NEXT;
     iov       dec_in, dec_out;
+    // the rotary tables the kernels read, by cell: a cell's row holds its (M-RoPE) position's rotation, a block's
+    // (four cells) the rotation of its first cell; text cells are the static table's rows
+    axera_cmm COSD, SIND, BCOSD, BSIND;
+    const uint16_t * cos0 = nullptr, * sin0 = nullptr;  // the static tables (rope.bin) by position
     // prefill
     axera_cmm ACT[2], TOKR, POSR, QO, GIND, KVL, QIND, EMB, GRWS, MMIX, MINJ, MBR, HSCR, HLOG, HTOK;
 
@@ -138,7 +150,7 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
     std::vector<ggml_bf16_t> embrow;
 
     std::unique_ptr<seqstate> seq;
-    const int32_t * batch_tok = nullptr;  // the current batch's tokens (seq_rows)
+    const uint16_t * batch_x = nullptr;  // the current batch's rows (seq_rows)
     float           last_scale = 1.0f;
     bool            last_from_head = false;
 
@@ -151,7 +163,8 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
         return axera_io(c.get(), (char *) c->vir + off, n);
     }
     void   ngram_rows(int64_t c0, int n, ggml_bf16_t * dst);
-    void   round(int64_t s, int rows_valid, int set, bool head);
+    void   round(int64_t s, int rows_valid, int set, bool head, const uint16_t * x);
+    void   rope_rows(int64_t c0, int n, const int32_t * p4);
     void   publish(ggml_tensor * logits, int graph_row);
     size_t image_bytes() const { return GST->size + GQ->size + GK->size + GV->size + PST->size; }
 };
@@ -207,6 +220,12 @@ void qwen38_flash::bind_weights(const std::string & role, int inst, const kernel
             in.push_back(it->second);
             continue;
         }
+        const axera_cmm * rope = d.name == "cos" ? &COSD : d.name == "sin" ? &SIND : d.name == "block_cos" ? &BCOSD :
+                                 d.name == "block_sin" ? &BSIND : nullptr;
+        if (rope) {
+            in.push_back(io(*rope, 0, d.bytes));
+            continue;
+        }
         if (!w.contains(d.name)) {
             GGML_ABORT("axera qwen38_flash: %s input %s is neither a weight nor a runtime buffer\n", role.c_str(),
                        d.name.c_str());
@@ -230,6 +249,7 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
         ng.size      = cj.at("ngram_size").get<int>();
         ng.heads_per = cj.at("heads_per_ngram").get<int>();
         ng.eos       = cj.at("eos_token_id").get<int32_t>();
+        ng.image     = cj.at("image_token_id").get<int32_t>();
         ng.mult      = cj.at("layer_multipliers").get<std::vector<int64_t>>();
         ng.offsets   = cj.at("head_offsets").get<std::vector<int64_t>>();
         ng.sizes     = cj.at("head_vocab_sizes").get<std::vector<int64_t>>();
@@ -243,6 +263,31 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
         GGML_ASSERT((int) ng.offsets.size() * ple_row == H);
     }
     load_files();
+    {  // the rotary tables: rope.bin's cos, block_cos, sin, block_sin (by position) seed the by-cell copies
+        const auto & fl = bind.at("files");
+        size_t       ri = fl.size();
+        for (size_t i = 0; i < fl.size(); ++i) {
+            if (fl[i].get<std::string>() == "rope.bin") {
+                ri = i;
+            }
+        }
+        GGML_ASSERT(ri < files.size());
+        const size_t tb = (size_t) man.context * ROT * sizeof(uint16_t), bb = tb / 4;
+        GGML_ASSERT(files[ri]->size == 2 * (tb + bb));
+        const char * r = (const char *) files[ri]->vir;
+        cos0  = (const uint16_t *) r;
+        sin0  = (const uint16_t *) (r + tb + bb);
+        COSD  = axera_cmm_alloc(tb);
+        BCOSD = axera_cmm_alloc(bb);
+        SIND  = axera_cmm_alloc(tb);
+        BSIND = axera_cmm_alloc(bb);
+        size_t o = 0;
+        for (const axera_cmm * c : { &COSD, &BCOSD, &SIND, &BSIND }) {
+            memcpy((*c)->vir, r + o, (*c)->size);
+            (*c)->flush();
+            o += (*c)->size;
+        }
+    }
 
     const kernel & dk = man.get("decode");
     auto bytes_of = [&](const kernel & k, const char * n) { return k.desc->in.at(k.input(n)).bytes; };
@@ -441,7 +486,7 @@ void qwen38_flash::ngram_rows(int64_t c0, int n, ggml_bf16_t * dst) {
 }
 
 // One prefill round: cells s .. s + rows_valid - 1 (tokens in hist), s a page's first cell.
-void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head) {
+void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head, const uint16_t * x) {
     static const std::map<int, std::string> tn = { { 256, "prefill round 256" }, { 512, "prefill round 512" },
         { 1024, "prefill round 1024" }, { 2048, "prefill round 2048" }, { 4096, "prefill round 4096" } };
     axera_timer   tr(tn.at(set).c_str());
@@ -450,8 +495,17 @@ void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head) {
     GGML_ASSERT(s % PG == 0 && rows_valid > 0 && rows_valid <= rows && e <= man.context);
     int32_t * tok = (int32_t *) TOKR->vir;
     int32_t * pos = (int32_t *) POSR->vir;
+    std::vector<int> erows;  // the round's embedding rows
     for (int i = 0; i < rows; ++i) {
-        tok[i] = i < rows_valid ? hist[(size_t) (s + i)] : 0;
+        int32_t t = 0;
+        if (i < rows_valid) {
+            memcpy(&t, x + (size_t) i * XW, sizeof(t));
+            if (t < 0) {
+                erows.push_back(i);
+                t = 0;
+            }
+        }
+        tok[i] = t;
         pos[i] = (int32_t) std::min<int64_t>(s + i, e - 1);  // (padding repeats the last position)
     }
     TOKR->flush(tok, (size_t) rows * 4);
@@ -487,9 +541,21 @@ void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head) {
     auto & cmg = calls.at(mg);
     auto & cmq = calls.at(mq);
 
-    axera_npu_batch b(true);
     call & ec = embed_call.at(set);
-    b.add(*ec.k, ec.in, ec.out, "qwen38_flash embed");
+    if (!erows.empty()) {  // embedding rows (an image's): the embedding into every branch of the gathered rows
+        ec.k->run(ec.in, ec.out, "qwen38_flash embed");
+        ggml_bf16_t * a = (ggml_bf16_t *) ACT[0]->vir;
+        for (const int r : erows) {
+            for (int b = 0; b < BR; ++b) {
+                memcpy(a + ((size_t) r * BR + b) * H, x + (size_t) r * XW + 2, (size_t) H * sizeof(ggml_bf16_t));
+            }
+            ACT[0]->flush(a + (size_t) r * BR * H, ROW_B);
+        }
+    }
+    axera_npu_batch b(true);
+    if (erows.empty()) {
+        b.add(*ec.k, ec.in, ec.out, "qwen38_flash embed");
+    }
     std::vector<iov> ple_in, ple_out;  // (kept alive until the batch is waited for)
     int gi_l = 0, qi_l = 0;
     for (int L = 0; L < NL; ++L) {
@@ -540,7 +606,7 @@ void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head) {
 seq_caps qwen38_flash::seq_get_caps() const {
     seq_caps c;
     c.page           = PG;
-    c.width          = 2;  // a row is the cell's token id (int32 as two halves)
+    c.width          = XW;
     c.image_bytes    = image_bytes();
     c.cells          = man.context;
     c.decode_at_zero = true;
@@ -572,24 +638,52 @@ void qwen38_flash::seq_state_load(const uint8_t * src) {
 }
 
 void qwen38_flash::seq_rows(int batch_row0, int n, uint16_t * dst) {
-    GGML_ASSERT(batch_tok);
-    memcpy(dst, batch_tok + batch_row0, (size_t) n * sizeof(int32_t));
+    GGML_ASSERT(batch_x);
+    memcpy(dst, batch_x + (size_t) batch_row0 * XW, (size_t) n * XW * sizeof(uint16_t));
+}
+
+// the rotary rows of cells c0 .. c0 + n - 1 at positions p4 ([n][4]; lane j takes axis j % 3, as M-RoPE interleaves)
+void qwen38_flash::rope_rows(int64_t c0, int n, const int32_t * p4) {
+    uint16_t * cd = (uint16_t *) COSD->vir, * sd = (uint16_t *) SIND->vir;
+    uint16_t * bc = (uint16_t *) BCOSD->vir, * bs = (uint16_t *) BSIND->vir;
+    for (int i = 0; i < n; ++i) {
+        const int64_t c = c0 + i;
+        for (int j = 0; j < ROT; ++j) {
+            const int64_t p = p4[(size_t) i * 4 + j % 3];
+            if (p < 0 || p >= man.context) {
+                GGML_ABORT("axera qwen38_flash: position %lld outside the rope table (%lld)\n", (long long) p,
+                           (long long) man.context);
+            }
+            cd[c * ROT + j] = cos0[p * ROT + j];
+            sd[c * ROT + j] = sin0[p * ROT + j];
+        }
+        if (c % 4 == 0) {
+            memcpy(bc + c / 4 * ROT, cd + c * ROT, ROT * sizeof(uint16_t));
+            memcpy(bs + c / 4 * ROT, sd + c * ROT, ROT * sizeof(uint16_t));
+        }
+    }
+    const int64_t b0 = c0 / 4, b1 = (c0 + n + 3) / 4;
+    COSD->flush(cd + c0 * ROT, (size_t) n * ROT * 2);
+    SIND->flush(sd + c0 * ROT, (size_t) n * ROT * 2);
+    BCOSD->flush(bc + b0 * ROT, (size_t) (b1 - b0) * ROT * 2);
+    BSIND->flush(bs + b0 * ROT, (size_t) (b1 - b0) * ROT * 2);
 }
 
 bool qwen38_flash::seq_run_pages(int64_t c0, int n, const uint16_t * x, const int32_t * p4, int batch0,
                                  seq_snap * snap) {
-    (void) p4;
     (void) batch0;
     std::vector<uint16_t> own;
     if (!x) {
-        own.resize((size_t) n * 2);
+        own.resize((size_t) n * XW);
         seq_rows(0, n, own.data());
         x = own.data();
     }
-    const int32_t * tk = (const int32_t *) (const void *) x;
     for (int i = 0; i < n; ++i) {
-        hist[(size_t) (c0 + i)] = tk[i];
+        int32_t tk;
+        memcpy(&tk, x + (size_t) i * XW, sizeof(tk));
+        hist[(size_t) (c0 + i)] = tk < 0 ? ng.image : tk;
     }
+    rope_rows(c0, n, p4);
     const int64_t end   = c0 + n;
     const int64_t split = snap && snap->cell > c0 ? snap->cell : end;  // the restart point's cell: a round boundary
     auto run_span = [&](int64_t s, int64_t e, bool head_at_end) {
@@ -603,7 +697,7 @@ bool qwen38_flash::seq_run_pages(int64_t c0, int n, const uint16_t * x, const in
                 }
             }
             const int rows = (int) std::min<int64_t>(left, set);
-            round(s, rows, set, head_at_end && s + rows == e);
+            round(s, rows, set, head_at_end && s + rows == e, x + (size_t) (s - c0) * XW);
             s += rows;
         }
     };
@@ -616,12 +710,17 @@ bool qwen38_flash::seq_run_pages(int64_t c0, int n, const uint16_t * x, const in
 }
 
 bool qwen38_flash::seq_run_decode(int64_t c, const uint16_t * x, const int32_t * p4, int batch_row) {
-    (void) p4;
     (void) batch_row;
     axera_timer td("decode");
     int32_t tok;
     memcpy(&tok, x, sizeof(tok));
+    if (tok < 0) {  // the decode kernel embeds a token id itself
+        GGML_LOG_ERROR("axera qwen38_flash: an embedding row alone at cell %lld (run images in batches of their whole "
+                       "length, e.g. -ub 4096)\n", (long long) c);
+        return false;
+    }
     hist[(size_t) c] = tok;
+    rope_rows(c, 1, p4);
     *(int32_t *) TOK1->vir = tok;
     *(int32_t *) POS1->vir = (int32_t) c;
     int32_t * ip = (int32_t *) IND1->vir;
@@ -655,9 +754,12 @@ ggml_status qwen38_flash::compute(ggml_cgraph * g) {
     ggml_tensor * logits  = names.find("result_output");
     ggml_tensor * inp_pos = names.find("inp_pos");
     ggml_tensor * itok    = names.find("inp_tokens");
-    if (!logits || !inp_pos || !itok) {
-        GGML_LOG_ERROR("axera qwen38_flash: a graph of %d nodes without result_output/inp_pos/inp_tokens (-ngl 99?)\n",
-                       g->n_nodes);
+    ggml_tensor * embd    = names.find("model.input_embed");
+    const ggml_tensor * k_idxs = names.find("attn_inp_k_idxs");
+    const ggml_tensor * kqm    = names.find("attn_inp_kq_mask");
+    if (!logits || !inp_pos || !itok || !embd || !k_idxs || !kqm) {
+        GGML_LOG_ERROR("axera qwen38_flash: a graph of %d nodes without result_output/inp_pos/inp_tokens/"
+                       "model.input_embed/attn_inp_k_idxs (-ngl 99?)\n", g->n_nodes);
         return GGML_STATUS_FAILED;
     }
     if (!inited) {
@@ -665,63 +767,107 @@ ggml_status qwen38_flash::compute(ggml_cgraph * g) {
         inited = true;
     }
     const int T = (int) itok->ne[0];
-    GGML_ASSERT(logits->type == GGML_TYPE_F32 && logits->ne[0] == VOCAB && T > 0);
-    const int32_t * gp = (const int32_t *) inp_pos->data;
-    std::vector<int32_t> p4((size_t) T * 4);
-    for (int i = 0; i < T; ++i) {
-        const int32_t p = gp[i];  // (text positions: every M-RoPE section is the cell)
-        if (p != gp[0] + i) {
-            GGML_LOG_ERROR("axera qwen38_flash: a batch of non-consecutive positions\n");
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && logits->ne[0] == VOCAB && T > 0 && k_idxs->ne[0] == T);
+    const kv_view kv(k_idxs, kqm, man.context, PG);
+    if (!llm_one_sequence(kv, T, "qwen38_flash")) {
+        return GGML_STATUS_FAILED;
+    }
+    const int64_t        c0 = kv.cell_of(0);
+    std::vector<int32_t> p4;
+    llm_positions(inp_pos, T, p4);
+
+    // the rows: token ids, or (an image's rows) -1 and the embedding
+    const bool embd_batch  = embd->op == GGML_OP_NONE;
+    const bool mixed_batch = embd->op == GGML_OP_SET_ROWS;
+    if (!embd_batch && !mixed_batch && embd->op != GGML_OP_GET_ROWS) {
+        GGML_LOG_ERROR("axera qwen38_flash: model.input_embed is %s: not a token, embedding or mixed batch\n",
+                       ggml_op_name(embd->op));
+        return GGML_STATUS_FAILED;
+    }
+    std::vector<int32_t> row_tok((size_t) T);
+    const ggml_tensor *  esrc = nullptr;  // F32 [H, T] embeddings of the -1 rows
+    if (embd_batch) {
+        std::fill(row_tok.begin(), row_tok.end(), -1);
+        esrc = embd;
+    } else if (mixed_batch) {
+        const ggml_tensor * me    = names.find("inp_mixed_embd");
+        const ggml_tensor * slots = names.find("inp_mixed_slots");
+        const ggml_tensor * ids   = names.find("inp_mixed_tokens");
+        if (!me || !slots || !ids || slots->type != GGML_TYPE_I64 || ids->type != GGML_TYPE_I32 ||
+            slots->ne[0] != ids->ne[0] || slots->ne[0] > T) {
+            GGML_LOG_ERROR("axera qwen38_flash: a mixed batch without its slots / token ids\n");
             return GGML_STATUS_FAILED;
         }
-        for (int a = 0; a < 4; ++a) {
-            p4[(size_t) i * 4 + a] = p;
+        std::fill(row_tok.begin(), row_tok.end(), -1);
+        for (int64_t j = 0; j < slots->ne[0]; ++j) {
+            const int64_t r = ((const int64_t *) slots->data)[j];
+            GGML_ASSERT(r >= 0 && r < T);
+            row_tok[(size_t) r] = ((const int32_t *) ids->data)[j];
         }
+        esrc = me;
+    } else {
+        memcpy(row_tok.data(), itok->data, (size_t) T * sizeof(int32_t));
     }
-    const int64_t c0       = gp[0];
-    const int32_t * tokens = (const int32_t *) itok->data;
-    batch_tok              = tokens;
-    const int n_out        = (int) logits->ne[1];
+    if (esrc && (esrc->type != GGML_TYPE_F32 || esrc->ne[0] != H || esrc->ne[1] != T)) {
+        GGML_LOG_ERROR("axera qwen38_flash: image embeddings %s [%lld,%lld], expected F32 [%d,%d]\n",
+                       ggml_type_name(esrc->type), (long long) esrc->ne[0], (long long) esrc->ne[1], H, T);
+        return GGML_STATUS_FAILED;
+    }
+    std::vector<uint16_t> xb((size_t) T * XW);
+    axera_host_pool().run(T, [&](int64_t r) {
+        uint16_t *    row = xb.data() + (size_t) r * XW;
+        const int32_t tk  = row_tok[(size_t) r];
+        if (tk >= VOCAB) {
+            GGML_ABORT("axera qwen38_flash: token id %d outside the vocabulary\n", tk);
+        }
+        memcpy(row, &tk, sizeof(tk));
+        if (tk < 0) {
+            ggml_fp32_to_bf16_row((const float *) ((const char *) esrc->data + (size_t) r * esrc->nb[1]),
+                                  (ggml_bf16_t *) (row + 2), H);
+        } else {
+            memset(row + 2, 0, (size_t) H * sizeof(uint16_t));
+        }
+    });
+    batch_x = xb.data();
+
+    const int n_out = (int) logits->ne[1];
     std::vector<int32_t> out_rows;
     llm_out_rows(g, names, n_out, T, out_rows);
     axera_timer tm(T > 1 ? "graph (prompt)" : "graph (decode)");
     last_status = SEQ_OK;
+    auto feed = [&](int r0, int n) {
+        const seq_status st = seq->feed(c0 + r0, n, xb.data() + (size_t) r0 * XW, p4.data() + (size_t) r0 * 4);
+        if (st != SEQ_OK) {
+            last_status = st;
+            GGML_LOG_ERROR("axera qwen38_flash: %s\n", seq->why());
+        }
+        return st == SEQ_OK;
+    };
     // Every row's logits but the last come from the decode kernel, one row at a time (the prefill head reads one row).
-    int done = 0;
-    for (int oi = 0; oi < n_out; ++oi) {
+    int  done = 0;
+    bool ok   = true;
+    for (int oi = 0; oi < n_out && ok; ++oi) {
         const int r = out_rows[(size_t) oi];
         if (r == T - 1) {
             continue;
         }
-        if (r > done) {
-            const seq_status st = seq->feed(c0 + done, r - done, (const uint16_t *) (tokens + done), p4.data() + (size_t) done * 4);
-            if (st != SEQ_OK) {
-                last_status = st;
-                GGML_LOG_ERROR("axera qwen38_flash: %s\n", seq->why());
-                return GGML_STATUS_FAILED;
-            }
+        ok = (r <= done || feed(done, r - done)) && feed(r, 1);
+        if (ok) {
+            publish(logits, oi);
+            done = r + 1;
         }
-        const seq_status st = seq->feed(c0 + r, 1, (const uint16_t *) (tokens + r), p4.data() + (size_t) r * 4);
-        if (st != SEQ_OK) {
-            last_status = st;
-            GGML_LOG_ERROR("axera qwen38_flash: %s\n", seq->why());
-            return GGML_STATUS_FAILED;
-        }
-        publish(logits, oi);
-        done = r + 1;
     }
-    if (done < T) {
-        const seq_status st = seq->feed(c0 + done, T - done, (const uint16_t *) (tokens + done), p4.data() + (size_t) done * 4);
-        if (st != SEQ_OK) {
-            last_status = st;
-            GGML_LOG_ERROR("axera qwen38_flash: %s\n", seq->why());
-            return GGML_STATUS_FAILED;
-        }
-        for (int oi = 0; oi < n_out; ++oi) {
+    if (ok && done < T) {
+        ok = feed(done, T - done);
+        for (int oi = 0; oi < n_out && ok; ++oi) {
             if (out_rows[(size_t) oi] == T - 1) {
                 publish(logits, oi);
             }
         }
+    }
+    batch_x = nullptr;
+    if (!ok) {
+        return GGML_STATUS_FAILED;
     }
     output_head::after(g, names);
     if (warmup_active() || dummy_active()) {  // its state is not a sequence's
