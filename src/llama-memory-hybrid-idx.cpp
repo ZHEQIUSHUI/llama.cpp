@@ -117,8 +117,10 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                         // Mixed-length multi-slot decode/verify (e.g., adaptive DFlash2 len=8 + Batch8 len=1):
                         // keep all active slots in ONE ubatch so backend batched kernels & direct argmax stay active.
                         ragged_lim = n_ubatch;
-                    } else if (has_prompt && max_cnt <= 512 && (uint32_t) b.n_tokens <= n_ubatch) {
-                        // Mixed short prompts or prompt+decode: avoid splitting prompts mid-sequence & avoid 4x graph builds
+                    } else if (has_prompt && (uint32_t) b.n_tokens <= n_ubatch) {
+                        // Multi-slot concurrent prompts (or mixed prompt+decode) within n_ubatch: keep in ONE
+                        // ubatch so prompts never get split mid-page by decode slots and qwen4exp can pack
+                        // multiple slots' pages into a single pre_moe_1024/2048/4096 pass.
                         ragged_lim = n_ubatch;
                     }
                 }
