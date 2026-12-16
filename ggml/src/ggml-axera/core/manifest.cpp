@@ -72,7 +72,8 @@ void async_noop(AX_ENGINE_HANDLE, AX_ENGINE_CONTEXT_T, async_task_t, int32_t, vo
 
 // one call in flight: the descriptors live here until its wait
 struct async_call {
-    const kernel *                     k = nullptr;
+    const kernel *                     k        = nullptr;
+    size_t                             ctx_slot = 0;  // index in k->actx held until async_wait finishes
     std::string                        what;
     std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
     std::vector<uint32_t>              attrs;
@@ -82,6 +83,28 @@ struct async_call {
     bool                               submitted = false;  // the runtime accepted this call
     bool                               done      = false;  // no task to wait for (synchronous fallback)
 };
+
+// Return the lowest async-context slot index for `k` not currently held by any
+// in-flight call in `calls`.  Counting matching entries collides once
+// `wait_prefix()` removes older entries whose slot indices were smaller than
+// those still in flight, triggering AX_ENGINE_RunAsync 0x80060089 (busy).
+size_t pick_free_ctx_slot(const std::deque<async_call *> & calls, const kernel * k) {
+    std::vector<uint8_t> used;
+    for (const async_call * q : calls) {
+        if (q->k != k) {
+            continue;
+        }
+        if (q->ctx_slot >= used.size()) {
+            used.resize(q->ctx_slot + 1, 0);
+        }
+        used[q->ctx_slot] = 1;
+    }
+    size_t slot = 0;
+    while (slot < used.size() && used[slot]) {
+        ++slot;
+    }
+    return slot;
+}
 
 [[noreturn]] void npu_fail(const kernel & k, const std::vector<AX_ENGINE_IO_BUFFER_T> & in,
                            const std::vector<AX_ENGINE_IO_BUFFER_T> & out, int ret, const char * api, const char * what) {
@@ -259,9 +282,8 @@ void axera_npu_batch::worker_main(impl * p) {
         size_t slot = 0;
         {
             std::lock_guard<std::mutex> lk(p->mu);
-            for (const async_call * q : p->calls) {
-                slot += q->k == j->k;
-            }
+            slot        = pick_free_ctx_slot(p->calls, j->k);
+            c->ctx_slot = slot;
             p->calls.push_back(c);
             --p->inflight_jobs;
         }
@@ -336,10 +358,7 @@ void axera_npu_batch::add(const kernel & k, std::vector<AX_ENGINE_IO_BUFFER_T> &
     }
     if (p->async_ok && !k.async_refused) {
         // Caller asked for the old inline submission window.
-        size_t slot = 0;
-        for (const async_call * c : p->calls) {
-            slot += c->k == &k;
-        }
+        const size_t slot = pick_free_ctx_slot(p->calls, &k);
         async_call * c = nullptr;
         if (!p->spare.empty()) {
             c = p->spare.back();
@@ -348,6 +367,7 @@ void axera_npu_batch::add(const kernel & k, std::vector<AX_ENGINE_IO_BUFFER_T> &
             c = new async_call;
         }
         c->k         = &k;
+        c->ctx_slot  = slot;
         c->what      = what;
         c->in        = in;
         c->out       = out;
@@ -392,6 +412,7 @@ void axera_npu_batch::wait_prefix(size_t n) {
         p->calls.erase(p->calls.begin(), p->calls.begin() + (std::ptrdiff_t) n);
         return;
     }
+    n = std::min(n, size());
     while (n > 0) {
         async_call * c = nullptr;
         {
@@ -399,14 +420,18 @@ void axera_npu_batch::wait_prefix(size_t n) {
             p->cv_ready.wait(lk, [&] {
                 return !p->calls.empty() && (p->calls.front()->submitted || p->calls.front()->done);
             });
+            // Keep `c` in `p->calls` until `async_wait(*c)` completes so the
+            // submit worker never reuses `c->ctx_slot` while `c` is still
+            // executing on the NPU.
             c = p->calls.front();
-            p->calls.pop_front();
         }
         if (c->submitted && !c->done) {
             async_wait(*c);
         }
         {
             std::lock_guard<std::mutex> lk(p->mu);
+            GGML_ASSERT(!p->calls.empty() && p->calls.front() == c);
+            p->calls.pop_front();
             c->submitted = false;
             c->done      = false;
             p->spare.push_back(c);
