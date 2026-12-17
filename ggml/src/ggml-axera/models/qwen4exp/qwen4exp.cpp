@@ -68,6 +68,10 @@
 namespace axera {
 namespace {
 
+// Tracks the bound blk.0.hc_attn_norm.weight data pointer once qwen4exp has finished init(t),
+// allowing llama_model_qwen4exp::graph to emit a minimal stub graph for subsequent batches.
+std::atomic<const void *> g_qwen4exp_bound_anchor{ nullptr };
+
 constexpr int PAGE = 256;
 constexpr int PREFILL_ROWS = 256;
 constexpr size_t FLUSH_CHUNK = 512u << 20;
@@ -638,6 +642,10 @@ class qwen4exp final : public model {
         }
     }
     ~qwen4exp() override {
+        const void * cur_bound = bound;
+        if (cur_bound) {
+            g_qwen4exp_bound_anchor.compare_exchange_strong(cur_bound, nullptr, std::memory_order_acq_rel);
+        }
         axera::dflash2_unregister(this);
         axera::argmax_chain_set_direct(nullptr, nullptr);
         if (df2.commit_started) {
@@ -1650,6 +1658,16 @@ class qwen4exp final : public model {
                       bool direct_pages = false, axera_pool * pool = nullptr,
                       int row_begin = 0, int row_count = -1, int page_base = 0,
                       ggml_bf16_t * direct_dst = nullptr);
+    struct tok_ple_slot_req {
+        const int32_t * tokens  = nullptr;
+        int             len     = 0;
+        int64_t         c0      = 0;
+        int             n_prev  = 0;
+        int64_t         prev[8] = {};
+        ggml_bf16_t *   tok_dst = nullptr;
+        ggml_bf16_t *   ple_dst = nullptr;
+    };
+    void gather_tok_ple_batch(const tok_ple_slot_req * reqs, int n_reqs);
     void gather_token_rows(const int32_t * tokens, int T);
     void gather_token_rows_f32(const int32_t * tokens, int T, float * dst);
     void gather_embd_rows(const ggml_tensor * embd, int T, int row_off = 0, int total_rows = -1);
@@ -2693,10 +2711,17 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
             }
         }
         if (want_ple_cmm) {
+            GGML_LOG_INFO("axera qwen4exp: loading %.2f GiB PLE table to CMM\n", bytes / 1073741824.0);
+            ple_cmm = (ple_cmm_mode == PLE_CMM_AUTO) ? axera_cmm_try_alloc_raw(bytes)
+                                                     : axera_cmm_alloc_raw(bytes);
+            if (!ple_cmm) {
+                GGML_LOG_WARN("axera qwen4exp: PLE_CMM=auto failed to allocate %.2f GiB contiguous CMM; falling back to file-backed PLE\n",
+                              bytes / 1073741824.0);
+            }
+        }
+        if (ple_cmm) {
             axera_timer t("qwen4exp host_ple_table_cmm");
             const int64_t t0 = ggml_time_us();
-            GGML_LOG_INFO("axera qwen4exp: loading %.2f GiB PLE table to CMM\n", bytes / 1073741824.0);
-            ple_cmm = axera_cmm_alloc_raw(bytes);
             std::string gguf_path;
             uint64_t gguf_off = 0;
             constexpr size_t CHUNK = 64u << 20;
@@ -3904,11 +3929,13 @@ void qwen4exp::init_layered(const qwen4exp_layers::plan & p, layered_runtime & r
 
     rt.plan = &p;
     for (int i = 0; i < 2; ++i) {
-        rt.res[i] = axera_cmm_alloc_raw(residual);
+        rt.res[i] = axera_cmm_alloc(residual);
     }
     for (const qwen4exp_layers::tensor & t : p.scratch) {
         rt.scratch_b[t.name] = t.bytes;
-        rt.scratch[t.name]  = axera_cmm_alloc_raw(t.bytes);
+        // Zero-initialize decode/layered scratch (e.g. ple_tmp, gdn_state_sel, gdn_conv_sel)
+        // so legacy ABI keep-alive reads in dec_loop40_opt never encounter uninitialized NaN/Inf.
+        rt.scratch[t.name]  = axera_cmm_alloc(t.bytes);
     }
     rt.logits_b = logits;
     rt.logits   = axera_cmm_alloc_raw(logits);
@@ -3966,11 +3993,13 @@ void qwen4exp::init_layered_loop40(const qwen4exp_layers::plan & p, layered_runt
     check_out(head, "logits", logits);
     rt.plan = &p;
     for (int i = 0; i < 2; ++i) {
-        rt.res[i] = axera_cmm_alloc_raw(residual);
+        rt.res[i] = axera_cmm_alloc(residual);
     }
     for (const qwen4exp_layers::tensor & t : p.scratch) {
         rt.scratch_b[t.name] = t.bytes;
-        rt.scratch[t.name]   = axera_cmm_alloc_raw(t.bytes);
+        // Zero-initialize decode scratch (ple_tmp, gdn_state_sel, gdn_conv_sel) so legacy
+        // ABI keep-alive reads in dec_loop40_opt never hit uninitialized NaN/Inf in CMM.
+        rt.scratch[t.name]   = axera_cmm_alloc(t.bytes);
     }
     rt.logits_b = logits;
     rt.logits   = axera_cmm_alloc_raw(logits);
@@ -4070,11 +4099,13 @@ void qwen4exp::init_layered_group(const qwen4exp_layers::plan & p, layered_runti
 
     rt.plan = &p;
     for (int i = 0; i < 2; ++i) {
-        rt.res[i] = axera_cmm_alloc_raw(group_res);
+        rt.res[i] = axera_cmm_alloc(group_res);
     }
     for (const qwen4exp_layers::tensor & t : p.scratch) {
         rt.scratch_b[t.name] = t.bytes;
-        rt.scratch[t.name]  = axera_cmm_alloc_raw(t.bytes);
+        // Zero-initialize decode/layered scratch (e.g. ple_tmp, gdn_state_sel, gdn_conv_sel)
+        // so legacy ABI keep-alive reads in dec_loop40_opt never encounter uninitialized NaN/Inf.
+        rt.scratch[t.name]  = axera_cmm_alloc(t.bytes);
     }
     for (const char * sn : { "q_scratch", "gate_scratch" }) {
         const int idx = qsa.find_input(sn);
@@ -8284,6 +8315,9 @@ void qwen4exp::ensure_df2_ready() {
     if (!df2.commit_started) {
         df2.commit_started = true;
         df2.commit_thr = std::thread([this] {
+            // Dedicated small pool so background DFlash2 commits never contend with
+            // axera_host_pool() calls on the main thread (e.g. vision/prefill gather).
+            axera_pool commit_pool(std::min(4, std::max(1, axera_host_pool_threads() / 2)));
             for (;;) {
                 int64_t next_c0 = 0;
                 int accept_row = 0;
@@ -8305,10 +8339,12 @@ void qwen4exp::ensure_df2_ready() {
                         accept_row = df2.commit_job_accept_row;
                     }
                 }
-                if (batch_n > 0) {
-                    for (int i = 0; i < batch_n; ++i) {
+                if (batch_n > 1) {
+                    commit_pool.run(batch_n, [&](int64_t i) {
                         commit_df2_batch_job(batch_jobs[(size_t) i]);
-                    }
+                    });
+                } else if (batch_n == 1) {
+                    commit_df2_batch_job(batch_jobs[0]);
                 } else {
                     commit_df2_cmm(next_c0, accept_row);
                 }
@@ -11003,7 +11039,10 @@ ggml_status qwen4exp::run_df2_verify_4x8_chunk(
     ggml_bf16_t * is_dst    = (ggml_bf16_t *) df2.v4_index_sin->vir;
     int32_t     * cbb_dst   = (int32_t *)     df2.v4_cos_block_base->vir;
 
-    // 1) Prepare all S slots in-place
+    // 1) Prepare all S slots in-place (serial slot metadata + single parallel token/PLE gather)
+    tok_ple_slot_req tp_reqs[4];
+    const int n_prev_max = std::min(8, std::max(0, ngram.ngram_size - 1));
+    const bool use_batch_tp = (ngram.ngram_size - 1 <= 8);
     for (int s = 0; s < S; ++s) {
         const slot_run & rn = chunk[s];
         const int sid = rn.slot;
@@ -11057,19 +11096,30 @@ ggml_status qwen4exp::run_df2_verify_4x8_chunk(
 
         // Direct Q8_0 -> BF16 token & PLE embedding gather into v4_in_arena
         ggml_bf16_t * td = tok_base + (size_t) s * 8 * (size_t) hidden;
-        for (int r = 0; r < len; ++r) {
-            const int64_t id = rtoks[r];
-            if (id < 0 || id >= tok_table->ne[1]) {
-                GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+        ggml_bf16_t * pd = ple_base + (size_t) s * 8 * (size_t) hidden;
+        if (use_batch_tp) {
+            auto & rq = tp_reqs[s];
+            rq.tokens  = rtoks;
+            rq.len     = len;
+            rq.c0      = c0;
+            rq.n_prev  = (int) std::min<int64_t>(c0, n_prev_max);
+            for (int k = 0; k < rq.n_prev; ++k) {
+                rq.prev[k] = tok_hist[(size_t) (c0 - 1 - k)];
             }
-            q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, td + (size_t) r * (size_t) hidden);
+            rq.tok_dst = td;
+            rq.ple_dst = pd;
+        } else {
+            for (int r = 0; r < len; ++r) {
+                const int64_t id = rtoks[r];
+                if (id < 0 || id >= tok_table->ne[1]) {
+                    GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+                }
+                q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, td + (size_t) r * (size_t) hidden);
+            }
+            gather_ngram(rtoks, len, c0, true, false, nullptr, 0, -1, 0, pd);
         }
         if (len < 8) {
             std::memset(td + (size_t) len * (size_t) hidden, 0, (size_t) (8 - len) * (size_t) hidden * sizeof(ggml_bf16_t));
-        }
-        ggml_bf16_t * pd = ple_base + (size_t) s * 8 * (size_t) hidden;
-        gather_ngram(rtoks, len, c0, true, false, nullptr, 0, -1, 0, pd);
-        if (len < 8) {
             std::memset(pd + (size_t) len * (size_t) hidden, 0, (size_t) (8 - len) * (size_t) hidden * sizeof(ggml_bf16_t));
         }
 
@@ -11127,6 +11177,10 @@ ggml_status qwen4exp::run_df2_verify_4x8_chunk(
                 is[(size_t) r * (size_t) rotary + (size_t) j] = ggml_fp32_to_bf16(rope_sin[(size_t) ac * (size_t) rotary + (size_t) j]);
             }
         }
+    }
+
+    if (use_batch_tp) {
+        gather_tok_ple_batch(tp_reqs, S);
     }
 
     // 2) Safely populate inactive lanes S..3
@@ -11391,6 +11445,9 @@ ggml_status qwen4exp::run_df2_verify_8x4_chunk(
                                     std::atoi(std::getenv("GGML_AXERA_Q4E_MU_HOST_OPT")) != 0;
 
     // 1) Prepare all S (2..8) slots in-place (T = 4 rows/slot)
+    tok_ple_slot_req tp_reqs[8];
+    const int n_prev_max = std::min(8, std::max(0, ngram.ngram_size - 1));
+    const bool use_batch_tp = (ngram.ngram_size - 1 <= 8);
     for (int s = 0; s < S; ++s) {
         const slot_run & rn = chunk[s];
         const int sid = rn.slot;
@@ -11444,19 +11501,30 @@ ggml_status qwen4exp::run_df2_verify_8x4_chunk(
         state_owner = state_side::decode;
 
         ggml_bf16_t * td = tok_base + (size_t) s * 4 * (size_t) hidden;
-        for (int r = 0; r < len; ++r) {
-            const int64_t id = rtoks[r];
-            if (id < 0 || id >= tok_table->ne[1]) {
-                GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+        ggml_bf16_t * pd = ple_base + (size_t) s * 4 * (size_t) hidden;
+        if (use_batch_tp) {
+            auto & rq = tp_reqs[s];
+            rq.tokens  = rtoks;
+            rq.len     = len;
+            rq.c0      = c0;
+            rq.n_prev  = (int) std::min<int64_t>(c0, n_prev_max);
+            for (int k = 0; k < rq.n_prev; ++k) {
+                rq.prev[k] = tok_hist[(size_t) (c0 - 1 - k)];
             }
-            q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, td + (size_t) r * (size_t) hidden);
+            rq.tok_dst = td;
+            rq.ple_dst = pd;
+        } else {
+            for (int r = 0; r < len; ++r) {
+                const int64_t id = rtoks[r];
+                if (id < 0 || id >= tok_table->ne[1]) {
+                    GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+                }
+                q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, td + (size_t) r * (size_t) hidden);
+            }
+            gather_ngram(rtoks, len, c0, true, false, nullptr, 0, -1, 0, pd);
         }
         if (len < 4) {
             std::memset(td + (size_t) len * (size_t) hidden, 0, (size_t) (4 - len) * (size_t) hidden * sizeof(ggml_bf16_t));
-        }
-        ggml_bf16_t * pd = ple_base + (size_t) s * 4 * (size_t) hidden;
-        gather_ngram(rtoks, len, c0, true, false, nullptr, 0, -1, 0, pd);
-        if (len < 4) {
             std::memset(pd + (size_t) len * (size_t) hidden, 0, (size_t) (4 - len) * (size_t) hidden * sizeof(ggml_bf16_t));
         }
 
@@ -11512,6 +11580,10 @@ ggml_status qwen4exp::run_df2_verify_8x4_chunk(
                 is[(size_t) r * (size_t) rotary + (size_t) j] = ggml_fp32_to_bf16(rope_sin[(size_t) ac * (size_t) rotary + (size_t) j]);
             }
         }
+    }
+
+    if (use_batch_tp) {
+        gather_tok_ple_batch(tp_reqs, S);
     }
 
     // 2) Safely populate inactive lanes S..7
@@ -11755,6 +11827,9 @@ ggml_status qwen4exp::run_batch8_decode_chunk(
     ggml_bf16_t * ic_dst    = (ggml_bf16_t *) b8.index_cos->vir;
     ggml_bf16_t * is_dst    = (ggml_bf16_t *) b8.index_sin->vir;
 
+    tok_ple_slot_req tp_reqs[8];
+    const int n_prev_max = std::min(8, std::max(0, ngram.ngram_size - 1));
+    const bool use_batch_tp = (ngram.ngram_size - 1 <= 8);
     for (int b = 0; b < B; ++b) {
         const slot_run & rn = chunk[b];
         GGML_ASSERT(rn.len == 1);
@@ -11805,12 +11880,25 @@ ggml_status qwen4exp::run_batch8_decode_chunk(
         }
         state_owner = state_side::decode;
 
-        const int64_t id = rtoks[0];
-        if (id < 0 || id >= tok_table->ne[1]) {
-            GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+        if (use_batch_tp) {
+            auto & rq = tp_reqs[b];
+            rq.tokens  = rtoks;
+            rq.len     = 1;
+            rq.c0      = c0;
+            rq.n_prev  = (int) std::min<int64_t>(c0, n_prev_max);
+            for (int k = 0; k < rq.n_prev; ++k) {
+                rq.prev[k] = tok_hist[(size_t) (c0 - 1 - k)];
+            }
+            rq.tok_dst = tok_base + (size_t) b * (size_t) hidden;
+            rq.ple_dst = ple_base + (size_t) b * (size_t) hidden;
+        } else {
+            const int64_t id = rtoks[0];
+            if (id < 0 || id >= tok_table->ne[1]) {
+                GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+            }
+            q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, tok_base + (size_t) b * (size_t) hidden);
+            gather_ngram(rtoks, 1, c0, false, false, nullptr, 0, -1, 0, ple_base + (size_t) b * (size_t) hidden);
         }
-        q8_row(tok_data + (size_t) id * tok_row_bytes, hidden, tok_base + (size_t) b * (size_t) hidden);
-        gather_ngram(rtoks, 1, c0, false, false, nullptr, 0, -1, 0, ple_base + (size_t) b * (size_t) hidden);
 
         sids_dst[b]         = sid;
         sa_dst[b]           = 1.0f;
@@ -11848,6 +11936,10 @@ ggml_status qwen4exp::run_batch8_decode_chunk(
             ic[j] = ggml_fp32_to_bf16(rope_cos[(size_t) aic * (size_t) rotary + (size_t) j]);
             is[j] = ggml_fp32_to_bf16(rope_sin[(size_t) aic * (size_t) rotary + (size_t) j]);
         }
+    }
+
+    if (use_batch_tp) {
+        gather_tok_ple_batch(tp_reqs, B);
     }
 
     for (int b = B; b < 8; ++b) {
@@ -12095,6 +12187,158 @@ int32_t qwen4exp::pos_at(int64_t c, int axis, const int32_t * batch_pos4, int64_
     }
     GGML_ABORT("axera qwen4exp: no M-RoPE position for cell %lld axis %d (history %zu)\n",
                (long long) c, axis, pos_hist.size() / 4);
+}
+
+void qwen4exp::gather_tok_ple_batch(const tok_ple_slot_req * reqs, int n_reqs) {
+    axera_timer timer("qwen4exp host_gather_tok_ple_batch");
+    struct row_job {
+        int64_t       tok_id;
+        ggml_bf16_t * tok_dst;
+        ggml_bf16_t * ple_dst;
+    };
+    row_job jobs[32];
+    int nrows = 0;
+    const int heads = (ngram.ngram_size - 1) * ngram.heads_per_ngram;
+    const size_t ple_row_elems = (size_t) heads * index_row;
+    for (int s = 0; s < n_reqs; ++s) {
+        nrows += reqs[s].len;
+    }
+    if (nrows <= 0) {
+        return;
+    }
+    GGML_ASSERT(nrows <= 32);
+
+    std::vector<int64_t> rows_all((size_t) nrows * (size_t) heads);
+    const uint64_t MASK = ~0ull;
+    int64_t ctx[16];
+    int idx = 0;
+    for (int s = 0; s < n_reqs; ++s) {
+        const tok_ple_slot_req & rq = reqs[s];
+        for (int r = 0; r < rq.len; ++r, ++idx) {
+            const int64_t id = rq.tokens[r];
+            if (id < 0 || id >= tok_table->ne[1]) {
+                GGML_ABORT("axera qwen4exp: token id %lld outside [0, %lld)\n", (long long) id, (long long) tok_table->ne[1]);
+            }
+            jobs[idx] = {
+                id,
+                rq.tok_dst + (size_t) r * (size_t) hidden,
+                rq.ple_dst + (size_t) r * ple_row_elems,
+            };
+            ctx[0] = id;
+            bool cut = false;
+            for (int k = 1; k < ngram.ngram_size; ++k) {
+                const int64_t src = rq.c0 + r - k;
+                int64_t t = ngram.eos;
+                if (src >= 0 && !cut) {
+                    if (src >= rq.c0) {
+                        t = (int64_t) rq.tokens[r - k];
+                    } else {
+                        t = rq.prev[k - r - 1];
+                    }
+                }
+                if (src < 0 || t == ngram.eos) {
+                    cut = true;
+                }
+                ctx[k] = cut ? ngram.eos : t;
+            }
+            int64_t * dst_rows = rows_all.data() + (size_t) idx * (size_t) heads;
+            for (int n = 2; n <= ngram.ngram_size; ++n) {
+                uint64_t mixed = (uint64_t) ctx[0] * (uint64_t) ngram.mult[0];
+                for (int j = 1; j < n; ++j) {
+                    mixed ^= ((uint64_t) ctx[j] * (uint64_t) ngram.mult[j]) & MASK;
+                }
+                const int base = (n - 2) * ngram.heads_per_ngram;
+                for (int h = 0; h < ngram.heads_per_ngram; ++h) {
+                    const int hi = base + h;
+                    const int64_t row = ngram.offsets[hi] + (int64_t) (mixed % (uint64_t) ngram.sizes[hi]);
+                    if (row < 0 || row >= ple_table->ne[1]) {
+                        GGML_ABORT("axera qwen4exp: n-gram row %lld outside [0, %lld)\n",
+                                   (long long) row, (long long) ple_table->ne[1]);
+                    }
+                    dst_rows[hi] = row;
+                }
+            }
+        }
+    }
+
+    const bool do_populate = ple_prefetch_policy == 2 || ple_prefetch_policy == 1;
+    const bool do_willneed = ple_prefetch_policy == 3;
+    std::vector<uint32_t> cold_pages;
+    if (ple_cache_enabled && (do_populate || do_willneed)) {
+        track_ple_pages(rows_all, nrows, heads, cold_pages);
+        if (!cold_pages.empty()) {
+            probe_ple_residency();
+            const std::vector<uint32_t> io_pages =
+                qwen4exp_ple_pages::filter_absent(cold_pages, ple_resident);
+            const std::vector<qwen4exp_ple_pages::range> runs =
+                qwen4exp_ple_pages::coalesce_pages(io_pages, ple_page_size, ple_cache_bytes);
+            if (!runs.empty()) {
+                if (do_populate) {
+                    axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
+                        const qwen4exp_ple_pages::range & r = runs[(size_t) i];
+                        uint8_t * p = (uint8_t *) ple_cache_base + r.off;
+                        if (madvise(p, r.bytes, MADV_POPULATE_READ) != 0) {
+                            volatile uint8_t sink = p[0];
+                            (void) sink;
+                        }
+                    });
+                } else {
+                    axera_host_pool().run((int64_t) runs.size(), [&](int64_t i) {
+                        const qwen4exp_ple_pages::range & r = runs[(size_t) i];
+                        (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_WILLNEED);
+                    });
+                }
+            }
+        }
+    }
+
+    static const bool prefetch = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_NGRAM_PREFETCH");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    constexpr int PREFETCH_ROWS = 4;
+    axera_host_pool().run(nrows, [&](int64_t i) {
+        const row_job & j = jobs[(size_t) i];
+        q8_row(tok_data + (size_t) j.tok_id * tok_row_bytes, hidden, j.tok_dst);
+        const int64_t * rows = rows_all.data() + (size_t) i * (size_t) heads;
+        for (int h = 0; h < heads; ++h) {
+            if (prefetch && h + PREFETCH_ROWS < heads) {
+                const uint8_t * src = ple_data + (size_t) rows[h + PREFETCH_ROWS] * ple_row_bytes;
+                __builtin_prefetch(src, 0, 1);
+                __builtin_prefetch(src + 64, 0, 1);
+                __builtin_prefetch(src + 128, 0, 1);
+            }
+            q8_row(ple_data + (size_t) rows[h] * ple_row_bytes, index_row,
+                   j.ple_dst + (size_t) h * index_row);
+        }
+    });
+
+    if (ple_cache_enabled) {
+        std::vector<qwen4exp_ple_pages::range> evicted;
+        ple_cache.evict_to_cap(evicted);
+        for (const qwen4exp_ple_pages::range & r : evicted) {
+            (void) madvise((void *) (ple_cache_base + r.off), r.bytes, MADV_DONTNEED);
+            if (ple_cache_evict_fadvise) {
+                axera_drop_file_range(ple_table, r.off, r.bytes);
+            }
+        }
+        if (!ple_resident.empty()) {
+            for (const qwen4exp_ple_pages::range & r : evicted) {
+                const size_t first = r.off / ple_page_size;
+                const size_t last = (r.off + r.bytes - 1) / ple_page_size;
+                for (size_t page = first; page <= last && page < ple_resident.size(); ++page) {
+                    ple_resident[page] = 0;
+                }
+            }
+            for (size_t k = 0; k < rows_all.size(); ++k) {
+                const size_t off = (size_t) rows_all[k] * ple_row_bytes;
+                const size_t last = (off + ple_row_bytes - 1) / ple_page_size;
+                for (size_t page = off / ple_page_size; page <= last && page < ple_resident.size(); ++page) {
+                    ple_resident[page] = 1;
+                }
+            }
+        }
+    }
 }
 
 void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0, bool use_pool,
@@ -12835,6 +13079,7 @@ void qwen4exp::prewarm(ggml_cgraph * g) {
         init(t);
         inited = true;
         bound = w0;
+        g_qwen4exp_bound_anchor.store(w0, std::memory_order_release);
     }
 }
 
@@ -12971,6 +13216,7 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
             init(t);
             inited = true;
             bound = w0;
+            g_qwen4exp_bound_anchor.store(w0, std::memory_order_release);
         }
     }
     if (logits->type != GGML_TYPE_F32 || logits->ne[0] != vocab) {
@@ -12984,7 +13230,11 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     if (T <= 0) {
         GGML_ABORT("axera qwen4exp: empty token batch\n");
     }
-    const int32_t * text_tokens = (const int32_t *) inp_tokens->data;
+    // Snapshot inp_tokens before any run writes result_output: ggml_gallocr may
+    // alias early input tensors with logits once their graph consumers finish.
+    const int32_t * raw_tokens = (const int32_t *) inp_tokens->data;
+    std::vector<int32_t> tok_copy(raw_tokens, raw_tokens + T);
+    const int32_t * text_tokens = tok_copy.data();
     std::vector<int32_t> p4((size_t) T * 4), pos(T), lin(T);
     const int32_t * gp = (const int32_t *) inp_pos->data;
     const bool mr = inp_pos->ne[0] == 4 * (int64_t) T;
@@ -13374,11 +13624,56 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
     }
 
     // Execute any remaining runs (prefills, c0==0, singletons, duplicate-slot runs) sequentially
+    // Snapshot multimodal input tensors before any seq_queue run writes result_output, because
+    // ggml_gallocr may reuse inp_mixed_embd / input_embed / inp_mixed_slots / inp_mixed_tokens
+    // memory for logits once the graph's early input ops finish.
+    std::vector<uint8_t> snap_embd_buf, snap_mslots_buf, snap_mtoks_buf;
+    ggml_tensor snap_input_embed{}, snap_mixed_embd{}, snap_mixed_slots{}, snap_mixed_toks{};
+    ggml_tensor * seq_input_embed = input_embed;
+    ggml_tensor * seq_mixed_embd  = fast_mixed_embd;
+    ggml_tensor * seq_mixed_slots = fast_mixed_slots;
+    ggml_tensor * seq_mixed_toks  = fast_mixed_toks;
     std::vector<uint8_t> row_is_img;
     if (image_rows) {
+        if (embd_batch && input_embed && input_embed->data) {
+            const size_t nb = ggml_nbytes(input_embed);
+            snap_embd_buf.resize(nb);
+            std::memcpy(snap_embd_buf.data(), input_embed->data, nb);
+            snap_input_embed = *input_embed;
+            snap_input_embed.data = snap_embd_buf.data();
+            seq_input_embed = &snap_input_embed;
+        } else if (mixed_batch) {
+            ggml_tensor * me = used_fast_scan ? fast_mixed_embd  : names.find("inp_mixed_embd");
+            ggml_tensor * ms = used_fast_scan ? fast_mixed_slots : names.find("inp_mixed_slots");
+            ggml_tensor * mt = used_fast_scan ? fast_mixed_toks  : names.find("inp_mixed_tokens");
+            if (me && me->data) {
+                const size_t nb = ggml_nbytes(me);
+                snap_embd_buf.resize(nb);
+                std::memcpy(snap_embd_buf.data(), me->data, nb);
+                snap_mixed_embd = *me;
+                snap_mixed_embd.data = snap_embd_buf.data();
+                seq_mixed_embd = &snap_mixed_embd;
+            }
+            if (ms && ms->data) {
+                const size_t nb = ggml_nbytes(ms);
+                snap_mslots_buf.resize(nb);
+                std::memcpy(snap_mslots_buf.data(), ms->data, nb);
+                snap_mixed_slots = *ms;
+                snap_mixed_slots.data = snap_mslots_buf.data();
+                seq_mixed_slots = &snap_mixed_slots;
+            }
+            if (mt && mt->data) {
+                const size_t nb = ggml_nbytes(mt);
+                snap_mtoks_buf.resize(nb);
+                std::memcpy(snap_mtoks_buf.data(), mt->data, nb);
+                snap_mixed_toks = *mt;
+                snap_mixed_toks.data = snap_mtoks_buf.data();
+                seq_mixed_toks = &snap_mixed_toks;
+            }
+        }
         row_is_img.assign((size_t) T, 1);
         if (mixed_batch) {
-            const ggml_tensor * mslots = used_fast_scan ? fast_mixed_slots : names.find("inp_mixed_slots");
+            const ggml_tensor * mslots = seq_mixed_slots;
             if (mslots && mslots->type == GGML_TYPE_I64 && mslots->data) {
                 const int64_t * sd = (const int64_t *) mslots->data;
                 for (int64_t j = 0; j < mslots->ne[0]; ++j) {
@@ -13407,8 +13702,8 @@ ggml_status qwen4exp::compute(ggml_cgraph * g) {
         }
         const ggml_status st = compute_run(
             g, run.slot, run.len, text_tokens + run.r0, pos.data() + run.r0, p4.data() + (size_t) run.r0 * 4,
-            mr, run_image_rows, run_nonuniform, input_embed, logits, graph_to_out.data() + run.r0, n_out,
-            used_fast_scan, fast_h_nextn, fast_mixed_embd, fast_mixed_slots, fast_mixed_toks,
+            mr, run_image_rows, run_nonuniform, seq_input_embed, logits, graph_to_out.data() + run.r0, n_out,
+            used_fast_scan, fast_h_nextn, seq_mixed_embd, seq_mixed_slots, seq_mixed_toks,
             &sink, run.r0, T);
         if (st != GGML_STATUS_SUCCESS) {
             return st;
@@ -13656,12 +13951,12 @@ ggml_status qwen4exp::compute_run(
         tokens = image_tokens.data();
         gather_embd_rows(input_embed, T, row_off, batch_T);
     } else if (mixed_batch) {
-        ggml_tensor * mixed_embd = used_fast_scan ? fast_mixed_embd : names.find("inp_mixed_embd");
+        ggml_tensor * mixed_embd = fast_mixed_embd ? fast_mixed_embd : (used_fast_scan ? nullptr : names.find("inp_mixed_embd"));
         if (!mixed_embd) {
             GGML_ABORT("axera qwen4exp: mixed batch has no inp_mixed_embd\n");
         }
-        ggml_tensor * mixed_slots = used_fast_scan ? fast_mixed_slots : names.find("inp_mixed_slots");
-        ggml_tensor * mixed_ids   = used_fast_scan ? fast_mixed_toks  : names.find("inp_mixed_tokens");
+        ggml_tensor * mixed_slots = fast_mixed_slots ? fast_mixed_slots : (used_fast_scan ? nullptr : names.find("inp_mixed_slots"));
+        ggml_tensor * mixed_ids   = fast_mixed_toks  ? fast_mixed_toks  : (used_fast_scan ? nullptr : names.find("inp_mixed_tokens"));
         if (!mixed_slots || !mixed_ids) {
             GGML_ABORT("axera qwen4exp: mixed batch has no inp_mixed_slots/inp_mixed_tokens\n");
         }
@@ -14303,6 +14598,15 @@ ggml_status qwen4exp::compute_run(
 
 std::shared_ptr<model> make_qwen4exp(const manifest & m) {
     return std::make_shared<qwen4exp>(m);
+}
+
+bool qwen4exp_stub_ok(const void * anchor_data) {
+    static const bool enabled = [] {
+        const char * e = std::getenv("GGML_AXERA_Q4E_STUB");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    return enabled && anchor_data != nullptr &&
+           g_qwen4exp_bound_anchor.load(std::memory_order_acquire) == anchor_data;
 }
 
 }  // namespace axera

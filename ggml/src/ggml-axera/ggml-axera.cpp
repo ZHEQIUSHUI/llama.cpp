@@ -866,6 +866,10 @@ static int ggml_backend_axera_sched_reserve_outputs(void) {
     return m && m->model == "qwen35_moe_sgl" ? 1 : 0;
 }
 
+static bool ggml_backend_axera_q4e_stub_ok(const void * anchor_data) {
+    return axera::qwen4exp_stub_ok(anchor_data);
+}
+
 static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_axera_npu_sampling") == 0) {
         return (void *) &g_npu_sampling;
@@ -956,6 +960,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_sched_whole_graph_host_buft") == 0) {
         return (void *) ggml_backend_axera_sched_whole_graph_host_buft;
+    }
+    if (strcmp(name, "ggml_backend_axera_q4e_stub_ok") == 0) {
+        return (void *) ggml_backend_axera_q4e_stub_ok;
     }
     if (strcmp(name, "ggml_backend_mmproj_host_weights") == 0) {
         return (void *) ggml_backend_axera_mmproj_host_weights;

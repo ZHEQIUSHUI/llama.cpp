@@ -4925,7 +4925,9 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (!slot.spec_dflash_direct) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -6410,11 +6412,13 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            if (getenv("GGML_AXERA_SPEC_DEBUG")) {
-                fprintf(stderr, "qh3 seq_rm_apply: slot=%d path=partial range=[%d,-1) prompt_n=%d\n",
-                        slot.id, slot.prompt.tokens.pos_next(), slot.prompt.n_tokens());
+            if (ids.size() <= n_draft || slot.ctx_dft != nullptr) {
+                if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                    fprintf(stderr, "qh3 seq_rm_apply: slot=%d path=partial range=[%d,-1) prompt_n=%d\n",
+                            slot.id, slot.prompt.tokens.pos_next(), slot.prompt.n_tokens());
+                }
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
             }
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

@@ -64,7 +64,7 @@ static bool can_reuse_kq_mask(
 
     bool res = true;
 
-    res &= (kq_mask->ne[0] == n_kv);
+    res &= (kq_mask->ne[0] == n_kv || !cparams.kq_mask_used);
     res &= (kq_mask->ne[1] == n_tokens/n_stream || !cparams.kq_mask_used);
     res &= (kq_mask->ne[2] == 1);
     res &= (kq_mask->ne[3] == n_stream);
@@ -931,7 +931,7 @@ static bool dsv4_can_reuse_raw_kq_mask(
 
     bool res = true;
 
-    res &= (kq_mask->ne[0] == n_kv);
+    res &= (kq_mask->ne[0] == n_kv || !cparams.kq_mask_used);
     res &= (kq_mask->ne[1] == n_tokens/n_stream || !cparams.kq_mask_used);
     res &= (kq_mask->ne[2] == 1);
     res &= (kq_mask->ne[3] == n_stream);

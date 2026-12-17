@@ -441,6 +441,98 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
 
     GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
 
+    // Fast stub graph path once Axera qwen4exp has bound the model's weights: avoids
+    // building/allocating 6,173 unused ggml nodes (18-44 ms) on every batch shape change
+    // while exposing the exact input/output tensors qwen4exp::compute() consumes.
+    {
+        static auto stub_ok_fn = []() -> bool (*)(const void *) {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+            return reg ? (bool (*)(const void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_q4e_stub_ok")
+                       : nullptr;
+        }();
+        bool want_layer_inp = false;
+        for (bool v : cparams.embeddings_layer_inp) {
+            if (v) {
+                want_layer_inp = true;
+                break;
+            }
+        }
+        if (stub_ok_fn && !cparams.kq_mask_used && !cparams.embeddings && !cparams.warmup &&
+                !want_layer_inp && loras->empty() && params.samplers.empty() &&
+                !model.layers.empty() && model.layers[0].hc_attn_norm != nullptr &&
+                model.output != nullptr && stub_ok_fn(model.layers[0].hc_attn_norm->data)) {
+            // Consume pending llama_memory_recurrent rollback indices (rs_idx) without allocating
+            // unused KV/recurrent graph tensors or invalidating graph reuse across KV growth.
+            struct llm_graph_input_q4e_stub_rs final : llm_graph_input_i {
+                const llama_memory_recurrent_context * mctx_recr = nullptr;
+                explicit llm_graph_input_q4e_stub_rs(const llama_memory_context_i * mctx) {
+                    if (mctx) {
+                        mctx_recr = static_cast<const llama_memory_hybrid_context *>(mctx)->get_recr();
+                    }
+                }
+                void set_input(const llama_ubatch * ubatch) override {
+                    GGML_UNUSED(ubatch);
+                    if (!mctx_recr) {
+                        return;
+                    }
+                    const uint32_t n_rs = mctx_recr->get_n_rs();
+                    for (uint32_t i = 0; i < n_rs; ++i) {
+                        (void) mctx_recr->s_copy((int) i);
+                    }
+                }
+                bool can_reuse(const llm_graph_params & p) override {
+                    mctx_recr = p.mctx ? static_cast<const llama_memory_hybrid_context *>(p.mctx)->get_recr() : nullptr;
+                    return true;
+                }
+            };
+            res->add_input(std::make_unique<llm_graph_input_q4e_stub_rs>(params.mctx));
+
+            ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+            cb(inpL, "model.input_embed", -1);
+            ggml_build_forward_expand(gf, inpL);
+
+            ggml_tensor * inp_pos     = build_inp_pos();
+            ggml_tensor * inp_out_ids = build_inp_out_ids();
+            // Ensure inp_pos is reachable as a node source so the scheduler allocates it and fast_graph_scan finds it.
+            ggml_build_forward_expand(gf, ggml_cont(ctx0, inp_pos));
+
+            ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+                    ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+                    n_embd, hc, n_tokens, 1);
+            // Reference blk.0.hc_attn_norm.weight so fast_graph_scan verifies the bound model anchor.
+            res_hc = ggml_mul(ctx0, res_hc, model.layers[0].hc_attn_norm);
+
+            if (crop_before_nextn(inp_out_ids)) {
+                res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+                res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+                res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            }
+
+            if (cparams.embeddings_nextn) {
+                res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+                cb(res->t_h_nextn, "h_nextn", -1);
+                ggml_build_forward_expand(gf, res->t_h_nextn);
+            }
+
+            if (crop_after_nextn(inp_out_ids)) {
+                res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+                res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+                res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            }
+
+            ggml_tensor * cur = ggml_cont(ctx0, ggml_view_2d(ctx0, res_hc, n_embd, res_hc->ne[2],
+                    ggml_row_size(res_hc->type, n_embd) * hc, 0));
+            cb(cur, "result_norm", -1);
+            res->t_embd = cur;
+
+            cur = ggml_mul_mat(ctx0, model.output, cur);
+            cb(cur, "result_output", -1);
+            res->t_logits = cur;
+            ggml_build_forward_expand(gf, cur);
+            return;
+        }
+    }
+
     int sections[4];
     std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
