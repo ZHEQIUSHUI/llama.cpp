@@ -1742,6 +1742,7 @@ json oaicompat_chat_params_parse(
     }
 
     // parse the "enable_thinking" kwarg to override the default value
+    const bool explicit_enable_thinking = chat_template_kwargs_object.contains("enable_thinking");
     auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
     if (enable_thinking_kwarg == "true") {
         inputs.enable_thinking = true;
@@ -1751,28 +1752,61 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
+    // Parse the OAI "reasoning_effort" field (or chat_template_kwargs / CLI default);
+    // "none" and "off" disable reasoning.
+    std::string reasoning_effort;
+    bool has_reasoning_effort = false;
     if (body.contains("reasoning_effort")) {
-        auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-        if (reasoning_effort == "none") {
+        reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+        has_reasoning_effort = true;
+    } else if (inputs.chat_template_kwargs.count("reasoning_effort")) {
+        try {
+            const json val = json::parse(inputs.chat_template_kwargs["reasoning_effort"]);
+            if (val.is_string()) {
+                reasoning_effort = val.get<std::string>();
+                has_reasoning_effort = true;
+            }
+        } catch (...) {
+        }
+    }
+    if (has_reasoning_effort) {
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
-            // Template kwargs are merged after the resolved flag, so stale "true" would override "none".
+            // Template kwargs are merged after the resolved flag, so stale "true" would override "none"/"off".
             inputs.chat_template_kwargs["enable_thinking"] = json(false).dump();
             inputs.chat_template_kwargs.erase("reasoning_effort");
         } else if (!reasoning_effort.empty()) {
-            // Qwen3.8 templates use xhigh/medium/low and reject OpenAI's high/minimal names.
-            // Map the standard levels only when the template declares this exact enum.
+            // Normalize OpenAI reasoning_effort levels for templates declaring a custom enum:
+            // - Qwen4:   ('xhigh', 'high', 'low', 'off') -> map medium->high, minimal->low
+            // - Qwen3.8: ('xhigh', 'medium', 'low')      -> map high->xhigh, minimal->low
             const std::string tmpl_src = common_chat_templates_source(opt.tmpls.get());
             if (tmpl_src.find("Unexpected reasoning effort") != std::string::npos &&
                 tmpl_src.find("'xhigh'") != std::string::npos &&
                 tmpl_src.find("'low'") != std::string::npos) {
-                if (reasoning_effort == "high" || reasoning_effort == "xhigh") {
-                    reasoning_effort = "xhigh";
-                } else if (reasoning_effort == "minimal") {
+                const bool has_high   = tmpl_src.find("'high'")   != std::string::npos;
+                const bool has_medium = tmpl_src.find("'medium'") != std::string::npos;
+                if (reasoning_effort == "minimal") {
                     reasoning_effort = "low";
+                } else if (reasoning_effort == "medium" && !has_medium) {
+                    reasoning_effort = has_high ? "high" : "xhigh";
+                } else if (reasoning_effort == "high" && !has_high) {
+                    reasoning_effort = "xhigh";
+                }
+                if (!inputs.enable_thinking) {
+                    if (!explicit_enable_thinking && body.contains("reasoning_effort")) {
+                        // Client explicitly requested a thinking effort; turn thinking on so Qwen4's
+                        // conflict check (enable_thinking=false + reasoning_effort!=off) does not fail.
+                        inputs.enable_thinking = true;
+                        inputs.chat_template_kwargs["enable_thinking"] = json(true).dump();
+                    } else if (tmpl_src.find("Conflicting thinking settings") != std::string::npos) {
+                        inputs.chat_template_kwargs.erase("reasoning_effort");
+                        reasoning_effort.clear();
+                    }
                 }
             }
-            inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+            if (!reasoning_effort.empty()) {
+                inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+            }
         }
     }
 
