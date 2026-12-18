@@ -145,3 +145,7 @@ void common_speculative_dflash2_set_prefill_rem(int64_t rem_after, int32_t seq_i
 
 // True when multi-slot 8x4 direct NPU DFlash2 kernels (draft_8x4 + verify_8x4) are active.
 bool common_speculative_dflash2_has_8x4();
+
+// Optional hint for T=1 single-slot decode while direct NPU DFlash2 is active:
+// when true, route T=1 decode directly to native dec_loop40 instead of Verify8 T=1.
+void common_speculative_dflash2_set_bypass_t1(bool bypass);

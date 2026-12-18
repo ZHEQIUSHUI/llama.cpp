@@ -57,6 +57,7 @@ using dflash2_notify_reset_seq_fn  = void (*)(int32_t seq_id, int32_t pos_from, 
 using dflash2_set_prefill_rem_fn   = void (*)(int64_t rem_after, void * user);
 using dflash2_set_prefill_rem_seq_fn = void (*)(int32_t seq_id, int64_t rem_after, void * user);
 using dflash2_has_8x4_fn             = bool (*)(void * user);
+using dflash2_set_bypass_t1_fn       = void (*)(bool bypass, void * user);
 
 struct dflash2_hooks {
     dflash2_set_active_fn          set_active          = nullptr;
@@ -69,6 +70,7 @@ struct dflash2_hooks {
     dflash2_set_prefill_rem_fn     set_prefill_rem     = nullptr;
     dflash2_set_prefill_rem_seq_fn set_prefill_rem_seq = nullptr;
     dflash2_has_8x4_fn             has_8x4             = nullptr;
+    dflash2_set_bypass_t1_fn       set_bypass_t1       = nullptr;
     void *                         user                = nullptr;
 };
 
@@ -87,5 +89,6 @@ void dflash2_notify_reset_seq(int32_t seq_id, int32_t pos_from);
 void dflash2_set_prefill_rem(int64_t rem_after);
 void dflash2_set_prefill_rem_seq(int32_t seq_id, int64_t rem_after);
 bool dflash2_has_8x4();
+void dflash2_set_bypass_t1(bool bypass);
 
 }  // namespace axera

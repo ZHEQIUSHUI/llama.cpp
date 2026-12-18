@@ -431,7 +431,7 @@ struct server_slot {
     // tokens, so every token in the new prompt after it is a plain append
     bool prompt_continuation = false;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) {
+    bool prompt_save(server_prompt_cache & prompt_cache, uint64_t protect_id = server_prompt_cache::INVALID_STATE_ID) {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -445,7 +445,7 @@ struct server_slot {
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
         const int64_t t_save0 = ggml_time_us();
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, protect_id);
         if (cur == nullptr) {
             return false;
         }
@@ -557,6 +557,10 @@ struct server_slot {
     int   spec_window_all_draft = 0;
     int   spec_retry_at = 0;
     bool  spec_retry_one = false;
+    bool  spec_gate_locked_by_mu = false;
+    int   spec_su_retry_rem = 0;
+    int   spec_su_retry_acc = 0;
+    int   spec_su_retry_gap = 0;
     bool  spec_structured = false;
     bool  spec_nextn_on        = true;  // ctx_tgt currently computes h_nextn
     bool  spec_dflash_taps_on  = true;  // ctx_tgt currently taps layers for DFlash
@@ -639,6 +643,10 @@ struct server_slot {
         spec_window_all_draft   = 0;
         spec_retry_at           = 0;
         spec_retry_one          = false;
+        spec_gate_locked_by_mu  = false;
+        spec_su_retry_rem       = 0;
+        spec_su_retry_acc       = 0;
+        spec_su_retry_gap       = 0;
         spec_structured         = false;
         spec_nextn_on     = true;
         // the next request's prompt primes the draft KV, which needs the target's h_nextn rows; a dormant
@@ -982,19 +990,40 @@ struct server_slot {
         static const bool df_mu_adapt = getenv("LLAMA_DFLASH_MU_ADAPTIVE") == nullptr ||
                                         atoi(getenv("LLAMA_DFLASH_MU_ADAPTIVE")) != 0;
         if (df_mu_adapt && spec_dflash_direct && llama_n_seq_max(ctx_tgt) > 1) {
-            if (spec_gate_locked) {
+            if (spec_gate_locked && spec_gate_locked_by_mu) {
                 if (n_active_gen <= 1) {
-                    // Single remaining user: DFlash2 break-even drops to ~1.56, so re-enable immediately.
+                    // Single remaining user: re-enable DFlash2 immediately (SU gate below monitors from clean window).
                     spec_gate_locked        = false;
+                    spec_gate_locked_by_mu  = false;
                     spec_retry_one          = false;
                     spec_window_rounds      = 0;
                     spec_window_total_acc   = 0;
                     spec_window_total_draft = 0;
+                    spec_window_all_acc     = 0;
+                    spec_window_all_draft   = 0;
                     spec_window_n           = 0;
                     spec_window_pos         = 0;
                 } else {
                     return 0;
                 }
+            } else if (spec_gate_locked && n_active_gen >= 2) {
+                return 0;
+            }
+        }
+
+        static const bool df_su_adapt = getenv("LLAMA_DFLASH_SU_ADAPTIVE") == nullptr ||
+                                        atoi(getenv("LLAMA_DFLASH_SU_ADAPTIVE")) != 0;
+        if (df_su_adapt && spec_dflash_direct && n_active_gen <= 1 && spec_gate_locked) {
+            static const int su_retry_gap0 = getenv("LLAMA_DFLASH_SU_RETRY_GAP")
+                ? std::max(0, atoi(getenv("LLAMA_DFLASH_SU_RETRY_GAP"))) : 64;
+            if (su_retry_gap0 > 0 && spec_retry_at > 0 && (int) stats.n_gen >= spec_retry_at &&
+                (n_remaining() < 0 || n_remaining() > 16)) {
+                spec_gate_locked  = false;
+                spec_su_retry_rem = 2; // round 1 warms DFlash2 KV taps; round 2 evaluates acceptance
+                spec_su_retry_acc = 0;
+                SLT_INF(*this, "adaptive DFlash2-SU re-probe at %d generated tokens\n", (int) stats.n_gen);
+            } else {
+                return 0;
             }
         }
 
@@ -1025,27 +1054,111 @@ struct server_slot {
     }
 
     void note_trial_round(int n_accepted, int n_draft, int n_active_gen = 1) {
-        static const bool df_mu_adapt = getenv("LLAMA_DFLASH_MU_ADAPTIVE") == nullptr ||
-                                        atoi(getenv("LLAMA_DFLASH_MU_ADAPTIVE")) != 0;
-        if (df_mu_adapt && spec_dflash_direct && llama_n_seq_max(ctx_tgt) > 1 && n_draft > 0) {
-            // Update per-slot rolling acceptance statistics; group-level switching decision is made
-            // atomically in server_context_impl::update_slots() so we never strand a len=1 slot
-            // inside a 60ms verify_4x8 step.
-            if (!spec_gate_locked && n_active_gen >= 2) {
-                if (spec_window_n == spec_window_cap) {
-                    spec_window_total_acc   -= spec_window_acc[spec_window_pos];
-                    spec_window_total_draft -= spec_window_draft[spec_window_pos];
-                } else {
-                    spec_window_n++;
+        if (spec_dflash_direct) {
+            if (n_draft <= 0) {
+                return;
+            }
+            static const bool df_mu_adapt = getenv("LLAMA_DFLASH_MU_ADAPTIVE") == nullptr ||
+                                            atoi(getenv("LLAMA_DFLASH_MU_ADAPTIVE")) != 0;
+            if (df_mu_adapt && llama_n_seq_max(ctx_tgt) > 1 && n_active_gen >= 2) {
+                // Update per-slot rolling acceptance statistics; group-level switching decision is made
+                // atomically in server_context_impl::update_slots() so we never strand a len=1 slot
+                // inside a 60ms verify_4x8 step.
+                if (!spec_gate_locked) {
+                    if (spec_window_n == spec_window_cap) {
+                        spec_window_total_acc   -= spec_window_acc[spec_window_pos];
+                        spec_window_total_draft -= spec_window_draft[spec_window_pos];
+                    } else {
+                        spec_window_n++;
+                    }
+                    spec_window_acc[spec_window_pos]   = n_accepted;
+                    spec_window_draft[spec_window_pos] = n_draft;
+                    spec_window_total_acc   += n_accepted;
+                    spec_window_total_draft += n_draft;
+                    spec_window_all_acc     += n_accepted;
+                    spec_window_all_draft   += n_draft;
+                    spec_window_pos = (spec_window_pos + 1) % spec_window_cap;
+                    spec_window_rounds++;
                 }
-                spec_window_acc[spec_window_pos]   = n_accepted;
-                spec_window_draft[spec_window_pos] = n_draft;
-                spec_window_total_acc   += n_accepted;
-                spec_window_total_draft += n_draft;
-                spec_window_all_acc     += n_accepted;
-                spec_window_all_draft   += n_draft;
-                spec_window_pos = (spec_window_pos + 1) % spec_window_cap;
-                spec_window_rounds++;
+                return;
+            }
+
+            static const bool df_su_adapt = getenv("LLAMA_DFLASH_SU_ADAPTIVE") == nullptr ||
+                                            atoi(getenv("LLAMA_DFLASH_SU_ADAPTIVE")) != 0;
+            if (df_su_adapt && n_active_gen <= 1) {
+                static const float close_tau_su = getenv("LLAMA_DFLASH_SU_CLOSE_TAU")
+                    ? (float) atof(getenv("LLAMA_DFLASH_SU_CLOSE_TAU")) : 2.05f;
+                static const int min_rounds_su = getenv("LLAMA_DFLASH_SU_MIN_ROUNDS")
+                    ? std::max(3, atoi(getenv("LLAMA_DFLASH_SU_MIN_ROUNDS"))) : 6;
+                static const int su_retry_gap0 = getenv("LLAMA_DFLASH_SU_RETRY_GAP")
+                    ? std::max(0, atoi(getenv("LLAMA_DFLASH_SU_RETRY_GAP"))) : 64;
+
+                if (spec_su_retry_rem > 0) {
+                    --spec_su_retry_rem;
+                    if (spec_su_retry_rem > 0) {
+                        // Round 1 of re-probe warmed fresh target taps into DFlash2 KV.
+                        spec_su_retry_acc = n_accepted;
+                    } else {
+                        const float r2_tau   = 1.0f + (float) n_accepted;
+                        const float mean_tau = 1.0f + 0.5f * (float) (spec_su_retry_acc + n_accepted);
+                        if (r2_tau >= close_tau_su || mean_tau >= close_tau_su + 0.25f) {
+                            spec_gate_on            = true;
+                            spec_gate_locked        = false;
+                            spec_gate_locked_by_mu  = false;
+                            spec_su_retry_gap       = su_retry_gap0;
+                            spec_retry_at           = 0;
+                            spec_window_n           = 0;
+                            spec_window_pos         = 0;
+                            spec_window_rounds      = 0;
+                            spec_window_total_acc   = 0;
+                            spec_window_total_draft = 0;
+                            spec_window_all_acc     = 0;
+                            spec_window_all_draft   = 0;
+                            SLT_INF(*this, "adaptive DFlash2-SU on (re-probe r1=%d r2=%d/%d)\n",
+                                    spec_su_retry_acc, n_accepted, n_draft);
+                        } else {
+                            spec_gate_on           = false;
+                            spec_gate_locked       = true;
+                            spec_gate_locked_by_mu = false;
+                            spec_su_retry_gap      = std::min(256, std::max(su_retry_gap0, spec_su_retry_gap * 2));
+                            spec_retry_at          = su_retry_gap0 > 0 ? (int) stats.n_gen + spec_su_retry_gap : 0;
+                            SLT_INF(*this, "adaptive DFlash2-SU stay dec_loop40 (re-probe r1=%d r2=%d/%d, next +%d)\n",
+                                    spec_su_retry_acc, n_accepted, n_draft, spec_su_retry_gap);
+                        }
+                    }
+                    return;
+                }
+
+                if (!spec_gate_locked) {
+                    if (spec_window_n == spec_window_cap) {
+                        spec_window_total_acc   -= spec_window_acc[spec_window_pos];
+                        spec_window_total_draft -= spec_window_draft[spec_window_pos];
+                    } else {
+                        spec_window_n++;
+                    }
+                    spec_window_acc[spec_window_pos]   = n_accepted;
+                    spec_window_draft[spec_window_pos] = n_draft;
+                    spec_window_total_acc   += n_accepted;
+                    spec_window_total_draft += n_draft;
+                    spec_window_all_acc     += n_accepted;
+                    spec_window_all_draft   += n_draft;
+                    spec_window_pos = (spec_window_pos + 1) % spec_window_cap;
+                    spec_window_rounds++;
+
+                    if (spec_window_rounds >= min_rounds_su && spec_window_n > 0) {
+                        const float win_tau = 1.0f + (float) spec_window_total_acc / (float) spec_window_n;
+                        const float all_tau = 1.0f + (float) spec_window_all_acc   / (float) spec_window_rounds;
+                        if (win_tau < close_tau_su && all_tau < close_tau_su + 0.25f) {
+                            spec_gate_on           = false;
+                            spec_gate_locked       = true;
+                            spec_gate_locked_by_mu = false;
+                            spec_su_retry_gap      = su_retry_gap0;
+                            spec_retry_at          = su_retry_gap0 > 0 ? (int) stats.n_gen + su_retry_gap0 : 0;
+                            SLT_INF(*this, "adaptive DFlash2-SU -> dec_loop40 (win_tau=%.2f, all_tau=%.2f < %.2f after %d rounds)\n",
+                                    (double) win_tau, (double) all_tau, (double) close_tau_su, spec_window_rounds);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -2722,7 +2835,9 @@ private:
     server_slot * get_available_slot(server_task & task) {
         server_slot * ret = nullptr;
 
-        bool update_cache = false;
+        bool update_cache        = false;
+        bool clear_on_cache_miss = false;
+        uint64_t best_cache_id   = server_prompt_cache::INVALID_STATE_ID;
 
         // if a specific slot is requested, use it (still goes through cache update logic below)
         if (task.id_slot != -1) {
@@ -2784,7 +2899,16 @@ private:
 
                 // if we are about to lose a large portion of the existing context - save it in the prompt cache
                 if (f_keep < 0.5f) {
-                    update_cache = true;
+                    update_cache        = true;
+                    clear_on_cache_miss = true;
+                } else if (prompt_cache && !task.is_stateless()) {
+                    best_cache_id = prompt_cache->find_best_match(ret->prompt, task.tokens);
+                    if (best_cache_id != server_prompt_cache::INVALID_STATE_ID) {
+                        SLT_INF(*ret, "found better prompt cache match than live slot (f_sim = %.3f, f_keep = %.3f)\n",
+                                f_sim_best, f_keep);
+                        update_cache        = true;
+                        clear_on_cache_miss = false;
+                    }
                 }
             }
         }
@@ -2798,7 +2922,8 @@ private:
 
                 SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt.n_tokens(), ret->t_last_used);
 
-                update_cache = true;
+                update_cache        = true;
+                clear_on_cache_miss = true;
             }
         }
 
@@ -2813,10 +2938,16 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
+                if (best_cache_id == server_prompt_cache::INVALID_STATE_ID) {
+                    best_cache_id = prompt_cache->find_best_match(ret->prompt, task.tokens);
+                }
+
+                ret->prompt_save(*prompt_cache, best_cache_id);
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
-                    ret->prompt_clear();
+                    if (clear_on_cache_miss) {
+                        ret->prompt_clear();
+                    }
                 }
 
                 prompt_cache->update();
@@ -4823,8 +4954,9 @@ private:
                         if (n_active_gen_now <= 4) {
                             if (mean_win < close_tau_4 && mean_all < close_tau_4 + 0.15f) {
                                 for (server_slot * sl : unlocked) {
-                                    sl->spec_gate_on     = false;
-                                    sl->spec_gate_locked = true;
+                                    sl->spec_gate_on           = false;
+                                    sl->spec_gate_locked       = true;
+                                    sl->spec_gate_locked_by_mu = true;
                                     sl->spec_draft.clear();
                                 }
                                 SRV_INF("adaptive DFlash2-MU group->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
@@ -4835,8 +4967,9 @@ private:
                             // only when group mean tau drops below break-even (~1.85).
                             if (mean_win < close_tau_8 && mean_all < close_tau_8 + 0.15f) {
                                 for (server_slot * sl : unlocked) {
-                                    sl->spec_gate_on     = false;
-                                    sl->spec_gate_locked = true;
+                                    sl->spec_gate_on           = false;
+                                    sl->spec_gate_locked       = true;
+                                    sl->spec_gate_locked_by_mu = true;
                                     sl->spec_draft.clear();
                                 }
                                 SRV_INF("adaptive DFlash2-MU 8x4->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
@@ -4858,16 +4991,18 @@ private:
                             }
                             if ((mean_win < close_tau_8 && mean_all < close_tau_8 + 0.15f) || hi_sl.size() < 2) {
                                 for (server_slot * sl : unlocked) {
-                                    sl->spec_gate_on     = false;
-                                    sl->spec_gate_locked = true;
+                                    sl->spec_gate_on           = false;
+                                    sl->spec_gate_locked       = true;
+                                    sl->spec_gate_locked_by_mu = true;
                                     sl->spec_draft.clear();
                                 }
                                 SRV_INF("adaptive DFlash2-MU group8->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
                                         unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_8);
                             } else if (low_sl.size() >= 2 && hi_sl.size() <= 4) {
                                 for (server_slot * sl : low_sl) {
-                                    sl->spec_gate_on     = false;
-                                    sl->spec_gate_locked = true;
+                                    sl->spec_gate_on           = false;
+                                    sl->spec_gate_locked       = true;
+                                    sl->spec_gate_locked_by_mu = true;
                                     sl->spec_draft.clear();
                                 }
                                 SRV_INF("adaptive DFlash2-MU split8->v4(%zu)+b8(%zu) (tau_thr=%.2f)\n",
@@ -5940,8 +6075,19 @@ private:
                 }
             }
         }
+        bool df2_bypass_t1 = false;
+        if (spec_dflash_direct && batch.view.size() == 1 && off < (int32_t) batch.tokens.size()) {
+            const int32_t sid0 = batch.tokens[off].id_slot;
+            if (sid0 >= 0 && (size_t) sid0 < slots.size()) {
+                const auto & sl = slots[(size_t) sid0];
+                if (sl.state == SLOT_STATE_GENERATING && sl.spec_gate_locked) {
+                    df2_bypass_t1 = true;
+                }
+            }
+        }
         if (spec_dflash_direct) {
             common_speculative_dflash2_set_prefill_rem(df2_rem_after, df2_rem_sid >= 0 ? df2_rem_sid : 0);
+            common_speculative_dflash2_set_bypass_t1(df2_bypass_t1);
         }
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
@@ -5951,6 +6097,7 @@ private:
             }
         });
         if (spec_dflash_direct) {
+            common_speculative_dflash2_set_bypass_t1(false);
             common_speculative_dflash2_set_prefill_rem(0, df2_rem_sid >= 0 ? df2_rem_sid : 0);
         }
         if (axera_set_argmax_batch_mode) {

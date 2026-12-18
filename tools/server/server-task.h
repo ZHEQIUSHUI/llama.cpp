@@ -837,13 +837,35 @@ struct server_prompt_cache {
 
     bool disk_enabled() const { return !disk_dir.empty(); }
 
+    static constexpr uint64_t INVALID_STATE_ID = UINT64_MAX;
+
+    static bool is_better_match(
+            int lcp_best, float f_keep_best, float f_sim_best,
+            int lcp_cur,  float f_keep_cur,  float f_sim_cur) {
+        if (f_keep_cur < 0.25f) {
+            return false;
+        }
+        if (f_sim_cur <= f_sim_best) {
+            return false;
+        }
+        if (f_keep_cur > f_keep_best) {
+            return true;
+        }
+        // Returning from a shorter sub-agent slot (high f_keep on few tokens) to a longer
+        // cached main-thread prompt that reuses substantially more prefix tokens.
+        return f_keep_cur >= 0.5f && lcp_cur >= lcp_best + 256;
+    }
+
     size_t size() const;
 
     size_t disk_size() const;
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // returns the state id of the best matching cached prompt that beats `prompt`, or INVALID_STATE_ID
+    uint64_t find_best_match(const server_prompt & prompt, const server_tokens & tokens_new) const;
+
+    server_prompt_cache_state * alloc(server_prompt & prompt, size_t state_size_main, size_t state_size_drft, uint64_t protect_id = INVALID_STATE_ID);
 
     bool store_disk(const server_prompt_cache_state & state);
 

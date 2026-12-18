@@ -85,6 +85,9 @@ typedef struct ggml_axera_argmax {
     void (*dflash2_notify_reset_seq)(int32_t seq_id, int32_t pos_from);
     void (*dflash2_set_prefill_rem_seq)(int32_t seq_id, int64_t rem_after);
     int  (*dflash2_has_8x4)(void);
+    // Optional hint for T=1 single-slot decode while DFlash2 is active: route directly to native dec_loop40
+    // (avoiding Verify8 T=1 overhead during low-acceptance adaptive fallback).
+    void (*dflash2_set_bypass_t1)(int bypass);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address

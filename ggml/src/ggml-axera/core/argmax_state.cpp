@@ -169,6 +169,19 @@ bool dflash2_has_8x4() {
     return fn ? fn(user) : false;
 }
 
+void dflash2_set_bypass_t1(bool bypass) {
+    dflash2_set_bypass_t1_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.set_bypass_t1;
+        user = g_df2_hooks.user;
+    }
+    if (fn) {
+        fn(bypass, user);
+    }
+}
+
 void dflash2_set_active(bool active) {
     dflash2_set_active_fn fn = nullptr;
     void * user = nullptr;

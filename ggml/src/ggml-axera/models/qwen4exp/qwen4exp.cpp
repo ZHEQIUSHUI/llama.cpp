@@ -675,6 +675,9 @@ class qwen4exp final : public model {
                 hooks.has_8x4 = [](void * user) -> bool {
                     return static_cast<qwen4exp *>(user)->df2_has_8x4();
                 };
+                hooks.set_bypass_t1 = [](bool bypass, void * user) {
+                    static_cast<qwen4exp *>(user)->df2.bypass_t1 = bypass;
+                };
                 hooks.user = this;
                 axera::dflash2_register(hooks);
                 GGML_LOG_INFO("axera qwen4exp: discovered direct NPU DFlash2 package at %s\n", df2.dir.c_str());
@@ -1232,6 +1235,7 @@ class qwen4exp final : public model {
         std::vector<int32_t>   tail_ctx_pos;
         std::vector<uint16_t>  tail_ctx_raw;
         int64_t                prefill_rem_after = 0;
+        bool                   bypass_t1         = false;
         bool                   tok_embd_preloaded = false;
         bool                   ple_embd_preloaded = false;
         int32_t                last_anchor_id     = -1;
@@ -14430,9 +14434,10 @@ ggml_status qwen4exp::compute_run(
         gather_mixed_rows(mixed_embd, mixed_slots, mixed_ids, T, image_tokens, row_off, batch_T);
         tokens = image_tokens.data();
     } else {
+        const bool use_df2_t1 = !df2.bypass_t1 || !(dec || layered_dec);
         const bool df2_direct_tok = layered && df2.active && df2.ready && !warmup_active() &&
             !nonuniform && !std::getenv("GGML_AXERA_Q38FN_STATE_EACH_DIR") &&
-            ((c0 > 0 && T >= 2 && T <= 8 && run_n_out == T) || T == 1 ||
+            ((c0 > 0 && T >= 2 && T <= 8 && run_n_out == T) || (T == 1 && use_df2_t1) ||
              (df2_short_prefill && T <= 8));
         if (df2_direct_tok) {
             // Fast path: dequantize Q8_0 token rows directly into Verify8's 1-branch CMM buffer (skipping 4-branch xb copy!).
@@ -14607,9 +14612,17 @@ ggml_status qwen4exp::compute_run(
         cell = c0 + T;
     } else if (df2_on && T == 1 && !image_rows && !nonuniform) {
         df2_promote_accept_to_tail();
-        run_df2_verify8(c0, 0, 1, lin.data(), mrope ? p4 : nullptr, mrope,
-                        /*set_pending*/ false, graph_to_out, logits, argmax_sink);
-        cell = c0 + 1;
+        if (!df2.bypass_t1 || !(dec || layered_dec)) {
+            run_df2_verify8(c0, 0, 1, lin.data(), mrope ? p4 : nullptr, mrope,
+                            /*set_pending*/ false, graph_to_out, logits, argmax_sink);
+            cell = c0 + 1;
+        } else {
+            if (state_owner == state_side::prefill) {
+                copy_prefill_to_decode(true);
+            }
+            state_owner = state_side::decode;
+            decode_row(0);
+        }
     } else if (df2_short_prefill) {
         // Short-prompt Verify8 fast path (T <= 48, c0 == 0): skips 256/1024-row prefill
         // padding + 82 kernel launches, running fused 40L Verify8 in 8-token chunks (~25 ms/8 tok).

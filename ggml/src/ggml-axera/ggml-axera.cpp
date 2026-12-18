@@ -630,6 +630,10 @@ static int argmax_dflash2_has_8x4_c(void) {
     return axera::dflash2_has_8x4() ? 1 : 0;
 }
 
+static void argmax_dflash2_set_bypass_t1_c(int bypass) {
+    axera::dflash2_set_bypass_t1(bypass != 0);
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -652,6 +656,7 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .dflash2_notify_reset_seq = */ argmax_dflash2_notify_reset_seq_c,
     /* .dflash2_set_prefill_rem_seq = */ argmax_dflash2_set_prefill_rem_seq_c,
     /* .dflash2_has_8x4 = */ argmax_dflash2_has_8x4_c,
+    /* .dflash2_set_bypass_t1 = */ argmax_dflash2_set_bypass_t1_c,
 };
 
 static int dflash_active_c() {
