@@ -27,6 +27,7 @@
 #include "../../ops/ops.h"
 #include "q8_row_neon.h"
 #include "qwen4exp_dflash2.h"
+#include "qwen4exp_gguf_banks.h"
 #include "qwen4exp_layers.h"
 #include "qwen4exp_mtp.h"
 #include "qwen4exp_ngram.h"
@@ -395,7 +396,7 @@ static void bytes_to_float_row(const uint8_t * p, size_t bytes, bool bf16,
     }
 }
 
-static std::string asset_path(const manifest & m, const char * name) {
+static std::string try_asset_path(const manifest & m, const char * name) {
     const std::string a = m.dir + "/" + name;
     struct stat st;
     if (stat(a.c_str(), &st) == 0) {
@@ -404,6 +405,14 @@ static std::string asset_path(const manifest & m, const char * name) {
     const std::string b = m.dir + "/../" + name;
     if (stat(b.c_str(), &st) == 0) {
         return b;
+    }
+    return {};
+}
+
+static std::string asset_path(const manifest & m, const char * name) {
+    const std::string p = try_asset_path(m, name);
+    if (!p.empty()) {
+        return p;
     }
     GGML_ABORT("axera qwen4exp: asset %s is not in %s or its parent\n", name, m.dir.c_str());
 }
@@ -556,18 +565,49 @@ static void bf16_table_to_q8(const ggml_tensor * t, std::vector<uint8_t> & dst, 
     const int64_t src_row_bytes = (int64_t) t->nb[1];
     dst.resize((size_t) N * (size_t) dst_row_bytes);
     // Quantize a few rows per host-pool item; Q8_0 is row-local, so the
-    // chunk size does not change the bytes.
+    // chunk size does not change the bytes.  When backed by a mapped GGUF
+    // file (which llama.cpp marks MADV_RANDOM), read chunks via parallel pread
+    // to saturate NVMe instead of paying 4 KiB random page-fault stalls.
+    int   map_fd  = -1;
+    off_t map_off = 0;
+    const bool use_pread = axera_mapped_file_slice(t, &map_fd, &map_off);
     constexpr int64_t CHUNK_ROWS = 256;
     const int64_t chunks = (N + CHUNK_ROWS - 1) / CHUNK_ROWS;
     axera_host_pool().run(chunks, [&](int64_t ci) {
         const int64_t r0 = ci * CHUNK_ROWS;
         const int64_t nr = std::min(CHUNK_ROWS, N - r0);
-        std::vector<float> f((size_t) nr * (size_t) K);
-        const uint8_t * src = (const uint8_t *) t->data + (size_t) r0 * (size_t) src_row_bytes;
+        thread_local std::vector<float> f;
+        f.resize((size_t) nr * (size_t) K);
+        const uint8_t * src = nullptr;
+        thread_local std::vector<uint8_t> raw;
+        if (use_pread) {
+            const size_t bytes = (size_t) nr * (size_t) src_row_bytes;
+            if (raw.size() < bytes) {
+                raw.resize(bytes);
+            }
+            size_t got = 0;
+            while (got < bytes) {
+                const ssize_t r = pread(map_fd, raw.data() + got, bytes - got,
+                                        map_off + (off_t) ((size_t) r0 * (size_t) src_row_bytes + got));
+                if (r < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (r <= 0) {
+                    GGML_ABORT("axera qwen4exp: pread failed on %s at row %lld\n", t->name, (long long) r0);
+                }
+                got += (size_t) r;
+            }
+            src = raw.data();
+        } else {
+            src = (const uint8_t *) t->data + (size_t) r0 * (size_t) src_row_bytes;
+        }
         ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, f.data(), nr * K);
         ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), dst.data() + (size_t) r0 * (size_t) dst_row_bytes,
                             0, nr, K, nullptr);
     });
+    if (use_pread) {
+        axera_bg_fadvise_dontneed(map_fd, map_off, (off_t) ggml_nbytes(t));
+    }
 }
 
 class qwen4exp final : public model {
@@ -1360,6 +1400,10 @@ class qwen4exp final : public model {
     ngram_cfg      ngram;
     const ggml_tensor * tok_table = nullptr;
     const ggml_tensor * ple_table = nullptr;
+    std::string         gguf_path;
+    q4e_gguf::tensor_ref output_weight_ref;
+    bool                weights_from_gguf = false;
+    int                 ple_layer_idx     = 1;
     // Q8_0 row views of the two GGUF tables.  The fp8 GGUF points these at its
     // file mapping; the BF16 GGUF's token_embd is converted once into tok_q8.
     std::vector<uint8_t> tok_q8, ple_q8;
@@ -1646,6 +1690,9 @@ class qwen4exp final : public model {
                                   const char * role_override = nullptr,
                                   axera_npu_batch * batch = nullptr,
                                   const std::map<std::string, axera_cmm> * layer_meta = nullptr);
+    void load_weights_from_bin();
+    void load_weights_from_gguf(const std::map<std::string, q4e_gguf::tensor_ref> & t_refs,
+                                const q4e_gguf::model_spec & spec);
     void load_weights();
     void reset_state();
     void copy_prefill_to_decode(bool invalidate_prefill);
@@ -1877,7 +1924,47 @@ void qwen4exp::bind_assets(const kernel & k, bool is_pre, std::set<std::string> 
     }
 }
 
-void qwen4exp::load_weights() {
+static void q4e_log_bank_sums(const char * tag, const std::map<std::string, axera_cmm> & banks,
+                              const std::map<std::string, size_t> & logical_bytes) {
+    if (!std::getenv("GGML_AXERA_BANK_SUM")) {
+        return;
+    }
+    axera_bank_sum(tag, banks);
+    std::vector<std::string> names;
+    names.reserve(banks.size());
+    for (const auto & [k, _] : banks) {
+        names.push_back(k);
+    }
+    std::vector<uint64_t> hashes(names.size(), 0);
+    axera_host_pool().run((int64_t) names.size(), [&](int64_t i) {
+        const std::string & nm = names[(size_t) i];
+        const axera_cmm &   c  = banks.at(nm);
+        const size_t        nb = logical_bytes.count(nm) ? logical_bytes.at(nm) : c->size;
+        const uint8_t *     p  = (const uint8_t *) c->vir;
+        uint64_t            h  = 1469598103934665603ull;
+        const size_t        n8 = nb / 8;
+        const uint64_t *    w  = (const uint64_t *) p;
+        for (size_t k = 0; k < n8; ++k) {
+            h = (h ^ w[k]) * 1099511628211ull + (h >> 29);
+        }
+        for (size_t k = n8 * 8; k < nb; ++k) {
+            h = (h ^ (uint64_t) p[k]) * 1099511628211ull + (h >> 29);
+        }
+        hashes[(size_t) i] = h;
+    });
+    uint64_t all_no_alog = 0;
+    size_t   cnt_no_alog = 0;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (names[i] != "gdn_a_log") {
+            all_no_alog = all_no_alog * 1099511628211ull + hashes[i];
+            ++cnt_no_alog;
+        }
+    }
+    fprintf(stderr, "axera bank sum: %s (excl gdn_a_log): %zu banks %016llx\n",
+            tag, cnt_no_alog, (unsigned long long) all_no_alog);
+}
+
+void qwen4exp::load_weights_from_bin() {
     const std::string ipath = asset_path(man, "qwen4exp-banks.json");
     std::ifstream f(ipath);
     if (!f.good()) {
@@ -1924,7 +2011,7 @@ void qwen4exp::load_weights() {
     for (auto it = j.at("banks").begin(); it != j.at("banks").end(); ++it) {
         total += it.value().at("bytes").get<size_t>();
     }
-    GGML_LOG_INFO("axera qwen4exp: loading %zu weight banks, %.3f GiB (default %s)\n",
+    GGML_LOG_INFO("axera qwen4exp: loading %zu weight banks from .bin, %.3f GiB (default %s)\n",
                   (size_t) j.at("banks").size(), total / 1073741824.0, default_file.c_str());
     std::vector<char> buf(64u << 20);
     size_t done = 0, last_log = 0;
@@ -1941,6 +2028,9 @@ void qwen4exp::load_weights() {
                        (unsigned long long) (off + n), bf.path.c_str(), bf.size);
         }
         axera_cmm      c   = axera_cmm_alloc_raw(n);
+        if (c->size > n) {
+            memset((uint8_t *) c->vir + n, 0, c->size - n);
+        }
         size_t         p   = 0;
         while (p < n) {
             const size_t k = std::min(n - p, buf.size());
@@ -1970,11 +2060,116 @@ void qwen4exp::load_weights() {
                               total / 1073741824.0, (ggml_time_us() - t0) / 1e6);
             }
         }
+        if (c->size > n) {
+            flush_range(c, (char *) c->vir + n, c->size - n);
+        }
         posix_fadvise(bf.fd, (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
         weights[name] = std::move(c);
         weight_bytes[name] = n;
     }
-    GGML_LOG_INFO("axera qwen4exp: weight banks loaded in %.1f s\n", (ggml_time_us() - t0) / 1e6);
+    GGML_LOG_INFO("axera qwen4exp: weight banks loaded from .bin in %.1f s\n", (ggml_time_us() - t0) / 1e6);
+    q4e_log_bank_sums("qwen4exp", weights, weight_bytes);
+}
+
+void qwen4exp::load_weights_from_gguf(const std::map<std::string, q4e_gguf::tensor_ref> & t_refs,
+                                      const q4e_gguf::model_spec & spec) {
+    // Dedicated single-threaded cache-flush worker overlaps serialized AX_SYS_MflushCache calls
+    // with the 16-core pool's NVMe pread + NEON repack/quantization of subsequent layers.
+    struct flush_job {
+        std::string name;
+        size_t      off   = 0;
+        size_t      bytes = 0;
+    };
+    std::mutex            fmu;
+    std::condition_variable fcv;
+    std::deque<flush_job> fq;
+    bool                  fstop = false;
+    std::thread           fthr([&] {
+        for (;;) {
+            flush_job job;
+            {
+                std::unique_lock<std::mutex> lk(fmu);
+                fcv.wait(lk, [&] { return fstop || !fq.empty(); });
+                if (fq.empty() && fstop) {
+                    return;
+                }
+                job = std::move(fq.front());
+                fq.pop_front();
+            }
+            const axera_cmm & c = weights.at(job.name);
+            flush_range(c, (uint8_t *) c->vir + job.off, job.bytes);
+        }
+    });
+
+    q4e_gguf::build_ops ops;
+    ops.expected_bytes = &weight_bytes;
+    ops.alloc_bank = [&](const std::string & name, size_t bytes) -> uint8_t * {
+        axera_cmm c = axera_cmm_alloc_raw(bytes);
+        if (c->size > bytes) {
+            memset((uint8_t *) c->vir + bytes, 0, c->size - bytes);
+        }
+        uint8_t * ptr      = (uint8_t *) c->vir;
+        weights[name]      = std::move(c);
+        weight_bytes[name] = bytes;
+        return ptr;
+    };
+    ops.flush_slice = [&](const std::string & name, size_t off, size_t bytes) {
+        {
+            std::lock_guard<std::mutex> lk(fmu);
+            fq.push_back({ name, off, bytes });
+        }
+        fcv.notify_one();
+    };
+    ops.fadvise_dontneed = [](int fd, off_t off, off_t len) {
+        axera_bg_fadvise_dontneed(fd, off, len);
+    };
+    ops.parallel_for = [](int64_t n, const std::function<void(int64_t)> & fn) {
+        axera_host_pool().run(n, fn);
+    };
+    ops.log_info = [](const std::string & msg) {
+        GGML_LOG_INFO("%s\n", msg.c_str());
+    };
+
+    q4e_gguf::build_stats st;
+    try {
+        st = q4e_gguf::build_main_banks(t_refs, spec, ops);
+    } catch (const std::exception & e) {
+        {
+            std::lock_guard<std::mutex> lk(fmu);
+            fstop = true;
+        }
+        fcv.notify_one();
+        fthr.join();
+        GGML_ABORT("axera qwen4exp: direct GGUF bank load failed: %s\n", e.what());
+    }
+
+    // Flush any alignment tails, then drain and join the sequential flush thread.
+    for (const auto & [name, nb] : weight_bytes) {
+        const axera_cmm & c = weights.at(name);
+        if (c->size > nb) {
+            std::lock_guard<std::mutex> lk(fmu);
+            fq.push_back({ name, nb, c->size - nb });
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(fmu);
+        fstop = true;
+    }
+    fcv.notify_one();
+    const int64_t tf0 = ggml_time_us();
+    fthr.join();
+    const double flush_wait_sec = (ggml_time_us() - tf0) / 1e6;
+    axera_flush_file_pages();
+
+    GGML_LOG_INFO("axera qwen4exp: GGUF direct load done: %zu banks (%.3f GiB) in %.2f s "
+                  "(moe=%.2fs dense=%.2fs lm_head=%.2fs flush_tail=%.2fs)\n",
+                  st.banks_built, st.total_cmm_bytes / 1073741824.0,
+                  st.total_sec + flush_wait_sec, st.moe_sec, st.dense_sec, st.lm_head_sec, flush_wait_sec);
+    q4e_log_bank_sums("qwen4exp", weights, weight_bytes);
+}
+
+void qwen4exp::load_weights() {
+    load_weights_from_bin();
 }
 
 void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
@@ -2073,19 +2268,64 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         GGML_ABORT("axera qwen4exp: qsa_tiers must start at <= one page\n");
     }
 
-    const std::string cfg_path = asset_path(man, "qwen4exp.json");
-    std::ifstream fc(cfg_path);
-    if (!fc.good()) {
-        GGML_ABORT("axera qwen4exp: cannot read %s\n", cfg_path.c_str());
+    tok_table = t.at("token_embd.weight");
+    ple_table = t.at("per_layer_token_embd.weight");
+    int gguf_mapped_fd = -1;
+    {
+        // Resolve the backing GGUF file from any file-mapped weight tensor (CPU_Mapped or AXERA_Mapped).
+        for (const auto & cand_name : { "blk.0.ffn_down_exps.weight", "output.weight",
+                                        "token_embd.weight", "per_layer_token_embd.weight" }) {
+            auto it = t.find(cand_name);
+            if (it == t.end()) {
+                continue;
+            }
+            int         mfd  = -1;
+            off_t       moff = 0;
+            std::string mpath;
+            if (axera_mapped_file_slice(it->second, &mfd, &moff, &mpath) && !mpath.empty()) {
+                gguf_path      = mpath;
+                gguf_mapped_fd = mfd;
+                break;
+            }
+        }
     }
+
+    const std::string cfg_path = try_asset_path(man, "qwen4exp.json");
     nlohmann::json cj;
-    fc >> cj;
+    bool have_cfg_json = false;
+    if (!cfg_path.empty()) {
+        std::ifstream fc(cfg_path);
+        if (fc.good()) {
+            fc >> cj;
+            have_cfg_json = true;
+        }
+    }
+    q4e_gguf::gguf_file gguf_idx;
+    bool have_gguf_idx = false;
+    auto ensure_gguf_idx = [&]() -> bool {
+        if (have_gguf_idx) {
+            return true;
+        }
+        if (gguf_path.empty()) {
+            return false;
+        }
+        try {
+            gguf_idx.open_index(gguf_path);
+            have_gguf_idx = true;
+            return true;
+        } catch (const std::exception & e) {
+            GGML_LOG_WARN("axera qwen4exp: cannot index GGUF %s: %s\n", gguf_path.c_str(), e.what());
+            return false;
+        }
+    };
 
     qwen4exp_layers::model_config mc;
     // The old JSON files carry only the n-gram tables.  The dimensions they
     // do carry are optional and override the descriptors; call schedules and
     // image IO remain the source of truth for the rest.
-    config_from_json(mc, cj, cfg_path.c_str());
+    if (have_cfg_json) {
+        config_from_json(mc, cj, cfg_path.c_str());
+    }
     if (layered) {
         merge_model_config(mc, layered_plan.model, "prefill_layers");
     }
@@ -2096,8 +2336,6 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         merge_model_config(mc, layered_ver_plan.model, "verify_layers");
     }
 
-    tok_table = t.at("token_embd.weight");
-    ple_table = t.at("per_layer_token_embd.weight");
     auto merge_tensor_dim = [&](int & dst, int64_t got, const char * what) {
         if (got <= 0 || got > INT32_MAX) {
             GGML_ABORT("axera qwen4exp: %s has invalid width %lld\n", what, (long long) got);
@@ -2122,6 +2360,7 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     n_layers  = mc.n_layers;
     n_gdn     = mc.n_gdn;
     n_qsa     = mc.n_qsa;
+    ple_layer_idx = !mc.ple_layers.empty() ? mc.ple_layers[0] : 1;
     layer_qsa.assign((size_t) n_layers, false);
     for (int layer = 0; layer < n_layers && layer < (int) mc.layer_types.size(); ++layer) {
         layer_qsa[(size_t) layer] = mc.layer_types[(size_t) layer] == "full_attention";
@@ -2142,15 +2381,114 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
                   "layers=%d (%d GDN + %d QSA)%s\n", hidden, branches, vocab, rotary, index_row, n_layers,
                   n_gdn, n_qsa, mc.ple_layers.empty() ? "" : " with PLE");
 
-    const std::string ipath = asset_path(man, "qwen4exp-banks.json");
-    std::ifstream fin(ipath);
-    if (!fin.good()) {
-        GGML_ABORT("axera qwen4exp: cannot read %s\n", ipath.c_str());
+    // Build unified tensor_ref table for direct GGUF loading (from graph tensors + GGUF file index).
+    std::map<std::string, q4e_gguf::tensor_ref> gguf_trefs;
+    for (const auto & [name, wt] : t) {
+        if (!wt || !wt->data) {
+            continue;
+        }
+        q4e_gguf::tensor_ref tr;
+        for (int d = 0; d < 4; ++d) {
+            tr.ne[d] = wt->ne[d];
+        }
+        tr.type   = (int) wt->type;
+        tr.nbytes = ggml_nbytes(wt);
+        tr.ptr    = (const uint8_t *) wt->data;
+        int   tfd  = -1;
+        off_t toff = 0;
+        if (axera_mapped_file_slice(wt, &tfd, &toff)) {
+            tr.fd   = tfd;
+            tr.foff = toff;
+        }
+        gguf_trefs.emplace(name, tr);
     }
-    nlohmann::json j;
-    fin >> j;
-    for (auto it = j.at("banks").begin(); it != j.at("banks").end(); ++it) {
-        weight_bytes[it.key()] = it.value().at("bytes").get<size_t>();
+    if (ensure_gguf_idx()) {
+        for (const auto & [name, tr_raw] : gguf_idx.tensors) {
+            q4e_gguf::tensor_ref tr = tr_raw;
+            if (gguf_mapped_fd >= 0) {
+                tr.fd = gguf_mapped_fd;  // long-lived fd owned by runtime.cpp (safe for async bg fadvise)
+            }
+            auto it = gguf_trefs.find(name);
+            if (it == gguf_trefs.end()) {
+                gguf_trefs.emplace(name, tr);
+            } else if (it->second.fd < 0 && tr.fd >= 0) {
+                it->second.fd   = tr.fd;
+                it->second.foff = tr.foff;
+            }
+        }
+        if (gguf_idx.ple.ple_layer >= 0) {
+            ple_layer_idx = gguf_idx.ple.ple_layer;
+        }
+    }
+    if (gguf_trefs.count("output.weight")) {
+        output_weight_ref = gguf_trefs.at("output.weight");
+        // Avoid holding the temporary gguf_idx fd past init(): keep mapped fd (long-lived in runtime.cpp) or ptr.
+        if (t.count("output.weight")) {
+            int   ofd  = -1;
+            off_t ooff = 0;
+            if (axera_mapped_file_slice(t.at("output.weight"), &ofd, &ooff)) {
+                output_weight_ref.fd   = ofd;
+                output_weight_ref.foff = ooff;
+            } else {
+                output_weight_ref.fd = -1;
+            }
+        } else {
+            output_weight_ref.fd = -1;
+        }
+    }
+
+    // Select bank source: GGML_AXERA_Q4E_BANKS_SOURCE=auto|gguf|bin (default auto -> direct GGUF when supported).
+    const char * src_env = std::getenv("GGML_AXERA_Q4E_BANKS_SOURCE");
+    const std::string src_mode = (src_env && *src_env) ? std::string(src_env) : std::string("auto");
+    const bool gguf_capable =
+        gguf_trefs.count("blk.0.ffn_down_exps.weight") &&
+        gguf_trefs.at("blk.0.ffn_down_exps.weight").type == q4e_gguf::TTYPE_NVFP4 &&
+        gguf_trefs.count("output.weight") &&
+        gguf_trefs.at("output.weight").type == q4e_gguf::TTYPE_BF16;
+    const std::string ipath = try_asset_path(man, "qwen4exp-banks.json");
+    const bool have_banks_json = !ipath.empty() && std::ifstream(ipath).good();
+
+    if (src_mode == "bin") {
+        weights_from_gguf = false;
+    } else if (src_mode == "gguf") {
+        if (!gguf_capable) {
+            GGML_ABORT("axera qwen4exp: GGML_AXERA_Q4E_BANKS_SOURCE=gguf requested, but GGUF lacks NVFP4 experts / BF16 output.weight\n");
+        }
+        weights_from_gguf = true;
+    } else {
+        weights_from_gguf = gguf_capable || !have_banks_json;
+    }
+
+    q4e_gguf::model_spec gguf_spec;
+    gguf_spec.n_layers  = n_layers;
+    gguf_spec.n_gdn     = n_gdn;
+    gguf_spec.n_qsa     = n_qsa;
+    gguf_spec.ple_layer = ple_layer_idx;
+    gguf_spec.hidden    = hidden;
+    gguf_spec.branches  = branches;
+    gguf_spec.vocab     = vocab;
+    gguf_spec.layer_qsa = layer_qsa;
+
+    if (weights_from_gguf) {
+        try {
+            weight_bytes = q4e_gguf::compute_main_bank_sizes(gguf_trefs, gguf_spec);
+        } catch (const std::exception & e) {
+            GGML_ABORT("axera qwen4exp: failed to derive GGUF bank sizes: %s\n", e.what());
+        }
+        GGML_LOG_INFO("axera qwen4exp: weight source = GGUF direct load (%zu banks, mode=%s)\n",
+                      weight_bytes.size(), src_mode.c_str());
+    } else {
+        std::ifstream fin(ipath);
+        if (!fin.good()) {
+            GGML_ABORT("axera qwen4exp: cannot read %s\n", ipath.c_str());
+        }
+        nlohmann::json j;
+        fin >> j;
+        for (auto it = j.at("banks").begin(); it != j.at("banks").end(); ++it) {
+            weight_bytes[it.key()] = it.value().at("bytes").get<size_t>();
+        }
+        GGML_LOG_INFO("axera qwen4exp: weight source = legacy .bin (%zu banks, mode=%s)\n",
+                      weight_bytes.size(), src_mode.c_str());
     }
     // The compiler's bank set is the decode and prefill weight inputs.  Reject
     // a manifest that asks for something else before allocating 72 GiB.
@@ -2221,23 +2559,36 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         bind_assets(man.get(t.role), false, seen);
     }
 
-    ngram.ngram_size      = cj.at("ngram_size").get<int>();
-    ngram.heads_per_ngram = cj.at("heads_per_ngram").get<int>();
-    ngram.eos             = cj.at("eos_token_id").get<int32_t>();
-    ngram.image           = cj.at("image_token_id").get<int32_t>();
-    ngram.mult            = cj.at("layer_multipliers").get<std::vector<int64_t>>();
-    ngram.offsets         = cj.at("head_offsets").get<std::vector<int64_t>>();
-    ngram.sizes           = cj.at("head_vocab_sizes").get<std::vector<int64_t>>();
+    if (have_cfg_json) {
+        ngram.ngram_size      = cj.at("ngram_size").get<int>();
+        ngram.heads_per_ngram = cj.at("heads_per_ngram").get<int>();
+        ngram.eos             = cj.at("eos_token_id").get<int32_t>();
+        ngram.image           = cj.at("image_token_id").get<int32_t>();
+        ngram.mult            = cj.at("layer_multipliers").get<std::vector<int64_t>>();
+        ngram.offsets         = cj.at("head_offsets").get<std::vector<int64_t>>();
+        ngram.sizes           = cj.at("head_vocab_sizes").get<std::vector<int64_t>>();
+    } else if (ensure_gguf_idx() && gguf_idx.ple.valid) {
+        ngram.ngram_size      = gguf_idx.ple.ngram_size;
+        ngram.heads_per_ngram = gguf_idx.ple.heads_per_ngram;
+        ngram.eos             = gguf_idx.ple.eos_token_id;
+        ngram.image           = gguf_idx.ple.image_token_id;
+        ngram.mult            = gguf_idx.ple.layer_multipliers;
+        ngram.offsets         = gguf_idx.ple.head_offsets;
+        ngram.sizes           = gguf_idx.ple.head_vocab_sizes;
+        GGML_LOG_INFO("axera qwen4exp: loaded PLE n-gram metadata from GGUF KV (qwen4exp.json absent)\n");
+    } else {
+        GGML_ABORT("axera qwen4exp: cannot read %s and GGUF lacks qwen4exp.ple.* KV metadata\n", cfg_path.c_str());
+    }
     if ((int) ngram.mult.size() != ngram.ngram_size ||
         (int) ngram.offsets.size() != (ngram.ngram_size - 1) * ngram.heads_per_ngram ||
         ngram.offsets.size() != ngram.sizes.size()) {
         GGML_ABORT("axera qwen4exp: inconsistent n-gram metadata in %s\n", cfg_path.c_str());
     }
 
-    const std::string rope_path = asset_path(man, "rope.bin");
+    const std::string rope_path = try_asset_path(man, "rope.bin");
     const size_t rope_row_bytes = (size_t) rotary * sizeof(float) * 2;
     bool rope_from_file = false;
-    if (std::ifstream(rope_path).good()) {
+    if (!weights_from_gguf && !rope_path.empty() && std::ifstream(rope_path).good()) {
         rope_map.open_read(rope_path);
         if (rope_map.n >= rope_row_bytes && rope_map.n % rope_row_bytes == 0) {
             const int64_t file_ctx = (int64_t) (rope_map.n / rope_row_bytes);
@@ -2251,21 +2602,15 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     }
     if (!rope_from_file) {
         rope_context = std::max<int64_t>(context, package_context);
-        const double rope_theta = cj.value("rope_theta", 10000000.0);
+        const double rope_theta = have_cfg_json ? cj.value("rope_theta", 10000000.0)
+                                                : (have_gguf_idx ? gguf_idx.ple.rope_theta : 10000000.0);
         rope_dyn.resize((size_t) rope_context * rotary * 2);
         float * c_out = rope_dyn.data();
         float * s_out = c_out + (size_t) rope_context * rotary;
-        std::vector<double> inv_freq((size_t) rotary);
-        for (int j = 0; j < rotary; ++j) {
-            inv_freq[(size_t) j] = 1.0 / std::pow(rope_theta, (2.0 * j) / (2.0 * rotary));
-        }
-        for (int64_t pos = 0; pos < rope_context; ++pos) {
-            for (int j = 0; j < rotary; ++j) {
-                const double ang = (double) pos * inv_freq[(size_t) j];
-                c_out[(size_t) pos * rotary + j] = (float) std::cos(ang);
-                s_out[(size_t) pos * rotary + j] = (float) std::sin(ang);
-            }
-        }
+        q4e_gguf::generate_rope_table(c_out, s_out, rope_context, rotary, rope_theta,
+                                      [](int64_t n, const std::function<void(int64_t)> & fn) {
+                                          axera_host_pool().run(n, fn);
+                                      });
         rope_cos = c_out;
         rope_sin = s_out;
         GGML_LOG_INFO("axera qwen4exp: generated dynamic RoPE table for %lld positions (theta=%.1f, rotary=%d)\n",
@@ -2308,7 +2653,11 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     ple_keep_pages = !ple_keep_pages_env || !*ple_keep_pages_env ||
         std::atoi(ple_keep_pages_env) != 0;
 
-    load_weights();
+    if (weights_from_gguf) {
+        load_weights_from_gguf(gguf_trefs, gguf_spec);
+    } else {
+        load_weights_from_bin();
+    }
     qsa_paged_layout = state_pre_b.count("qsa_index_cache") || state_dec_b.count("qsa_index_cache") ||
                        state_pre_b.count("qsa_raw_tail") || state_dec_b.count("qsa_raw_tail");
     if (qsa_paged_layout) {
@@ -5868,6 +6217,43 @@ void qwen4exp::init_dec_head_nvfp4(bool rebind_from_df2) {
             }
         }
         if (jdir.empty()) {
+            // Standalone fallback: quantize NVFP4 lm_head directly from GGUF output.weight
+            if (output_weight_ref.type == q4e_gguf::TTYPE_BF16 && (output_weight_ref.fd >= 0 || output_weight_ref.ptr)) {
+                const int64_t K  = output_weight_ref.ne[0];
+                const int64_t R  = output_weight_ref.ne[1];
+                const size_t  qb = (size_t) R * (size_t) (K / 2);
+                const size_t  sb = (size_t) R * (size_t) (K / 16);
+                const size_t  s2 = sizeof(float);
+                const size_t  off_q  = 0;
+                const size_t  off_s  = align128(qb);
+                const size_t  off_s2 = off_s + align128(sb);
+                const size_t  total  = off_s2 + align128(s2);
+                const int64_t t0     = ggml_time_us();
+                axera_cmm     buf    = axera_cmm_alloc_raw(total);
+                q4e_gguf::build_ops bops;
+                bops.fadvise_dontneed = [](int fd, off_t off, off_t len) { axera_bg_fadvise_dontneed(fd, off, len); };
+                bops.parallel_for     = [](int64_t n, const std::function<void(int64_t)> & fn) { axera_host_pool().run(n, fn); };
+                try {
+                    q4e_gguf::build_nvfp4_lm_head(output_weight_ref,
+                                                  (uint8_t *) buf->vir + off_q,
+                                                  (uint8_t *) buf->vir + off_s,
+                                                  (float *) ((uint8_t *) buf->vir + off_s2), bops);
+                } catch (const std::exception & e) {
+                    GGML_LOG_WARN("axera qwen4exp: GGUF NVFP4 lm_head build failed: %s\n", e.what());
+                    return;
+                }
+                flush_range(buf, buf->vir, total);
+                nvfp4_head.own_bank_cmm = std::move(buf);
+                nvfp4_head.lm_w_b       = qb;
+                nvfp4_head.lm_s_b       = sb;
+                nvfp4_head.lm_s2_b      = s2;
+                nvfp4_head.lm_w         = axera_cmm_view(nvfp4_head.own_bank_cmm.get(), off_q, qb);
+                nvfp4_head.lm_s         = axera_cmm_view(nvfp4_head.own_bank_cmm.get(), off_s, sb);
+                nvfp4_head.lm_s2        = axera_cmm_view(nvfp4_head.own_bank_cmm.get(), off_s2, s2);
+                GGML_LOG_INFO("axera qwen4exp: built standalone NVFP4 lm_head from GGUF (%.1f MiB) in %.2f s\n",
+                              total / 1048576.0, (ggml_time_us() - t0) / 1e6);
+                goto nvfp4_head_load_kernel;
+            }
             return;
         }
         std::ifstream jf(jdir + "/dflash2-banks.json");
@@ -5948,6 +6334,7 @@ void qwen4exp::init_dec_head_nvfp4(bool rebind_from_df2) {
                       total / 1048576.0, (ggml_time_us() - t0) / 1e6);
     }
 
+nvfp4_head_load_kernel:
     if (!nvfp4_head.k) {
         std::ifstream kf(kpath, std::ios::binary | std::ios::ate);
         if (!kf.good()) {
@@ -6510,7 +6897,87 @@ void qwen4exp::init_ver4_loop40() {
 }
 
 void qwen4exp::load_mtp_weights() {
-    const std::string ipath = asset_path(man, "qwen4exp-mtp-banks.json");
+    const std::string ipath = try_asset_path(man, "qwen4exp-mtp-banks.json");
+    const bool have_mtp_json = !ipath.empty() && std::ifstream(ipath).good();
+    const char * mtp_env = std::getenv("GGML_AXERA_Q4E_MTP_SOURCE");
+    const std::string mtp_mode = (mtp_env && *mtp_env) ? std::string(mtp_env) : std::string("auto");
+
+    bool use_gguf = false;
+    if (mtp_mode == "gguf") {
+        use_gguf = true;
+    } else if (mtp_mode == "bin") {
+        use_gguf = false;
+    } else {
+        // auto: use GGUF when main weights came from GGUF or mtp-banks.json/bin is absent
+        bool have_mtp_bin = false;
+        if (have_mtp_json) {
+            try {
+                nlohmann::json j;
+                std::ifstream(ipath) >> j;
+                const std::string bpath = asset_path(man, j.at("file").get<std::string>().c_str());
+                struct stat st{};
+                have_mtp_bin = stat(bpath.c_str(), &st) == 0 && st.st_size > 0;
+            } catch (...) {
+            }
+        }
+        // auto: prefer optional fine-tuned qwen4exp-mtp-banks.bin if present (higher MTP acceptance),
+        // otherwise build all 70 MTP banks directly from GGUF blk.40.* on demand.
+        use_gguf = !gguf_path.empty() && !have_mtp_bin;
+    }
+
+    if (use_gguf) {
+        if (gguf_path.empty()) {
+            GGML_ABORT("axera qwen4exp: MTP GGUF load requested, but GGUF path is unavailable\n");
+        }
+        q4e_gguf::gguf_file gf;
+        try {
+            gf.open_index(gguf_path);
+        } catch (const std::exception & e) {
+            GGML_ABORT("axera qwen4exp: cannot index GGUF %s for MTP: %s\n", gguf_path.c_str(), e.what());
+        }
+        // Share NVFP4 lm_head zero-copy if nvfp4_head already holds it (saves 273 MiB CMM & 0.3s)
+        const bool share_lm = nvfp4_head.lm_w && nvfp4_head.lm_s && nvfp4_head.lm_s2;
+        if (share_lm) {
+            mtp_weight_bytes["lm_head"]        = (size_t) nvfp4_head.lm_w_b;
+            mtp_weight_bytes["lm_head_scale"]  = (size_t) nvfp4_head.lm_s_b;
+            mtp_weight_bytes["lm_head_scale2"] = (size_t) nvfp4_head.lm_s2_b;
+            mtp_weights["lm_head"]        = axera_cmm_view(nvfp4_head.lm_w.get(),  0, (size_t) nvfp4_head.lm_w_b);
+            mtp_weights["lm_head_scale"]  = axera_cmm_view(nvfp4_head.lm_s.get(),  0, (size_t) nvfp4_head.lm_s_b);
+            mtp_weights["lm_head_scale2"] = axera_cmm_view(nvfp4_head.lm_s2.get(), 0, (size_t) nvfp4_head.lm_s2_b);
+        }
+        q4e_gguf::build_ops ops;
+        ops.alloc_bank = [&](const std::string & name, size_t bytes) -> uint8_t * {
+            axera_cmm buf = axera_cmm_alloc_raw(bytes);
+            uint8_t * ptr = (uint8_t *) buf->vir;
+            mtp_weight_bytes[name] = bytes;
+            mtp_weights[name]      = std::move(buf);
+            return ptr;
+        };
+        ops.flush_slice = [&](const std::string & name, size_t off, size_t bytes) {
+            const axera_cmm & c = mtp_weights.at(name);
+            flush_range(c, (uint8_t *) c->vir + off, bytes);
+        };
+        ops.fadvise_dontneed = [](int fd, off_t off, off_t len) {
+            // Note: gf.fd closes when gf exits scope; drop pages synchronously before close
+            if (fd >= 0 && len > 0) {
+                posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED);
+            }
+        };
+        ops.parallel_for = [](int64_t n, const std::function<void(int64_t)> & fn) {
+            axera_host_pool().run(n, fn);
+        };
+        q4e_gguf::build_stats st;
+        try {
+            st = q4e_gguf::build_mtp_banks(gf.tensors, n_layers, ops, share_lm);
+        } catch (const std::exception & e) {
+            GGML_ABORT("axera qwen4exp: GGUF MTP bank build failed: %s\n", e.what());
+        }
+        GGML_LOG_INFO("axera qwen4exp: built %zu MTP weight banks from GGUF blk.%d (%.2f MiB%s) in %.2f s\n",
+                      mtp_weights.size(), n_layers, st.total_cmm_bytes / 1048576.0,
+                      share_lm ? ", shared NVFP4 lm_head" : "", st.total_sec);
+        return;
+    }
+
     std::ifstream f(ipath);
     if (!f.good()) {
         GGML_ABORT("axera qwen4exp: cannot read %s\n", ipath.c_str());

@@ -1,6 +1,7 @@
 // Axera NPU backend core: weight conversions for the kernels
 
 #include "quant.h"
+#include "nvfp4_fast.h"
 
 #include "../../ggml-quants.h"
 
@@ -301,6 +302,26 @@ void axera_quantize_nvfp4_into(const ggml_tensor * w, int64_t r0, int64_t nr, fl
 
 static inline const uint8_t * axera_weight_row_port(const ggml_tensor * w, int64_t rr);
 
+void axera_unpack_nvfp4_rows(const uint8_t * src, int64_t rows, int64_t K, uint8_t * dq, int64_t dq_stride,
+                             uint8_t * ds, int64_t ds_stride) {
+    GGML_ASSERT(K % 64 == 0 && rows >= 0);
+    const size_t src_stride = (size_t) (K / 64) * 36;
+    for (int64_t r = 0; r < rows; ++r) {
+        axera_unpack_nvfp4_row_fast(src + (size_t) r * src_stride, K,
+                                    dq + (size_t) r * dq_stride, ds + (size_t) r * ds_stride);
+    }
+}
+
+float axera_bf16_amax(const uint16_t * src, int64_t n) {
+    return axera_bf16_amax_fast(src, n);
+}
+
+void axera_quantize_nvfp4_bf16_row(const uint16_t * src, int64_t K, float scale2, uint8_t * dq, uint8_t * ds,
+                                   const int64_t * blk_src) {
+    GGML_ASSERT(K % 16 == 0);
+    axera_quantize_nvfp4_bf16_row_fast(src, K, scale2, dq, ds, blk_src);
+}
+
 // GGML NVFP4 stores a 64-value super-block as four E4M3 scales, then one byte per pair of values:
 // byte j is value j in the low nibble and value j + 8 in the high nibble. The kernels store a
 // 16-value block as eight bytes: byte t is value 2t in the low nibble and value 2t + 1 in the high
@@ -318,8 +339,12 @@ void axera_copy_nvfp4_slice(const ggml_tensor * w, int64_t r0, int64_t nr, uint8
         const uint8_t * src = axera_weight_row_port(w, r0 + src_row);
         uint8_t *       dq  = q + (size_t) d * q_row_bytes;
         uint8_t *       ds  = s + (size_t) d * s_row_bytes;
+        if (!blk_src) {
+            axera_unpack_nvfp4_row_fast(src, K, dq, ds);
+            return;
+        }
         for (int64_t g = 0; g < K / 16; ++g) {
-            const int64_t sg  = blk_src ? (*blk_src)[g] : g;
+            const int64_t sg  = (*blk_src)[g];
             GGML_ASSERT(sg >= 0 && sg < K / 16);
             const uint8_t * blk = src + (size_t) (sg / 4) * 36;
             ds[g]               = blk[sg % 4];

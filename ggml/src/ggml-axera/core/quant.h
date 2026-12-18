@@ -38,6 +38,14 @@ float axera_quantize_nvfp4_slice_perm(const ggml_tensor * w, int64_t r0, int64_t
 void axera_copy_nvfp4_slice(const ggml_tensor * w, int64_t r0, int64_t nr, uint8_t * q, int64_t q_row_bytes,
                             uint8_t * s, int64_t s_row_bytes, const std::vector<int64_t> * row_src = nullptr,
                             const std::vector<int64_t> * blk_src = nullptr);
+// raw GGML NVFP4 rows (K/64 * 36 B each) -> kernels' pair-major NVFP4 codes [rows, K/2] & E4M3 scales [rows, K/16]
+void axera_unpack_nvfp4_rows(const uint8_t * src, int64_t rows, int64_t K, uint8_t * dq, int64_t dq_stride,
+                             uint8_t * ds, int64_t ds_stride);
+// max(|x|) over n BF16 elements (exact, bit-level magnitude max)
+float axera_bf16_amax(const uint16_t * src, int64_t n);
+// direct BF16 row -> NVFP4 codes [K/2] & E4M3 scales [K/16] with caller's scale2 and optional 16-col block perm
+void axera_quantize_nvfp4_bf16_row(const uint16_t * src, int64_t K, float scale2, uint8_t * dq, uint8_t * ds,
+                                   const int64_t * blk_src = nullptr);
 // [N, K] weight of another GGUF type (quantized, f16, f32) -> bf16 copy in a new CMM buffer
 axera_cmm axera_to_bf16(const ggml_tensor * w);
 // ggml block_mxfp4 rows -> the kernels' layout: codes [rows][K / 2] (FP4 pairs, low nibble first), scales [rows][K / 32]

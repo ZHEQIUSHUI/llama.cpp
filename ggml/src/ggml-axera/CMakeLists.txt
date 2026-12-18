@@ -29,6 +29,7 @@ ggml_add_backend_library(ggml-axera
                          models/model.cpp
                          models/qwen38_27b/qwen38_27b.cpp
                          models/qwen4exp/qwen4exp.cpp
+                         models/qwen4exp/qwen4exp_gguf_banks.cpp
                          models/qwen4exp/qwen4exp_layers.cpp
                          models/qwen4exp/qwen4exp_state.cpp
                          models/minicpm5_moe/minicpm5_moe.cpp

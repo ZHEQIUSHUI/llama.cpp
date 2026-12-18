@@ -336,6 +336,36 @@ void axera_page_in(const ggml_tensor * t) {
     });
 }
 
+bool axera_mapped_file_slice(const ggml_tensor * t, int * out_fd, off_t * out_off, std::string * out_path) {
+    if (!t || !t->data) {
+        return false;
+    }
+    const ggml_tensor * s = t->view_src ? t->view_src : t;
+    if (!s->buffer || ggml_backend_buffer_is_axera(s->buffer)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_file_mappings_mu);
+    const uintptr_t             a = (uintptr_t) t->data;
+    const axera_file_mapping *  m = axera_find_file_mapping(a);
+    if (!m || a >= m->end || m->path.rfind("/dev/", 0) == 0) {
+        return false;
+    }
+    const int fd = axera_file_fd(m->path);
+    if (fd < 0) {
+        return false;
+    }
+    if (out_fd) {
+        *out_fd = fd;
+    }
+    if (out_off) {
+        *out_off = m->off + (off_t) (a - m->start);
+    }
+    if (out_path) {
+        *out_path = m->path;
+    }
+    return true;
+}
+
 // Releasing a converted tensor's pages (madvise on the mapping, fadvise on the file) is work nobody waits for, and
 // on the loading thread it was a fifth of the 27B's bank building. One background thread runs these in order, so a
 // file range's fadvise still comes after the madvise of every mapping range queued before it.
@@ -422,6 +452,21 @@ void axera_drop_file_range(const ggml_tensor * t, size_t off, size_t bytes) {
     end       = (end + (off_t) pg - 1) & ~(off_t) (pg - 1);
     axera_bg().push([fd, file_off, end] {
         posix_fadvise(fd, file_off, end - file_off, POSIX_FADV_DONTNEED);
+    });
+}
+
+void axera_bg_fadvise_dontneed(int fd, off_t off, off_t len) {
+    if (axera_keep_pages() || fd < 0 || len <= 0) {
+        return;
+    }
+    static const off_t pg  = (off_t) sysconf(_SC_PAGESIZE);
+    const off_t        lo  = off & ~(pg - 1);
+    const off_t        hi  = (off + len + pg - 1) & ~(pg - 1);
+    if (hi <= lo) {
+        return;
+    }
+    axera_bg().push([fd, lo, hi] {
+        posix_fadvise(fd, lo, hi - lo, POSIX_FADV_DONTNEED);
     });
 }
 
