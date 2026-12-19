@@ -126,13 +126,27 @@ struct ggml_backend_axera_buffer_context {
 
     void flush(void * p, size_t n) const {
         if (n && !nc) {
-            AX_SYS_MflushCache(phy_of(p), p, (AX_U32) n);
+            constexpr size_t CH = (size_t) 1 << 30;  // AX_SYS_MflushCache takes AX_U32 (< 4 GiB)
+            char * cur = (char *) p;
+            for (size_t rem = n; rem > 0;) {
+                const size_t step = rem < CH ? rem : CH;
+                AX_SYS_MflushCache(phy_of(cur), cur, (AX_U32) step);
+                cur += step;
+                rem -= step;
+            }
         }
     }
 
     void invalidate(void * p, size_t n) const {
         if (n && !nc) {
-            AX_SYS_MinvalidateCache(phy_of(p), p, (AX_U32) n);
+            constexpr size_t CH = (size_t) 1 << 30;  // AX_SYS_MinvalidateCache takes AX_U32 (< 4 GiB)
+            char * cur = (char *) p;
+            for (size_t rem = n; rem > 0;) {
+                const size_t step = rem < CH ? rem : CH;
+                AX_SYS_MinvalidateCache(phy_of(cur), cur, (AX_U32) step);
+                cur += step;
+                rem -= step;
+            }
         }
     }
 
