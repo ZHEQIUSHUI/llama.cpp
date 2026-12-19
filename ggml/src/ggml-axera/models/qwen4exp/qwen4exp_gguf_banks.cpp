@@ -388,6 +388,7 @@ size_t ggml_type_nbytes(int ty, int64_t ne) {
         case TTYPE_BF16:  return (size_t) ne * 2;
         case TTYPE_NVFP4: return (size_t) (ne / 64) * 36;
         case 39:          return (size_t) (ne / 32) * 17; // MXFP4
+        case 43:          return (size_t) (ne / 32) * 33; // MXFP8
         default:          return 0;
     }
 }

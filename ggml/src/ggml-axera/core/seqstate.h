@@ -108,6 +108,11 @@ class seqstate {
     seq_status feed(int64_t c0, int T, const uint16_t * x, const int32_t * p4);
     // drop everything (the model's state is unknown or about to be replaced)
     void forget();
+    // dynamically update verification kernel caps (e.g. when direct NPU DFlash2 is toggled)
+    void set_verify_caps(int verify_rows, int verify_min_keep) {
+        caps.verify_rows     = verify_rows;
+        caps.verify_min_keep = verify_min_keep;
+    }
 
     int64_t      cell() const { return state_cell; }       // the cell the state is before; -1: only restart points
     const char * path() const { return last_path; }        // how the last batch ran (logs, tests)
