@@ -2734,10 +2734,35 @@ server_prompt_cache_state * server_prompt_cache::alloc(server_prompt & prompt, s
         }
     }
 
-    // calculate checkpoints size to see if it will fit with the prompt
+    // calculate checkpoints size to see if it will fit with the prompt.
+    // On hybrid/recurrent models each checkpoint can be hundreds of MiB (e.g. ~222 MiB on Q38FN);
+    // storing many stale historical checkpoints inside a RAM cache entry bloats long-context entries
+    // past --cache-ram and causes the entire entry to be skipped. Trim the oldest checkpoints first
+    // while keeping the newest anchor(s) intact.
     size_t checkpoints_size = 0;
     for (const auto & ckpt : prompt.checkpoints) {
         checkpoints_size += ckpt.size();
+    }
+
+    if (ram_enabled && limit_size > 0 && prompt.checkpoints.size() > 1) {
+        size_t trimmed = 0;
+        while (prompt.checkpoints.size() > 2 &&
+                (state_size_tgt + state_size_dft + checkpoints_size > limit_size ||
+                 checkpoints_size > limit_size / 4)) {
+            checkpoints_size -= prompt.checkpoints.front().size();
+            prompt.checkpoints.pop_front();
+            trimmed++;
+        }
+        while (prompt.checkpoints.size() > 1 &&
+                state_size_tgt + state_size_dft + checkpoints_size > limit_size) {
+            checkpoints_size -= prompt.checkpoints.front().size();
+            prompt.checkpoints.pop_front();
+            trimmed++;
+        }
+        if (trimmed > 0) {
+            SRV_INF(" - trimmed %zu oldest checkpoint(s) from prompt cache entry (%zu kept, %.1f MiB)\n",
+                    trimmed, prompt.checkpoints.size(), checkpoints_size / (1024.0 * 1024.0));
+        }
     }
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;

@@ -398,10 +398,13 @@ size_t seqstate::size(bool slim) const {
     if (cur.cell >= 0) {
         add(cur);
     }
+    const bool keep_prev_for_boundary = slim && cur.cell >= 0 && cur.rows == 0 && !kept.empty();
     if (!slim) {
         for (const auto & p : kept) {
             add(p);
         }
+    } else if (keep_prev_for_boundary) {
+        add(kept.front());
     }
     return n;
 }
@@ -421,7 +424,8 @@ size_t seqstate::write(uint8_t * dst, size_t n, bool slim) {
     h.flags       = (slim ? 1u : 0u) | (live ? 2u : 0u) | (cur.cell >= 0 ? 4u : 0u);
     h.image_bytes = caps.image_bytes;
     h.state_cell  = state_cell;
-    h.n_points    = (cur.cell >= 0 ? 1u : 0u) + (slim ? 0u : (uint32_t) kept.size());
+    const bool  keep_prev_for_boundary = slim && cur.cell >= 0 && cur.rows == 0 && !kept.empty();
+    h.n_points    = (cur.cell >= 0 ? 1u : 0u) + (slim ? (keep_prev_for_boundary ? 1u : 0u) : (uint32_t) kept.size());
     uint8_t * o   = dst;
     memcpy(o, &h, sizeof(h));
     o += sizeof(h);
@@ -466,6 +470,10 @@ size_t seqstate::write(uint8_t * dst, size_t n, bool slim) {
             if (!put(p)) {
                 return 0;
             }
+        }
+    } else if (keep_prev_for_boundary) {
+        if (!put(kept.front())) {
+            return 0;
         }
     }
     return (size_t) (o - dst);

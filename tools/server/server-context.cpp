@@ -5741,6 +5741,26 @@ private:
                         }
                     }
 
+                    static const bool ckpt_tail = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL");
+                        return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") == nullptr;
+                    }();
+                    // On Axera hybrid/recurrent models, when thinking is enabled and a client omits reasoning_content
+                    // on the next turn (e.g. WorkBuddy / OpenAI MCP clients), BPE merges the trailing '\n' of "<think>\n"
+                    // with the next '\n' into "\n\n", shifting LCP to N-1 (1 token before prompt end). An end-of-prompt
+                    // checkpoint at N has pos_min == N-1 and fails cur.pos_min < pos_min_thold, forcing a rollback of up
+                    // to 4K tokens (or full re-prefill when N < 4096). Splitting only the final text token anchors a
+                    // PARTIAL_ONLY checkpoint at N-1 while evaluating token N-1 via a single 1-token decode (~26-58 ms).
+                    static const bool ckpt_tail_one = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE");
+                        return e ? atoi(e) != 0 : (!ckpt_tail && ggml_backend_reg_by_name("AXERA") != nullptr);
+                    }();
+                    static const int64_t ckpt_tail_one_step = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE_STEP");
+                        return e ? std::max<int64_t>(0, atoll(e)) : (int64_t) 512;
+                    }();
+                    bool broke_for_tail_one = false;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < b_lim) {
                         // get next token to process
@@ -5832,10 +5852,6 @@ private:
                         // On the Axera NPU every extra prompt batch pays a graph rebuild and a restart of the prefill
                         // kernels, and a checkpoint copies hundreds of MiB: keep only the user-message checkpoints
                         // there (a regenerate replays the last user message). LLAMA_SERVER_CKPT_TAIL=1/0 overrides.
-                        static const bool ckpt_tail = [] {
-                            const char * e = getenv("LLAMA_SERVER_CKPT_TAIL");
-                            return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") == nullptr;
-                        }();
                         if (do_checkpoint && ckpt_tail) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
@@ -5848,6 +5864,15 @@ private:
                                 }
                             }
                             if (should_break) {
+                                break;
+                            }
+                        }
+                        if (do_checkpoint && ckpt_tail_one && slot.task->n_tokens() >= 2 &&
+                                slot.prompt.n_tokens() + 1 == slot.task->n_tokens() &&
+                                input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL) {
+                            const int64_t last_ckpt = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back().n_tokens;
+                            if (last_ckpt < 0 || slot.prompt.n_tokens() > last_ckpt + ckpt_tail_one_step) {
+                                broke_for_tail_one = true;
                                 break;
                             }
                         }
@@ -5896,6 +5921,18 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
+                    const bool is_tail_one_anchor = ckpt_tail_one &&
+                        slot.prompt.n_tokens() == slot.task->n_tokens() &&
+                        n_tokens_cur == 1 && n_tokens_start >= 1;
+
+                    // When breaking at N-1 solely to create the tail-one anchor on the next 1-token batch,
+                    // avoid taking a redundant near_prompt_end checkpoint right before this batch.
+                    if (broke_for_tail_one && !is_user_start &&
+                            (slot.prompt.checkpoints.empty() ||
+                             n_tokens_start <= slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step)) {
+                        do_checkpoint = false;
+                    }
+
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
@@ -5905,12 +5942,16 @@ private:
                     // A continuation already has a checkpoint at or just before the old tip, and the checkpoint data
                     // lives on the host. Creating the usual cluster of near-end checkpoints copies hundreds of MiB per
                     // turn from the NPU for a state that the next request can restore just as well from the older
-                    // checkpoint. Create a fresh anchor only once the prompt has moved a full min-step past it.
-                    if (do_checkpoint && slot.prompt_continuation && !slot.prompt.checkpoints.empty() &&
-                            slot.task->n_tokens() - slot.prompt.checkpoints.back().n_tokens <= params_base.checkpoint_min_step) {
-                        SLT_DBG(slot, "skipping checkpoint creation for a continuation (last checkpoint at %" PRId64 ", task has %d tokens)\n",
-                                slot.prompt.checkpoints.back().n_tokens, slot.task->n_tokens());
-                        do_checkpoint = false;
+                    // checkpoint. Create a fresh anchor once past min-step (or ckpt_tail_one_step for N-1 anchors).
+                    if (do_checkpoint && slot.prompt_continuation && !slot.prompt.checkpoints.empty()) {
+                        const int64_t step_limit = is_tail_one_anchor ? ckpt_tail_one_step : params_base.checkpoint_min_step;
+                        const int64_t dist = (is_tail_one_anchor ? n_tokens_start : (int64_t) slot.task->n_tokens()) -
+                                             slot.prompt.checkpoints.back().n_tokens;
+                        if (dist <= step_limit) {
+                            SLT_DBG(slot, "skipping checkpoint creation for a continuation (last checkpoint at %" PRId64 ", task has %d tokens)\n",
+                                    slot.prompt.checkpoints.back().n_tokens, slot.task->n_tokens());
+                            do_checkpoint = false;
+                        }
                     }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -6347,7 +6388,20 @@ private:
                         (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                          ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                          n_swa > 0);
-                    if (do_eop_ckpt &&
+                    static const bool ckpt_tail_one_eop = [] {
+                        const char * e_tail = getenv("LLAMA_SERVER_CKPT_TAIL");
+                        const bool tail = e_tail ? atoi(e_tail) != 0 : ggml_backend_reg_by_name("AXERA") == nullptr;
+                        const char * e_one = getenv("LLAMA_SERVER_CKPT_TAIL_ONE");
+                        return e_one ? atoi(e_one) != 0 : (!tail && ggml_backend_reg_by_name("AXERA") != nullptr);
+                    }();
+                    static const int64_t ckpt_tail_one_step_eop = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE_STEP");
+                        return e ? std::max<int64_t>(0, atoll(e)) : (int64_t) 512;
+                    }();
+                    const int64_t last_eop_ckpt = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back().n_tokens;
+                    const bool covered_by_tail_one = ckpt_tail_one_eop && last_eop_ckpt >= 0 &&
+                        slot.prompt.n_tokens() <= last_eop_ckpt + ckpt_tail_one_step_eop + 1;
+                    if (do_eop_ckpt && !covered_by_tail_one &&
                             (slot.prompt.checkpoints.empty() ||
                              slot.prompt.checkpoints.back().n_tokens != slot.prompt.n_tokens())) {
                         const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
