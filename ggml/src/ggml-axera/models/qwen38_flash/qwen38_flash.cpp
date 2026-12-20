@@ -1272,9 +1272,7 @@ void qwen38_flash::seq_state_load(const uint8_t * src) {
     df2.pending_nprev  = 0;
     df2.ver_pending_c0 = -1;
     df2.ver_pending_n  = 0;
-    if (src) {
-        df2_notify_reset(0);
-    }
+    df2_notify_reset(0);
     axera_timer tl("state image load");
     size_t o = 0;
     for (const axera_cmm * c : { &GST, &GQ, &GK, &GV, &PST }) {

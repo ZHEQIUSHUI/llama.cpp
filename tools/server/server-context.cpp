@@ -1089,7 +1089,7 @@ struct server_slot {
                 static const float close_tau_su = getenv("LLAMA_DFLASH_SU_CLOSE_TAU")
                     ? (float) atof(getenv("LLAMA_DFLASH_SU_CLOSE_TAU")) : 2.05f;
                 static const int min_rounds_su = getenv("LLAMA_DFLASH_SU_MIN_ROUNDS")
-                    ? std::max(3, atoi(getenv("LLAMA_DFLASH_SU_MIN_ROUNDS"))) : 6;
+                    ? std::max(3, atoi(getenv("LLAMA_DFLASH_SU_MIN_ROUNDS"))) : 8;
                 static const int su_retry_gap0 = getenv("LLAMA_DFLASH_SU_RETRY_GAP")
                     ? std::max(0, atoi(getenv("LLAMA_DFLASH_SU_RETRY_GAP"))) : 64;
 
@@ -1148,7 +1148,7 @@ struct server_slot {
                     if (spec_window_rounds >= min_rounds_su && spec_window_n > 0) {
                         const float win_tau = 1.0f + (float) spec_window_total_acc / (float) spec_window_n;
                         const float all_tau = 1.0f + (float) spec_window_all_acc   / (float) spec_window_rounds;
-                        if (win_tau < close_tau_su && all_tau < close_tau_su + 0.25f) {
+                        if (win_tau < close_tau_su && all_tau < close_tau_su) {
                             spec_gate_on           = false;
                             spec_gate_locked       = true;
                             spec_gate_locked_by_mu = false;

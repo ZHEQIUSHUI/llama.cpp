@@ -1161,6 +1161,8 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
     std::vector<float>              ema_acc;
     std::vector<int>                ema_rounds;
     std::vector<int>                last_drafted;
+    std::vector<int>                cur_want;
+    std::vector<int>                hold_rounds;
     bool                            adaptive_n = true;
 
     common_speculative_impl_draft_dflash_direct(const common_params_speculative & sparams, uint32_t n_seq)
@@ -1168,9 +1170,11 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
                                   std::min(std::max(1, sparams.draft.n_max), 7))
         , params(sparams.draft)
         , last_pos0(n_seq, 0)
-        , ema_acc(n_seq, 5.5f)
+        , ema_acc(n_seq, (float) std::min(std::max(1, sparams.draft.n_max), 7))
         , ema_rounds(n_seq, 0)
         , last_drafted(n_seq, 0)
+        , cur_want(n_seq, std::min(std::max(1, sparams.draft.n_max), 7))
+        , hold_rounds(n_seq, 0)
     {
         if (!spec_dflash2_direct_available()) {
             throw std::runtime_error("direct NPU draft-dflash is not available on this backend");
@@ -1189,9 +1193,11 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
         // Target prefill already populated the on-chip Draft KV ring.
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
-            ema_acc[(size_t) seq_id]      = 5.5f;
+            ema_acc[(size_t) seq_id]      = (float) n_max;
             ema_rounds[(size_t) seq_id]   = 0;
             last_drafted[(size_t) seq_id] = 0;
+            cur_want[(size_t) seq_id]     = n_max;
+            hold_rounds[(size_t) seq_id]  = 0;
         }
     }
 
@@ -1225,15 +1231,39 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
             if (want <= 0) {
                 continue;
             }
-            if (adaptive_n && ema_rounds[(size_t) seq_id] >= 3 && want > 3) {
-                const float ema = ema_acc[(size_t) seq_id];
-                if (ema < 1.3f) {
-                    want = std::min(want, 3);
-                } else if (ema < 2.2f) {
-                    want = std::min(want, 4);
-                } else if (ema < 3.2f) {
-                    want = std::min(want, 5);
+            if (adaptive_n && ema_rounds[(size_t) seq_id] >= 3 && want > 4) {
+                const size_t sid = (size_t) seq_id;
+                int cw = std::min(cur_want[sid], want);
+                if (hold_rounds[sid] <= 0) {
+                    const float ema = ema_acc[sid];
+                    int next_w = cw;
+                    if (cw >= 7) {
+                        if (ema < 1.5f) {
+                            next_w = 4;
+                        } else if (ema < 2.8f) {
+                            next_w = 5;
+                        }
+                    } else if (cw >= 5) {
+                        if (ema >= 3.3f) {
+                            next_w = 7;
+                        } else if (ema < 1.4f) {
+                            next_w = 4;
+                        }
+                    } else {
+                        if (ema >= 3.3f) {
+                            next_w = 7;
+                        } else if (ema >= 2.0f) {
+                            next_w = 5;
+                        }
+                    }
+                    next_w = std::min(next_w, want);
+                    if (next_w != cw) {
+                        cw = next_w;
+                        cur_want[sid] = cw;
+                        hold_rounds[sid] = 6;
+                    }
                 }
+                want = cw;
             }
             req_sids.push_back((int32_t) seq_id);
             req_anchors.push_back((int32_t) dp.id_last);
@@ -1300,13 +1330,25 @@ struct common_speculative_impl_draft_dflash_direct : public common_speculative_i
         const size_t sid = (size_t) seq_id;
         const int n_total = (int) n_accepted + 1;
         spec_dflash2_notify_accept_seq((int32_t) seq_id, n_total, last_pos0[sid] + n_total);
-        // If we hit the reduced draft ceiling, boost the EMA so a shift into code/math scales right back to 7.
+        // If we hit the reduced draft ceiling, boost the EMA so a shift into code/math scales right back to n_max.
         float eff = (float) n_accepted;
         if (last_drafted[sid] > 0 && (int) n_accepted >= last_drafted[sid] && last_drafted[sid] < n_max) {
-            eff = std::min<float>((float) n_max, eff + 1.5f);
+            eff = std::min<float>((float) n_max, eff + 2.0f);
         }
-        ema_acc[sid] = 0.7f * ema_acc[sid] + 0.3f * eff;
+        const int r = ema_rounds[sid];
+        if (r == 0) {
+            ema_acc[sid] = eff;
+        } else if (r == 1) {
+            ema_acc[sid] = 0.5f * ema_acc[sid] + 0.5f * eff;
+        } else if (r == 2) {
+            ema_acc[sid] = (2.0f / 3.0f) * ema_acc[sid] + (1.0f / 3.0f) * eff;
+        } else {
+            ema_acc[sid] = 0.75f * ema_acc[sid] + 0.25f * eff;
+        }
         ++ema_rounds[sid];
+        if (hold_rounds[sid] > 0) {
+            --hold_rounds[sid];
+        }
     }
 };
 
