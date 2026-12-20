@@ -21,6 +21,11 @@ struct kv_pools {
     virtual size_t    page_b(size_t i) const { (void) i; return 0; }  // bytes of pool i's page (0: the format's)
     virtual void      to_host(size_t i, size_t n) { (void) i; (void) n; }  // before the host reads n bytes of pool i
     virtual void      to_npu(size_t i, size_t n) { (void) i; (void) n; }   // after the host wrote n bytes of pool i
+    // Non-identity logical -> physical page mapping (multi-slot paged unified KV pool)
+    virtual bool    is_identity() const { return true; }
+    virtual int32_t phys_page(size_t lp) const { return (int32_t) lp; }
+    virtual void    to_host_slice(size_t i, size_t off, size_t n) { (void) off; to_host(i, n); }
+    virtual void    to_npu_slice(size_t i, size_t off, size_t n) { (void) off; to_npu(i, n); }
 };
 
 // the blob's last section: an adapter's own cache (written, checked, then read; check refuses a blob it can't take)
@@ -46,7 +51,9 @@ size_t kv_state_size(const kv_state_format & f, const kv_pools & p, const seqsta
                      const kv_tail * tail = nullptr);
 size_t kv_state_write(const kv_state_format & f, kv_pools & p, seqstate & seq, void * dst, size_t size, bool partial,
                       const kv_tail * tail = nullptr);
-size_t kv_state_read(const kv_state_format & f, kv_pools & p, seqstate & seq, const void * src, size_t size, bool partial,
-                     kv_tail * tail = nullptr);
+size_t  kv_state_read(const kv_state_format & f, kv_pools & p, seqstate & seq, const void * src, size_t size, bool partial,
+                      kv_tail * tail = nullptr);
+// Returns header.state_cell if src has a valid header for format f, else -1.
+int64_t kv_state_peek_cell(const kv_state_format & f, const void * src, size_t size);
 
 }  // namespace axera

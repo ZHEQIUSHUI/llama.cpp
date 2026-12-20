@@ -114,6 +114,15 @@ class seqstate {
         caps.verify_min_keep = verify_min_keep;
     }
 
+    // Multi-slot batched kernel helpers (Batch8 / Verify_8x4): keep seqstate's cell, pending verify,
+    // and page-boundary restart points 100% consistent without re-entering feed().
+    bool    has_pending_verify() const { return ver_c0 >= 0; }
+    int64_t pending_ver_c0() const { return ver_c0; }
+    int     pending_ver_T() const { return ver_T; }
+    bool    can_continue(int64_t c0, int T, bool allow_verify_rewind) const;
+    void    commit_external_prepare(int64_t c0);
+    void    commit_external_done(int64_t c0, int T, const uint16_t * x, const int32_t * p4, bool is_verify);
+
     int64_t      cell() const { return state_cell; }       // the cell the state is before; -1: only restart points
     const char * path() const { return last_path; }        // how the last batch ran (logs, tests)
     const char * why() const { return last_why; }          // what the last failure was

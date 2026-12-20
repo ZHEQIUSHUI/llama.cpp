@@ -1032,9 +1032,11 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        // Single-pass 8x4 DFlash2 mode for 5..8 active generating users: cap draft length to 3
-        // (1 anchor + 3 draft = 4 rows/slot -> 8 x 4 = 32 rows in ONE draft_8x4 + ONE verify_8x4 launch!).
-        if (spec_dflash_direct && n_active_gen >= 5 && common_speculative_dflash2_has_8x4()) {
+        // Single-pass 8x4 DFlash2 mode: cap draft length to 3 (1 anchor + 3 draft = 4 rows/slot).
+        // Mode 1 (Qwen4): activates for n_active_gen >= 5 (np=2..4 uses verify_4x8).
+        // Mode 2 (Q38FN): activates for all n_active_gen >= 2 (single verify_8x4 serves 2..8 users).
+        const int df_8x4_mode = spec_dflash_direct ? common_speculative_dflash2_has_8x4() : 0;
+        if (df_8x4_mode > 0 && n_active_gen >= (df_8x4_mode >= 2 ? 2 : 5)) {
             n_draft_max = std::min(n_draft_max, 3);
         }
 
@@ -4922,11 +4924,13 @@ private:
             static const bool df_mu_adapt = getenv("LLAMA_DFLASH_MU_ADAPTIVE") == nullptr ||
                                             atoi(getenv("LLAMA_DFLASH_MU_ADAPTIVE")) != 0;
             if (df_mu_adapt) {
-                const bool has_8x4 = common_speculative_dflash2_has_8x4();
-                static const float close_tau_4 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")
-                    ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")) : 2.50f;
+                const int  df_8x4_mode = common_speculative_dflash2_has_8x4();
+                const bool has_8x4     = df_8x4_mode > 0;
+                const float close_tau_4 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")
+                    ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")) : (df_8x4_mode >= 2 ? 2.15f : 2.50f);
                 const float close_tau_8 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")
-                    ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")) : (has_8x4 ? 1.85f : 2.85f);
+                    ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU8"))
+                    : (df_8x4_mode >= 2 ? 2.15f : (has_8x4 ? 1.85f : 2.85f));
                 static const int min_rounds = getenv("LLAMA_DFLASH_MU_MIN_ROUNDS")
                     ? std::max(3, atoi(getenv("LLAMA_DFLASH_MU_MIN_ROUNDS"))) : 6;
 

@@ -180,9 +180,9 @@ void common_speculative_dflash2_set_prefill_rem(int64_t rem_after, int32_t seq_i
     }
 }
 
-bool common_speculative_dflash2_has_8x4() {
+int common_speculative_dflash2_has_8x4() {
     const ggml_axera_argmax * api = spec_axera_api();
-    return api && api->dflash2_has_8x4 && api->dflash2_has_8x4() != 0;
+    return (api && api->dflash2_has_8x4) ? api->dflash2_has_8x4() : 0;
 }
 
 void common_speculative_dflash2_set_bypass_t1(bool bypass) {

@@ -158,7 +158,7 @@ bool dflash2_available() {
     return g_df2_hooks.draft_direct != nullptr;
 }
 
-bool dflash2_has_8x4() {
+int dflash2_has_8x4() {
     dflash2_has_8x4_fn fn = nullptr;
     void * user = nullptr;
     {
@@ -166,7 +166,7 @@ bool dflash2_has_8x4() {
         fn   = g_df2_hooks.has_8x4;
         user = g_df2_hooks.user;
     }
-    return fn ? fn(user) : false;
+    return fn ? fn(user) : 0;
 }
 
 void dflash2_set_bypass_t1(bool bypass) {

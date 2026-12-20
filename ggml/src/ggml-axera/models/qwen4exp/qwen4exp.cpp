@@ -672,8 +672,8 @@ class qwen4exp final : public model {
                 hooks.set_prefill_rem_seq = [](int32_t seq_id, int64_t rem_after, void * user) {
                     static_cast<qwen4exp *>(user)->df2_set_prefill_rem_seq(seq_id, rem_after);
                 };
-                hooks.has_8x4 = [](void * user) -> bool {
-                    return static_cast<qwen4exp *>(user)->df2_has_8x4();
+                hooks.has_8x4 = [](void * user) -> int {
+                    return static_cast<qwen4exp *>(user)->df2_has_8x4() ? 1 : 0;
                 };
                 hooks.set_bypass_t1 = [](bool bypass, void * user) {
                     static_cast<qwen4exp *>(user)->df2.bypass_t1 = bypass;

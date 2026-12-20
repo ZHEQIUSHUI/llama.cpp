@@ -143,8 +143,8 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
 // Optional hint for direct NPU DFlash2 prefill: remaining prompt tokens after the upcoming decode sub-batch.
 void common_speculative_dflash2_set_prefill_rem(int64_t rem_after, int32_t seq_id = 0);
 
-// True when multi-slot 8x4 direct NPU DFlash2 kernels (draft_8x4 + verify_8x4) are active.
-bool common_speculative_dflash2_has_8x4();
+// Multi-slot 8x4 direct NPU DFlash2 mode: 0=off, 1=np>=5 (Qwen4), 2=np>=2 (Q38FN).
+int common_speculative_dflash2_has_8x4();
 
 // Optional hint for T=1 single-slot decode while direct NPU DFlash2 is active:
 // when true, route T=1 decode directly to native dec_loop40 instead of Verify8 T=1.

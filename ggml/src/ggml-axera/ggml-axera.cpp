@@ -489,7 +489,7 @@ int32_t axera_state_seq_id() {
 
 static bool ggml_backend_axera_supports_multi_slot_state() {
     const axera::manifest * m = axera::kernels();
-    return m && m->model == "qwen4_moe";
+    return m && (m->model == "qwen4_moe" || m->model == "qwen38_flash");
 }
 
 static void ggml_backend_axera_set_argmax_direct_ok(bool ok) {
@@ -516,7 +516,7 @@ static void ggml_backend_axera_set_ubatch_seq_ids(const int32_t * ids, uint32_t 
 
 static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
     const axera::manifest * m = axera::kernels();
-    if (m && m->model == "qwen4_moe") {
+    if (m && (m->model == "qwen4_moe" || m->model == "qwen38_flash")) {
         return 8;
     }
     if (m && m->has("decode.batch")) {
@@ -540,7 +540,7 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
 
 static bool ggml_backend_axera_supports_ragged_hybrid() {
     const axera::manifest * m = axera::kernels();
-    return m && (m->has("mixed.step") || m->has("mixed.step.t128") || m->model == "qwen4_moe");
+    return m && (m->has("mixed.step") || m->has("mixed.step.t128") || m->model == "qwen4_moe" || m->model == "qwen38_flash");
 }
 
 static int argmax_configure_c(int enabled, const int32_t * ids, int32_t n) {
@@ -627,7 +627,7 @@ static void argmax_dflash2_set_prefill_rem_seq_c(int32_t seq_id, int64_t rem_aft
 }
 
 static int argmax_dflash2_has_8x4_c(void) {
-    return axera::dflash2_has_8x4() ? 1 : 0;
+    return axera::dflash2_has_8x4();
 }
 
 static void argmax_dflash2_set_bypass_t1_c(int bypass) {

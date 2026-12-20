@@ -600,4 +600,60 @@ void seqstate::check() const {
     }
 }
 
+bool seqstate::can_continue(int64_t c0, int T, bool allow_verify_rewind) const {
+    if (T <= 0 || c0 <= 0 || c0 + T > caps.cells) {
+        return false;
+    }
+    if (ver_c0 >= 0) {
+        return allow_verify_rewind && c0 >= ver_c0 + caps.verify_min_keep && c0 <= ver_c0 + ver_T;
+    }
+    return state_cell == c0;
+}
+
+void seqstate::commit_external_prepare(int64_t c0) {
+    const int PG = caps.page;
+    if (ver_c0 >= 0) {
+        if (c0 != 0 && c0 >= ver_c0 + caps.verify_min_keep && c0 <= ver_c0 + ver_T) {
+            m.seq_verify_keep((int) (c0 - ver_c0));
+            state_cell = c0;
+            if (c0 < ver_c0 + ver_T) {
+                truncate_to(c0);
+            }
+        } else {
+            state_cell = -1;
+        }
+        ver_c0 = -1;
+        ver_T  = 0;
+    }
+    if (c0 % PG == 0 && !(cur.cell == c0 && cur.rows == 0)) {
+        begin_page(c0, -1);
+    }
+}
+
+void seqstate::commit_external_done(int64_t c0, int T, const uint16_t * x, const int32_t * p4, bool is_verify) {
+    const int    PG = caps.page;
+    const size_t W  = (size_t) caps.width;
+    last_path       = is_verify ? "verify_8x4" : "batch8";
+    for (int r = 0; r < T; ++r) {
+        const int64_t cr = c0 + r, sr = cr - cr % PG;
+        if (is_verify && r > 0 && cr == sr) {
+            begin_page(cr, r);
+        }
+        if (cur.cell == sr && cur.rows == (int) (cr - sr)) {
+            record(x + (size_t) r * W, p4 + (size_t) r * 4, 0, 1);
+        } else if (cur.cell >= 0) {
+            retire_cur();
+        }
+    }
+    if (is_verify && T >= 2) {
+        ver_c0 = c0;
+        ver_T  = T;
+    } else {
+        ver_c0 = -1;
+        ver_T  = 0;
+    }
+    state_cell = c0 + T;
+    check();
+}
+
 }  // namespace axera

@@ -80,10 +80,26 @@ size_t kv_state_write(const kv_state_format & f, kv_pools & p, seqstate & seq, v
     memcpy(o, &h, sizeof(h));
     o += sizeof(h);
     for (size_t i = 0; nkv && i < p.count(); ++i) {
-        const size_t n = (size_t) nkv * page_of(f, p, i);
-        p.to_host(i, n);
-        memcpy(o, p.pages(i), n);
-        o += n;
+        const size_t pb = page_of(f, p, i);
+        if (p.is_identity()) {
+            const size_t n = (size_t) nkv * pb;
+            p.to_host(i, n);
+            memcpy(o, p.pages(i), n);
+            o += n;
+        } else {
+            uint8_t * base = p.pages(i);
+            for (int lp = 0; lp < nkv; ++lp) {
+                const int32_t pp = p.phys_page((size_t) lp);
+                if (pp >= 0) {
+                    const size_t off = (size_t) pp * pb;
+                    p.to_host_slice(i, off, pb);
+                    memcpy(o, base + off, pb);
+                } else {
+                    memset(o, 0, pb);
+                }
+                o += pb;
+            }
+        }
     }
     if (seq.write(o, h.seq_n, partial) != h.seq_n) {
         return 0;
@@ -120,10 +136,24 @@ size_t kv_state_read(const kv_state_format & f, kv_pools & p, seqstate & seq, co
         return 0;
     }
     for (size_t i = 0; h.nkv_pages && i < p.count(); ++i) {
-        const size_t n = (size_t) h.nkv_pages * page_of(f, p, i);
-        memcpy(p.pages(i), s, n);
-        p.to_npu(i, n);
-        s += n;
+        const size_t pb = page_of(f, p, i);
+        if (p.is_identity()) {
+            const size_t n = (size_t) h.nkv_pages * pb;
+            memcpy(p.pages(i), s, n);
+            p.to_npu(i, n);
+            s += n;
+        } else {
+            uint8_t * base = p.pages(i);
+            for (uint32_t lp = 0; lp < h.nkv_pages; ++lp) {
+                const int32_t pp = p.phys_page((size_t) lp);
+                if (pp >= 0) {
+                    const size_t off = (size_t) pp * pb;
+                    memcpy(base + off, s, pb);
+                    p.to_npu_slice(i, off, pb);
+                }
+                s += pb;
+            }
+        }
     }
     if (seq.read(s, h.seq_n) != h.seq_n) {
         return 0;
@@ -134,6 +164,21 @@ size_t kv_state_read(const kv_state_format & f, kv_pools & p, seqstate & seq, co
     }
     s += h.tail_n;
     return (size_t) (s - (const uint8_t *) src);
+}
+
+int64_t kv_state_peek_cell(const kv_state_format & f, const void * src, size_t size) {
+    if (!src || size < sizeof(header)) {
+        return -1;
+    }
+    header h;
+    memcpy(&h, src, sizeof(h));
+    char magic[sizeof(h.magic)] = {};
+    strncpy(magic, f.magic, sizeof(magic) - 1);
+    if (memcmp(h.magic, magic, sizeof(magic)) != 0 || h.layout != LAYOUT || h.version != f.version ||
+        h.pg != (uint32_t) f.pg || h.state_cell < -1 || h.state_cell > f.cells) {
+        return -1;
+    }
+    return h.state_cell;
 }
 
 }  // namespace axera
