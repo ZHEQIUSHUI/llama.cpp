@@ -121,6 +121,12 @@ struct composite final : model {
             llm->state_flush();
         }
     }
+
+    void state_commit(int64_t n_cells) override {
+        if (llm) {
+            llm->state_commit(n_cells);
+        }
+    }
 };
 
 // Every manifest model name: its language-model adapter, the vision encoder for a one-kernel ViT (role vit) and what the

@@ -431,8 +431,7 @@ static bool ggml_backend_axera_pin_host_weights(void) {
 static size_t ggml_backend_axera_state_size(ggml_backend_t backend, uint32_t flags) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
     size_t size = 0;
-    if (ctx && ctx->model && (!(flags & axera::state_flags_partial_only) ||
-                              ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
+    if (ctx && ctx->model && ggml_backend_axera_state_owner(backend, ctx->model.get())) {
         size = ctx->model->state_size(flags);
     }
     return size;
@@ -440,8 +439,7 @@ static size_t ggml_backend_axera_state_size(ggml_backend_t backend, uint32_t fla
 
 static size_t ggml_backend_axera_state_write(ggml_backend_t backend, void * dst, size_t size, uint32_t flags) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (!ctx || !ctx->model || ((flags & axera::state_flags_partial_only) &&
-                                !ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
+    if (!ctx || !ctx->model || !ggml_backend_axera_state_owner(backend, ctx->model.get())) {
         return 0;
     }
     return ctx->model->state_write(dst, size, flags);
@@ -461,7 +459,7 @@ static void ggml_backend_axera_state_flush(ggml_backend_t backend) {
 
 static void ggml_backend_axera_state_commit(ggml_backend_t backend, int64_t n_cells) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (ctx && ctx->model) {
+    if (ctx && ctx->model && ggml_backend_axera_state_owner(backend, ctx->model.get())) {
         ctx->model->state_commit(n_cells);
     }
 }

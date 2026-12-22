@@ -1331,6 +1331,7 @@ class qwen4exp final : public model {
     std::vector<AX_ENGINE_IO_BUFFER_T> ver4_head_out;
     int                                ver4_slot_gdn_state = -1;
     int                                ver4_slot_gdn_conv = -1;
+    int                                ver4_slot_ple_state = -1;
     int                                ver4_slot_gdn_state_row[4] = { -1, -1, -1, -1 };
     int                                ver4_slot_gdn_conv_row[4] = { -1, -1, -1, -1 };
     const kernel *                     ver4_loop_k = nullptr;
@@ -1609,6 +1610,13 @@ class qwen4exp final : public model {
         std::vector<uint16_t>  df2_cpu_ctx_raw;
         std::vector<uint16_t>  df2_cpu_ple_norm;
         std::vector<uint16_t>  df2_cpu_qsa_tail_rows;
+
+        // Lazy per-slot host rollback snapshots for legacy MTP ver_loop40 when n_slots > 1
+        // (0 bytes allocated in n_slots == 1 or DFlash2 serving).
+        std::vector<uint8_t>   ver4_cpu_gdn_state;
+        std::vector<uint8_t>   ver4_cpu_gdn_conv;
+        std::vector<uint8_t>   ver4_cpu_ple_state;
+        std::vector<uint8_t>   ver4_cpu_qsa_tail;
     };
     std::vector<slot_ctx> slots;
 
@@ -1761,7 +1769,7 @@ class qwen4exp final : public model {
     void run_layered_verify(int64_t c0, int src_row);
     void run_verify4_loop40(int64_t c0, int src_row, int n_valid, const int32_t * positions,
                             const int32_t * pos4, bool mrope, bool run_head = true, bool set_pending = true);
-    void commit_ver4_row(int64_t next_c0, int accept_row);
+    void commit_ver4_row(int64_t next_c0, int accept_row, bool from_slot_snapshot = true);
     void reset_mtp_state();
     int64_t ensure_mtp_window(int64_t target_pos, int n_steps);
     void fill_mtp_step_dyn_fast(int64_t cell_pos, int32_t linear_pos);
@@ -6856,6 +6864,8 @@ void qwen4exp::init_ver4_loop40() {
                 ver4_slot_gdn_state = (int) idx;
             } else if (d.name == "gdn_conv") {
                 ver4_slot_gdn_conv = (int) idx;
+            } else if (d.name == "ple_state") {
+                ver4_slot_ple_state = (int) idx;
             }
             ver4_loop_in.push_back(axera_io(state_dec.at(d.name), d.bytes));
         } else if (dynamic_names.count(d.name)) {
@@ -7296,17 +7306,25 @@ void qwen4exp::ensure_mtp_ready() {
         bind_ver_dyn_and_check(vhead);
         for (const auto & [name, bytes] : dyn_ver_b) {
             if (!dyn_ver.count(name)) {
-                dyn_ver[name] = axera_cmm_alloc_raw(bytes);
+                if (shared_pages_cmm && name == "pages" && bytes == shared_pages_cmm->size) {
+                    dyn_ver[name] = axera_cmm_view(shared_pages_cmm.get(), 0, bytes);
+                } else {
+                    dyn_ver[name] = axera_cmm_alloc_raw(bytes);
+                }
             }
         }
         if (dyn_ver.count("pages")) {
-            const int n_pages = (int) (dyn_ver_b.at("pages") / sizeof(int32_t));
-            int32_t * p = (int32_t *) dyn_ver.at("pages")->vir;
-            const int cap = qsa_paged_layout ? pages_dec : n_pages;
-            for (int page_idx = 0; page_idx < n_pages; ++page_idx) {
-                p[page_idx] = page_idx < cap ? page_idx : cap - 1;
+            if (shared_pages_cmm && dyn_ver.at("pages")->phy == shared_pages_cmm->phy) {
+                loaded_pages_slot = -1;
+            } else {
+                const int n_pages = (int) (dyn_ver_b.at("pages") / sizeof(int32_t));
+                int32_t * p = (int32_t *) dyn_ver.at("pages")->vir;
+                const int cap = qsa_paged_layout ? pages_dec : n_pages;
+                for (int page_idx = 0; page_idx < n_pages; ++page_idx) {
+                    p[page_idx] = page_idx < cap ? page_idx : cap - 1;
+                }
+                flush_range(dyn_ver.at("pages"), p, (size_t) n_pages * sizeof(int32_t));
             }
-            flush_range(dyn_ver.at("pages"), p, (size_t) n_pages * sizeof(int32_t));
         }
         has_ver4_loop40 = true;
         init_ver4_loop40();
@@ -7537,6 +7555,14 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
         ver4_loop_in[(size_t) ver4_slot_gdn_conv].phyAddr = c->phy;
         ver4_loop_in[(size_t) ver4_slot_gdn_conv].pVirAddr = c->vir;
     }
+    if (ver4_slot_ple_state >= 0) {
+        const auto & c = state_dec.at("ple_state");
+        ver4_loop_in[(size_t) ver4_slot_ple_state].phyAddr = c->phy;
+        ver4_loop_in[(size_t) ver4_slot_ple_state].pVirAddr = c->vir;
+    }
+    if (n_slots > 1) {
+        sync_slot_pages_cmm();
+    }
     for (int row_slot = 0; row_slot < ver4_rows; ++row_slot) {
         if (ver4_slot_gdn_state_row[row_slot] >= 0) {
             const auto & c = ver4_gdn_state_rows[row_slot];
@@ -7559,16 +7585,120 @@ void qwen4exp::run_verify4_loop40(int64_t c0, int src_row, int n_valid, const in
     }
 
     if (set_pending) {
+        if (n_slots > 1) {
+            // Preserve rollback snapshots per slot so concurrent slots do not clobber
+            // the shared ver4_gdn_*_rows / ver4_scratch CMM buffers before verify_rewind().
+            slot_ctx & sl = slots[(size_t) active_slot];
+            const size_t gdn_b  = state_dec_b.at("gdn_state");
+            const size_t conv_b = state_dec_b.at("gdn_conv");
+            sl.ver4_cpu_gdn_state.resize((size_t) n_valid * gdn_b);
+            sl.ver4_cpu_gdn_conv.resize((size_t) n_valid * conv_b);
+            for (int r = 0; r < n_valid; ++r) {
+                invalidate_range(ver4_gdn_state_rows[r], ver4_gdn_state_rows[r]->vir, gdn_b);
+                invalidate_range(ver4_gdn_conv_rows[r],  ver4_gdn_conv_rows[r]->vir,  conv_b);
+                const uint8_t * s_src = (const uint8_t *) ver4_gdn_state_rows[r]->vir;
+                uint8_t *       s_dst = sl.ver4_cpu_gdn_state.data() + (size_t) r * gdn_b;
+                constexpr size_t CH = 2u << 20;
+                const int64_t nch = (int64_t) ((gdn_b + CH - 1) / CH);
+                axera_host_pool().run(nch, [&](int64_t ci) {
+                    const size_t off = (size_t) ci * CH;
+                    const size_t len = std::min(CH, gdn_b - off);
+                    memcpy(s_dst + off, s_src + off, len);
+                });
+                memcpy(sl.ver4_cpu_gdn_conv.data() + (size_t) r * conv_b, ver4_gdn_conv_rows[r]->vir, conv_b);
+            }
+            auto & ple_rows = ver4_scratch.at("ple_state_rows_out");
+            const size_t ple_all_b = (size_t) n_valid * ple_state_b;
+            invalidate_range(ple_rows, ple_rows->vir, ple_all_b);
+            sl.ver4_cpu_ple_state.resize(ple_all_b);
+            memcpy(sl.ver4_cpu_ple_state.data(), ple_rows->vir, ple_all_b);
+            if (qsa_paged_layout && ver4_scratch.count("qsa_tail_rows_out")) {
+                auto & tail_rows = ver4_scratch.at("qsa_tail_rows_out");
+                const size_t tail_row_b = ver4_scratch_b.at("qsa_tail_rows_out") / (size_t) ver4_rows;
+                const size_t tail_all_b = (size_t) n_valid * tail_row_b;
+                invalidate_range(tail_rows, tail_rows->vir, tail_all_b);
+                sl.ver4_cpu_qsa_tail.resize(tail_all_b);
+                memcpy(sl.ver4_cpu_qsa_tail.data(), tail_rows->vir, tail_all_b);
+            } else {
+                sl.ver4_cpu_qsa_tail.clear();
+            }
+        }
         ver_c0 = c0;
         ver_pos0 = (mrope && pos4) ? (int64_t) pos4[0] : (int64_t) positions[0];
         ver_rows = n_valid;
         ver_pending = true;
         ver_fused_mode = true;
+        ver_df2_mode = false;
     }
 }
 
-void qwen4exp::commit_ver4_row(int64_t next_c0, int accept_row) {
+void qwen4exp::commit_ver4_row(int64_t next_c0, int accept_row, bool from_slot_snapshot) {
     GGML_ASSERT(accept_row >= 0 && accept_row < ver4_rows);
+    if (n_slots > 1) {
+        const size_t gdn_b  = state_dec_b.at("gdn_state");
+        const size_t conv_b = state_dec_b.at("gdn_conv");
+        const uint8_t * s_src = nullptr;
+        const uint8_t * c_src = nullptr;
+        const uint8_t * p_src = nullptr;
+        const uint8_t * t_src = nullptr;
+        size_t tail_row_b = 0;
+        if (from_slot_snapshot) {
+            const slot_ctx & sl = slots[(size_t) active_slot];
+            GGML_ASSERT(sl.ver4_cpu_gdn_state.size() >= (size_t) (accept_row + 1) * gdn_b);
+            GGML_ASSERT(sl.ver4_cpu_gdn_conv.size()  >= (size_t) (accept_row + 1) * conv_b);
+            GGML_ASSERT(sl.ver4_cpu_ple_state.size() >= (size_t) (accept_row + 1) * ple_state_b);
+            s_src = sl.ver4_cpu_gdn_state.data() + (size_t) accept_row * gdn_b;
+            c_src = sl.ver4_cpu_gdn_conv.data()  + (size_t) accept_row * conv_b;
+            p_src = sl.ver4_cpu_ple_state.data() + (size_t) accept_row * ple_state_b;
+            if (qsa_paged_layout && !sl.ver4_cpu_qsa_tail.empty() && state_dec.count("qsa_raw_tail")) {
+                tail_row_b = ver4_scratch_b.at("qsa_tail_rows_out") / (size_t) ver4_rows;
+                const size_t src_off = (size_t) accept_row * tail_row_b;
+                GGML_ASSERT(src_off + tail_row_b <= sl.ver4_cpu_qsa_tail.size());
+                t_src = sl.ver4_cpu_qsa_tail.data() + src_off;
+            }
+        } else {
+            invalidate_range(ver4_gdn_state_rows[accept_row], ver4_gdn_state_rows[accept_row]->vir, gdn_b);
+            invalidate_range(ver4_gdn_conv_rows[accept_row],  ver4_gdn_conv_rows[accept_row]->vir,  conv_b);
+            s_src = (const uint8_t *) ver4_gdn_state_rows[accept_row]->vir;
+            c_src = (const uint8_t *) ver4_gdn_conv_rows[accept_row]->vir;
+            auto & ple_rows = ver4_scratch.at("ple_state_rows_out");
+            const size_t ple_off = (size_t) accept_row * ple_state_b;
+            invalidate_range(ple_rows, (uint8_t *) ple_rows->vir + ple_off, ple_state_b);
+            p_src = (const uint8_t *) ple_rows->vir + ple_off;
+            if (qsa_paged_layout && ver4_scratch.count("qsa_tail_rows_out") && state_dec.count("qsa_raw_tail")) {
+                auto & tail_rows = ver4_scratch.at("qsa_tail_rows_out");
+                tail_row_b = ver4_scratch_b.at("qsa_tail_rows_out") / (size_t) ver4_rows;
+                const size_t src_off = (size_t) accept_row * tail_row_b;
+                invalidate_range(tail_rows, (uint8_t *) tail_rows->vir + src_off, tail_row_b);
+                t_src = (const uint8_t *) tail_rows->vir + src_off;
+            }
+        }
+        uint8_t * s_dst = (uint8_t *) state_dec.at("gdn_state")->vir;
+        constexpr size_t CH = 2u << 20;
+        const int64_t nch = (int64_t) ((gdn_b + CH - 1) / CH);
+        axera_host_pool().run(nch, [&](int64_t ci) {
+            const size_t off = (size_t) ci * CH;
+            const size_t len = std::min(CH, gdn_b - off);
+            memcpy(s_dst + off, s_src + off, len);
+        });
+        flush_range(state_dec.at("gdn_state"), s_dst, gdn_b);
+        memcpy(state_dec.at("gdn_conv")->vir, c_src, conv_b);
+        flush_range(state_dec.at("gdn_conv"), state_dec.at("gdn_conv")->vir, conv_b);
+        memcpy(state_dec.at("ple_state")->vir, p_src, ple_state_b);
+        flush_range(state_dec.at("ple_state"), state_dec.at("ple_state")->vir, ple_state_b);
+        if (t_src && tail_row_b > 0) {
+            const int64_t dst_page = next_c0 / PAGE;
+            if (dst_page >= 0 && dst_page < pages_dec && dst_page < (int64_t) cur_phys_pages.size()) {
+                const int32_t phys_page = slot_phys_page(dst_page);
+                const size_t dst_off = (size_t) phys_page * tail_row_b;
+                GGML_ASSERT(dst_off + tail_row_b <= state_dec_b.at("qsa_raw_tail"));
+                uint8_t * dst_ptr = (uint8_t *) state_dec.at("qsa_raw_tail")->vir + dst_off;
+                memcpy(dst_ptr, t_src, tail_row_b);
+                flush_range(state_dec.at("qsa_raw_tail"), dst_ptr, tail_row_b);
+            }
+        }
+        return;
+    }
     auto swap_state_bank = [&](const char * name, axera_cmm & row_bank) {
         if (state_shared) {
             std::swap(state_pre.at(name), row_bank);
@@ -7776,15 +7906,51 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
         return GGML_STATUS_FAILED;
     }
     const int T = (int) hin->ne[1];
+    GGML_ASSERT(T > 0);
     GGML_ASSERT(hin->type == GGML_TYPE_F32 && hin->ne[0] == (int64_t) branches * hidden);
     const kv_view kv(kidx, kqm, context, PAGE);
-    auto cell_of = [&](int row_idx) -> int64_t {
+    auto cell_of_raw = [&](int row_idx) -> int64_t {
         const int64_t cell_pos = kv.cell_of(row_idx);
         if (cell_pos < 0 || cell_pos >= context) {
             GGML_ABORT("axera qwen4exp: MTP row %d cell %lld outside [0,%lld)\n",
                        row_idx, (long long) cell_pos, (long long) context);
         }
         return cell_pos;
+    };
+
+    // Snapshot all graph inputs before any row writes h_nextn / result_output:
+    // ggml_gallocr frees early GGML_TENSOR_FLAG_INPUT tensors once their first
+    // consumer finishes and may alias their buffer addresses with hn / rlogits.
+    std::vector<int64_t> step_cells((size_t) T);
+    std::vector<int32_t> step_pos_copy((size_t) T);
+    const int32_t * pos_data = (const int32_t *) pos->data;
+    for (int row_idx = 0; row_idx < T; ++row_idx) {
+        step_cells[(size_t) row_idx]    = cell_of_raw(row_idx);
+        step_pos_copy[(size_t) row_idx] = pos_data[row_idx];
+    }
+    std::vector<int32_t> tok_copy;
+    if (itok && itok->data) {
+        const int32_t * raw_itok = (const int32_t *) itok->data;
+        tok_copy.assign(raw_itok, raw_itok + T);
+    }
+    std::vector<float> embd_copy;
+    if (tok_copy.empty() && tok_embd_node && tok_embd_node->data) {
+        embd_copy.resize((size_t) T * (size_t) hidden);
+        for (int row_idx = 0; row_idx < T; ++row_idx) {
+            const float * emb_src = (const float *) ((const uint8_t *) tok_embd_node->data + (size_t) row_idx * tok_embd_node->nb[1]);
+            memcpy(embd_copy.data() + (size_t) row_idx * (size_t) hidden, emb_src, (size_t) hidden * sizeof(float));
+        }
+    }
+    std::vector<uint8_t> hin_copy((size_t) T * mtp_h_b);
+    for (int row_idx = 0; row_idx < T; ++row_idx) {
+        const uint8_t * h_src = (const uint8_t *) hin->data + (size_t) row_idx * hin->nb[1];
+        memcpy(hin_copy.data() + (size_t) row_idx * mtp_h_b, h_src, mtp_h_b);
+    }
+    auto cell_of = [&](int row_idx) -> int64_t {
+        return step_cells[(size_t) row_idx];
+    };
+    auto pos_of_row = [&](int row_idx) -> int32_t {
+        return step_pos_copy[(size_t) row_idx];
     };
 
     mtp_spec_active = true;
@@ -7794,15 +7960,10 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
         mtp_base_pos = 0;
     }
 
-    const int32_t * pos_data = (const int32_t *) pos->data;
-    auto pos_of_row = [&](int row_idx) -> int32_t {
-        return pos_data[row_idx];
-    };
-
     const kernel & blk = man.get("mtp_block");
     const kernel & hd  = man.get("mtp_head");
 
-    auto fill_mtp_step_dyn = [&](int64_t target_cell, int32_t linear_pos) {
+    auto fill_mtp_step_dyn = [&](int64_t target_cell, int32_t linear_pos) -> int64_t {
         const int64_t cell_pos = ensure_mtp_window(target_cell, 1);
         if ((int64_t) mtp_pos_hist.size() < (cell_pos + 1) * 4) {
             mtp_pos_hist.resize((size_t) (cell_pos + 1) * 4, 0);
@@ -7846,6 +8007,7 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
         for (const char * nm : { "q_cos", "q_sin", "index_cos", "index_sin" }) {
             flush_range(mtp_dyn.at(nm), mtp_dyn.at(nm)->vir, mtp_dyn_b.at(nm));
         }
+        return cell_pos;
     };
 
     auto run_mtp_block_io = [&](int h_in_slot, int h_out_slot) {
@@ -7967,7 +8129,7 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
         ? 0 : axera::argmax_chain_n();
     const bool want_logits = rlogits && (rlogits->flags & GGML_TENSOR_FLAG_COMPUTE) && rlogits->data != nullptr;
 
-    if (chain_n >= 2 && chain_n <= 4 && T >= chain_n && want_logits && itok && itok->data) {
+    if (chain_n >= 2 && chain_n <= 4 && T >= chain_n && want_logits && !tok_copy.empty()) {
         axera_timer tc("qwen4exp mtp_chain");
         static const bool mtp_ple_prefetch = [] {
             const char * env = std::getenv("GGML_AXERA_Q4E_MTP_PREFETCH");
@@ -7975,7 +8137,7 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
         }();
         std::array<int32_t, 4> cid{};
         std::array<float, 4>   clv{};
-        const int32_t first_id = ((const int32_t *) itok->data)[0];
+        const int32_t first_id = tok_copy[0];
         std::vector<int64_t> pref_tail;
         if (mtp_ple_prefetch && ngram.ngram_size >= 2) {
             const int64_t c0_mtp = cell_of(0);
@@ -7993,14 +8155,14 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
             enqueue_ple_prefetch_tail(pref_tail);
         }
         load_tok_bf16(first_id, "first");
-        memcpy(mtp_h[0]->vir, hin->data, mtp_h_b);
+        memcpy(mtp_h[0]->vir, hin_copy.data(), mtp_h_b);
         flush_range(mtp_h[0], mtp_h[0]->vir, mtp_h_b);
         const bool chain_hn = hn && hn->data != nullptr && (hn->flags & GGML_TENSOR_FLAG_COMPUTE);
         int cur_in = 0;
         for (int step = 0; step < chain_n; ++step) {
-            const int64_t step_cell = cell_of(step);
-            const int32_t step_pos  = pos_of_row(step);
-            fill_mtp_step_dyn(step_cell, step_pos);
+            const int64_t step_cell  = cell_of(step);
+            const int32_t step_pos   = pos_of_row(step);
+            const int64_t local_cell = fill_mtp_step_dyn(step_cell, step_pos);
             const int cur_out = cur_in ^ 1;
             if (has_mtp_step) {
                 const kernel & stp = man.get("mtp_step");
@@ -8053,7 +8215,7 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
                 load_tok_bf16(cid[(size_t) step], "chain_cid");
             }
             cur_in = cur_out;
-            mtp_cell = step_cell + 1;
+            mtp_cell = local_cell + 1;
         }
         if (chain_hn && ggml_backend_buffer_is_axera(hn->buffer)) {
             auto * dctx = (ggml_backend_axera_buffer_context *) hn->buffer->context;
@@ -8095,19 +8257,19 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
     const bool hn_masked = want_hn && hn->ne[1] != T;
 
     for (int row_idx = 0; row_idx < T; ++row_idx) {
-        const int64_t step_cell = cell_of(row_idx);
-        const int32_t step_pos  = pos_of_row(row_idx);
-        fill_mtp_step_dyn(step_cell, step_pos);
-        if (itok && itok->data) {
-            load_tok_bf16(((const int32_t *) itok->data)[row_idx], "row_itok");
-        } else if (tok_embd_node && tok_embd_node->data) {
-            const float * emb_f32 = (const float *) ((const uint8_t *) tok_embd_node->data + (size_t) row_idx * tok_embd_node->nb[1]);
+        const int64_t step_cell  = cell_of(row_idx);
+        const int32_t step_pos   = pos_of_row(row_idx);
+        const int64_t local_cell = fill_mtp_step_dyn(step_cell, step_pos);
+        if (!tok_copy.empty()) {
+            load_tok_bf16(tok_copy[(size_t) row_idx], "row_itok");
+        } else if (!embd_copy.empty()) {
+            const float * emb_f32 = embd_copy.data() + (size_t) row_idx * (size_t) hidden;
             ggml_fp32_to_bf16_row(emb_f32, (ggml_bf16_t *) mtp_e_in->vir, hidden);
             flush_range(mtp_e_in, mtp_e_in->vir, mtp_e_b);
         } else {
             GGML_ABORT("axera qwen4exp: MTP step has neither inp_tokens nor mtp_tok_embd data\n");
         }
-        const uint8_t * h_src = (const uint8_t *) hin->data + (size_t) row_idx * hin->nb[1];
+        const uint8_t * h_src = hin_copy.data() + (size_t) row_idx * mtp_h_b;
         memcpy(mtp_h[0]->vir, h_src, mtp_h_b);
         flush_range(mtp_h[0], mtp_h[0]->vir, mtp_h_b);
         run_mtp_block_io(0, 1);
@@ -8133,7 +8295,7 @@ ggml_status qwen4exp::compute_mtp(ggml_cgraph * g) {
                 dctx->clean_epoch = axera_graph_epoch;
             }
         }
-        mtp_cell = step_cell + 1;
+        mtp_cell = local_cell + 1;
     }
     if (want_hn && ggml_backend_buffer_is_axera(hn->buffer)) {
         auto * dctx = (ggml_backend_axera_buffer_context *) hn->buffer->context;
@@ -14905,7 +15067,7 @@ ggml_status qwen4exp::compute_run(
                     if (pub_n > 0) {
                         publish_many(ver4_logits, src_rows, dst_rows, pub_n, logits, chunk_c0);
                     }
-                    commit_ver4_row(chunk_c0 + n, n - 1);
+                    commit_ver4_row(chunk_c0 + n, n - 1, /*from_slot_snapshot=*/false);
                     cell = chunk_c0 + n;
                     r += n;
                 }
