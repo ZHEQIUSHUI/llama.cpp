@@ -4718,8 +4718,10 @@ private:
         std::vector<server_slot *> drafting;
 
         if (spec) {
-            static const bool df_adapt = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
-            static const int  df_max_c = getenv("LLAMA_DFLASH_MAX_CONC") ? atoi(getenv("LLAMA_DFLASH_MAX_CONC")) : 4;
+            static const bool   df_adapt     = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
+            static const char * df_max_c_env = getenv("LLAMA_DFLASH_MAX_CONC");
+            const int           df_max_c     = df_max_c_env ? atoi(df_max_c_env)
+                                                            : (common_speculative_has_dflash_8x4(spec.get()) ? 8 : 4);
             if (df_adapt && df_max_c > 0) {
                 int n_busy = 0;
                 for (const auto & sl : slots) {
@@ -6448,7 +6450,9 @@ private:
                 }
                 if (active_df.size() >= 2 && all_ready) {
                     const double mean_tau = sum_win_tau / (double) active_df.size();
-                    const double def_thr  = active_df.size() <= 2 ? 2.10 : 2.50;
+                    const double def_thr  = active_df.size() >= 5 ? 1.70
+                                          : active_df.size() <= 2 ? 2.00
+                                                                  : 2.05;
                     const double grp_thr  = getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")
                         ? atof(getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")) : def_thr;
                     if (mean_tau < grp_thr) {

@@ -330,6 +330,7 @@ struct common_speculative_impl {
     // adaptive-gate helpers, implemented by the MTP / DFlash drafters
     virtual void set_observe(bool /*observe*/) {}
     virtual void set_dflash_taps(bool /*enable*/) {}
+    virtual bool has_dflash_8x4() const { return false; }
     virtual bool flush_observed() { return true; }
     virtual bool probe(llama_seq_id /*seq_id*/, llama_token /*id_last*/, llama_pos /*pos0*/, int /*n*/,
                        llama_token * /*out*/) { return false; }
@@ -1367,6 +1368,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
     }
 
+    bool has_dflash_8x4() const override {
+        static const bool dflash_8x4_en = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_8X4");
+            return !v || std::atoi(v) != 0;
+        }();
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        return dflash_8x4_en && is_dflash2 && !is_lilicorr && !is_dspark && df && df->has_8x4 && df->has_8x4();
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (!dflash_taps_enabled || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1548,6 +1558,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        int32_t n_drafting_seqs = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (dparams[seq_id].drafting) {
+                ++n_drafting_seqs;
+            }
+        }
+        static const bool dflash_8x4_en = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_8X4");
+            return !v || std::atoi(v) != 0;
+        }();
+        const bool use_8x4_mode = dflash_8x4_en && is_dflash2 && !is_lilicorr && !is_dspark &&
+                                  n_drafting_seqs >= 5 && df && df->has_8x4 && df->has_8x4();
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1559,8 +1583,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const int32_t n = (int32_t) dp.pos0;
 
             const int32_t single_pass_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
-            const int32_t n_draft = std::min(params.n_max, single_pass_max);
-            const int32_t n_block_tokens = is_lilicorr ? block_size : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
+            const int32_t eff_n_max       = use_8x4_mode ? std::min<int32_t>(params.n_max, 3) : params.n_max;
+            const int32_t n_draft         = std::min(eff_n_max, single_pass_max);
+            const int32_t n_block_tokens  = is_lilicorr ? block_size : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1577,8 +1602,6 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (batch.size() == 0) {
             return;
         }
-
-        const ggml_axera_dflash * df = spec_axera_dflash_api();
 
         // Fast direct NPU DFlash2 path: bypasses llama_process(ctx_dft) graph/KV/sched/get_tensor overhead
         // completely and writes compact [n_active * block_tokens, top_k + top_k*top_k] lattice rows directly.
@@ -1751,10 +1774,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float * lattice = used_direct_dflash2 ? direct_lattice_buf.data() : llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
+                const int32_t eff_n_max = use_8x4_mode ? std::min<int32_t>(params.n_max, 3) : params.n_max;
+                const size_t  eff_n_min = use_8x4_mode ? std::min<size_t>((size_t) params.n_min, (size_t) eff_n_max)
+                                                       : (size_t) params.n_min;
+
                 float p1_prod = 1.0f;
                 float p1_min  = 1.0f;
                 walk_lattice(lattice, beg, 1, is_dflash2 ? n_block_tokens : params.n_max + 1,
-                             params.n_max, p1_prod, p1_min);
+                             eff_n_max, p1_prod, p1_min);
 
                 // Confidence-gated adaptive multi-pass overlapped-prefix chaining for T=16 verify!
                 if (is_dflash2 && n_seq == 1 && chain_max_passes > 1 &&
@@ -1797,7 +1824,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                 }
 
-                if (result.size() < (size_t) params.n_min) {
+                if (result.size() < eff_n_min) {
                     result.clear();
                     if (dp.result_q) {
                         dp.result_q->clear();
@@ -1872,7 +1899,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
-            if (result.size() < (size_t) params.n_min) {
+            const size_t eff_n_min_other = use_8x4_mode
+                ? std::min<size_t>((size_t) params.n_min, (size_t) std::min<int32_t>(params.n_max, 3))
+                : (size_t) params.n_min;
+            if (result.size() < eff_n_min_other) {
                 result.clear();
             }
         }
@@ -3801,6 +3831,18 @@ void common_speculative_set_dflash_taps(common_speculative * spec, bool enable) 
     for (auto & impl : spec->impls) {
         impl->set_dflash_taps(enable);
     }
+}
+
+bool common_speculative_has_dflash_8x4(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->has_dflash_8x4()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool common_speculative_flush(common_speculative * spec) {

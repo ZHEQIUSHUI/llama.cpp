@@ -770,6 +770,10 @@ static int dflash_draft_dflash2_c(int32_t n_slots, const int32_t * seq_ids, cons
                                               block_tokens, mask_token_id, out_lattice, out_stride) ? 1 : 0;
 }
 
+static int dflash_has_8x4_c(void) {
+    return axera::dflash_bridge_has_8x4() ? 1 : 0;
+}
+
 static const ggml_axera_dflash g_axera_dflash = {
     /* .active                = */ dflash_active_c,
     /* .configure             = */ dflash_configure_c,
@@ -783,6 +787,7 @@ static const ggml_axera_dflash g_axera_dflash = {
     /* .set_slot_rem_after    = */ dflash_set_slot_rem_after_c,
     /* .clear_slot_rem_after  = */ dflash_clear_slot_rem_after_c,
     /* .draft_dflash2         = */ dflash_draft_dflash2_c,
+    /* .has_8x4               = */ dflash_has_8x4_c,
 };
 
 uint32_t axera_n_seq_max() {

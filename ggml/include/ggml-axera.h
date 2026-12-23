@@ -117,6 +117,8 @@ typedef struct ggml_axera_dflash {
                           int32_t mask_token_id,
                           float * out_lattice,
                           int32_t out_stride);
+    // 1 when BOTH target decode.verify.batch8x4 and draft dflash.draft8x4 are loaded (NP=5..8 native 8x4 mode).
+    int  (*has_8x4)(void);
 } ggml_axera_dflash;
 
 // Native in-process DSpark 3L MTP + AVX2 Markov + P0 N-Gram drafter (DeepSeek-V4.1-Flash),
