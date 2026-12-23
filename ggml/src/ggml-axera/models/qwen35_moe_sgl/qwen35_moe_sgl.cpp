@@ -56,7 +56,7 @@ constexpr int KH = 16, VH = 32;  // key / value heads of a delta-net layer
 constexpr int REP = VH / KH;
 constexpr int NB = 10;           // blocks of 4 layers
 // the per-page runtime metadata, packed so a page writes and flushes one cache range instead of four
-constexpr size_t META_INDPTR = 0, META_LASTLEN = 8, META_CLOC = 12, META_VALID = 20, META_BYTES = 24;
+constexpr size_t META_INDPTR = 0, META_LASTLEN = 32, META_CLOC = 64, META_VALID = 96, META_BYTES = 128;
 
 // the recurrent-state pools (kind 0: state, 1: q conv, 2: k conv, 3: v conv)
 static const char * STATE_BANK[4] = { "b0_attn_state_in", "b0_attn_q_conv_state_in", "b0_attn_k_conv_state_in",
@@ -898,7 +898,7 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
     PA      = axera_cmm_alloc((size_t) WN * H * sizeof(ggml_bf16_t));
     XB      = axera_cmm_alloc((size_t) WN * H * sizeof(ggml_bf16_t));
     POS     = axera_cmm_alloc((size_t) WN * ak.in_bytes("position_ids") / PG);
-    META    = axera_cmm_alloc_nc(32);  // host-written scalars: the NPU sees each write without a cache flush
+    META    = axera_cmm_alloc_nc(META_BYTES);  // host-written scalars: 32B-aligned per tensor, non-cached so NPU sees writes directly
     AX      = (int) (ak.in_bytes("position_ids") / (PG * sizeof(int32_t)));
     GPT     = axera_cmm_alloc((size_t) AX * 128 * sizeof(int32_t));
     PBIG    = axera_cmm_alloc((size_t) AX * WN * sizeof(int32_t));
