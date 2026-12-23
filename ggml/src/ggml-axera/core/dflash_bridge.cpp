@@ -29,6 +29,7 @@ struct bridge_state {
     dflash_commit_fn        commit_cb;
     dflash_project_chunk_fn project_chunk_cb;
     dflash_seq_rm_fn        seq_rm_cb;
+    dflash_draft_dflash2_fn draft_dflash2_cb;
 
     std::vector<int32_t> target_layer_ids;
     int32_t              block_size   = 0;
@@ -65,6 +66,32 @@ void dflash_bridge_register_draft(dflash_commit_fn        commit_cb,
     s.draft_registered = true;
 }
 
+void dflash_bridge_register_draft_dflash2(dflash_draft_dflash2_fn draft_dflash2_cb) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.draft_dflash2_cb = std::move(draft_dflash2_cb);
+}
+
+bool dflash_bridge_draft_dflash2(int32_t         n_slots,
+                                 const int32_t * seq_ids,
+                                 const int32_t * anchor_ids,
+                                 const int32_t * anchor_pos,
+                                 int32_t         block_tokens,
+                                 int32_t         mask_token_id,
+                                 float *         out_lattice,
+                                 int32_t         out_stride) {
+    dflash_draft_dflash2_fn fn;
+    {
+        auto & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        fn = s.draft_dflash2_cb;
+    }
+    if (!fn || n_slots <= 0 || !seq_ids || !anchor_ids || !anchor_pos || !out_lattice || out_stride <= 0) {
+        return false;
+    }
+    return fn(n_slots, seq_ids, anchor_ids, anchor_pos, block_tokens, mask_token_id, out_lattice, out_stride);
+}
+
 void dflash_bridge_unregister_draft() {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
@@ -73,6 +100,7 @@ void dflash_bridge_unregister_draft() {
     s.commit_cb        = nullptr;
     s.project_chunk_cb = nullptr;
     s.seq_rm_cb        = nullptr;
+    s.draft_dflash2_cb = nullptr;
     s.greedy_draft     = false;
     s.max_ctx_rows     = 0;
     s.draft_ids.clear();
@@ -405,6 +433,7 @@ void dflash_bridge_reset_for_test() {
     s.commit_cb         = nullptr;
     s.project_chunk_cb  = nullptr;
     s.seq_rm_cb         = nullptr;
+    s.draft_dflash2_cb  = nullptr;
     s.target_layer_ids.clear();
     s.block_size   = 0;
     s.max_ctx_rows = 0;

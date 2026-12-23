@@ -82,12 +82,14 @@ struct dflash_model final : model {
     int       TOPK_K           = 0;
 
     struct multi_draft_call {
-        int       S = 0;
-        npu_call  call;
-        axera_cmm NOISE_EMB, CTX_RAW, CTX_VALID, CTX_POS, CTX_LOC;
-        axera_cmm NOISE_POS, INDPTR, INDICES, VALID_KV;
-        axera_cmm COS_CTX, SIN_CTX, COS_NOISE, SIN_NOISE;
-        axera_cmm OUT, IDS, TOPK_VALS, TOPK_IDS, HEAD_X;
+        int                  S = 0;
+        npu_call             call;
+        axera_cmm            NOISE_EMB, CTX_RAW, CTX_VALID, CTX_POS, CTX_LOC;
+        axera_cmm            NOISE_POS, INDPTR, INDICES, VALID_KV;
+        axera_cmm            COS_CTX, SIN_CTX, COS_NOISE, SIN_NOISE;
+        axera_cmm            OUT, IDS, TOPK_VALS, TOPK_IDS, HEAD_X;
+        std::vector<int32_t> cached_noise_ids;
+        const void *         cached_tok_embd = nullptr;
     };
     multi_draft_call draft4, draft8;
 
@@ -95,10 +97,12 @@ struct dflash_model final : model {
     axera_cmm PRE_CTX_RAW, PRE_CTX_VALID, PRE_CTX_POS, PRE_CTX_LOC;
     axera_cmm PRE_COS_CTX, PRE_SIN_CTX, PRE_DONE;
 
-    // Cached RoPE frequencies (extracted from the graph's ROPE node).
+    // Cached RoPE frequencies (extracted from the graph's ROPE node) + step table for contiguous block positions.
     bool               rope_ready = false;
     float              freq_scale = 1.0f;
     std::vector<float> inv_freq;
+    std::vector<float> rope_step_cos;  // [16, ROT/2]
+    std::vector<float> rope_step_sin;  // [16, ROT/2]
 
     // Draft KV sequence tracking (ring-buffer wrap when cell >= PAGES * DF_PG).
     int64_t kv_valid_len = 0;
@@ -172,6 +176,7 @@ struct dflash_model final : model {
     std::vector<int32_t>       cached_noise_ids;
     int                        cached_noise_cnt = -1;
     const void *               cached_tok_embd  = nullptr;
+    const ggml_tensor *        cached_tok_embd_t = nullptr;
 
     int64_t &                  s_kv_len(int32_t s) { return s == 0 ? kv_valid_len : slot_of(s).kv_valid_len; }
     int &                      s_pend_n(int32_t s) { return s == 0 ? pending_n : slot_of(s).pending_n; }
@@ -191,6 +196,12 @@ struct dflash_model final : model {
             },
             [this](int32_t seq_id, int32_t pos_from) {
                 this->bridge_seq_rm(seq_id, pos_from);
+            });
+        dflash_bridge_register_draft_dflash2(
+            [this](int32_t n_slots, const int32_t * seq_ids, const int32_t * anchor_ids, const int32_t * anchor_pos,
+                   int32_t block_tokens, int32_t mask_token_id, float * out_lattice, int32_t out_stride) -> bool {
+                return this->bridge_draft_dflash2(n_slots, seq_ids, anchor_ids, anchor_pos,
+                                                  block_tokens, mask_token_id, out_lattice, out_stride);
             });
     }
 
@@ -429,6 +440,20 @@ struct dflash_model final : model {
                       L, H, B, C_PRE, PAGES, PAGES * DF_PG, ctx_win, V_KERN, HD, KV_POOL->size / 1048576.0);
     }
 
+    void build_rope_step_table() {
+        const int half = ROT / 2;
+        rope_step_cos.resize((size_t) 16 * (size_t) half);
+        rope_step_sin.resize((size_t) 16 * (size_t) half);
+        for (int r = 0; r < 16; ++r) {
+            const float dr = (float) r * freq_scale;
+            for (int i = 0; i < half; ++i) {
+                const float th = dr * inv_freq[(size_t) i];
+                rope_step_cos[(size_t) r * half + i] = cosf(th);
+                rope_step_sin[(size_t) r * half + i] = sinf(th);
+            }
+        }
+    }
+
     void ensure_rope(const ggml_cgraph * g, const ggml_tensor * inp_pos, int n_tok) {
         if (rope_ready) {
             return;
@@ -440,6 +465,7 @@ struct dflash_model final : model {
             inv_freq   = rq.inv_freq;
             if ((int) inv_freq.size() >= ROT / 2) {
                 inv_freq.resize((size_t) ROT / 2);
+                build_rope_step_table();
                 rope_ready = true;
                 return;
             }
@@ -450,11 +476,51 @@ struct dflash_model final : model {
         for (int i = 0; i < ROT / 2; ++i) {
             inv_freq[(size_t) i] = powf(10000000.0f, -2.0f * (float) i / (float) ROT);
         }
+        build_rope_step_table();
         rope_ready = true;
     }
 
     void fill_rope_f32_at(const int32_t * pos, int n_valid, int rows, float * c, float * s) const {
         const int half = ROT / 2;
+        bool contig = n_valid >= 2 && n_valid <= 16 && !rope_step_cos.empty();
+        if (contig) {
+            const int32_t p0 = pos[0];
+            for (int r = 1; r < n_valid; ++r) {
+                if (pos[r] != p0 + r) {
+                    contig = false;
+                    break;
+                }
+            }
+        }
+        if (contig) {
+            const float p0 = (float) pos[0] * freq_scale;
+            float c0_buf[128], s0_buf[128];
+            for (int i = 0; i < half; ++i) {
+                const float th = p0 * inv_freq[(size_t) i];
+                const float cv = cosf(th);
+                const float sv = sinf(th);
+                c0_buf[i] = cv;
+                s0_buf[i] = sv;
+                c[i] = cv;
+                s[i] = sv;
+            }
+            for (int r = 1; r < n_valid; ++r) {
+                const float * rc = rope_step_cos.data() + (size_t) r * half;
+                const float * rs = rope_step_sin.data() + (size_t) r * half;
+                float *       dc = c + (size_t) r * half;
+                float *       ds = s + (size_t) r * half;
+                for (int i = 0; i < half; ++i) {
+                    const float c0 = c0_buf[i], s0 = s0_buf[i];
+                    dc[i] = c0 * rc[i] - s0 * rs[i];
+                    ds[i] = s0 * rc[i] + c0 * rs[i];
+                }
+            }
+            for (int r = n_valid; r < rows; ++r) {
+                memcpy(c + (size_t) r * half, c + (size_t) (n_valid - 1) * half, (size_t) half * sizeof(float));
+                memcpy(s + (size_t) r * half, s + (size_t) (n_valid - 1) * half, (size_t) half * sizeof(float));
+            }
+            return;
+        }
         for (int r = 0; r < rows; ++r) {
             const float p = (float) pos[r < n_valid ? r : (n_valid > 0 ? n_valid - 1 : 0)] * freq_scale;
             for (int i = 0; i < half; ++i) {
@@ -467,8 +533,8 @@ struct dflash_model final : model {
 
     void fill_rope_f32(const int32_t * pos, int n_valid, int rows, axera_cmm & cos_b, axera_cmm & sin_b) const {
         fill_rope_f32_at(pos, n_valid, rows, (float *) cos_b->vir, (float *) sin_b->vir);
-        cos_b->flush();
-        sin_b->flush();
+        if (!cos_b->nc) cos_b->flush();
+        if (!sin_b->nc) sin_b->flush();
     }
 
     // Bind K/V banks + hidden_norm_w + dflash.ctx_prefill (shared by both branches).
@@ -643,7 +709,7 @@ struct dflash_model final : model {
             c->flush();
         }
 
-        // Allocate runtime IO buffers for dflash.draft.
+        // Allocate runtime IO buffers for dflash.draft (cached CMM with targeted range flushes for strict ARM64 coherency).
         NOISE_EMB    = axera_cmm_alloc(dk.in_bytes("noise_embedding"));
         CTX_RAW      = axera_cmm_alloc(dk.in_bytes("ctx_raw"));
         CTX_VALID    = axera_cmm_alloc(dk.in_bytes("ctx_valid"));
@@ -1425,6 +1491,477 @@ struct dflash_model final : model {
         }
     }
 
+    static float dot_f32_neon_s(const float * a, const float * b, int n) {
+#if defined(__ARM_NEON)
+        float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+        float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            s0 = vfmaq_f32(s0, vld1q_f32(a + i),      vld1q_f32(b + i));
+            s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4));
+            s2 = vfmaq_f32(s2, vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8));
+            s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+        }
+        float32x4_t s = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+        float acc = vaddvq_f32(s);
+        for (; i < n; ++i) acc += a[i] * b[i];
+        return acc;
+#else
+        float acc = 0.0f;
+        for (int i = 0; i < n; ++i) acc += a[i] * b[i];
+        return acc;
+#endif
+    }
+
+    static void dot4_f32_neon_s(const float * a, const float * b0, const float * b1,
+                                const float * b2, const float * b3, int n, float * out4) {
+#if defined(__ARM_NEON)
+        float32x4_t a00 = vdupq_n_f32(0.0f), a01 = a00, a02 = a00, a03 = a00;
+        float32x4_t a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+        float32x4_t a20 = a00, a21 = a00, a22 = a00, a23 = a00;
+        float32x4_t a30 = a00, a31 = a00, a32 = a00, a33 = a00;
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            const float32x4_t x0 = vld1q_f32(a + i);
+            const float32x4_t x1 = vld1q_f32(a + i + 4);
+            const float32x4_t x2 = vld1q_f32(a + i + 8);
+            const float32x4_t x3 = vld1q_f32(a + i + 12);
+            a00 = vfmaq_f32(a00, x0, vld1q_f32(b0 + i));
+            a01 = vfmaq_f32(a01, x1, vld1q_f32(b0 + i + 4));
+            a02 = vfmaq_f32(a02, x2, vld1q_f32(b0 + i + 8));
+            a03 = vfmaq_f32(a03, x3, vld1q_f32(b0 + i + 12));
+            a10 = vfmaq_f32(a10, x0, vld1q_f32(b1 + i));
+            a11 = vfmaq_f32(a11, x1, vld1q_f32(b1 + i + 4));
+            a12 = vfmaq_f32(a12, x2, vld1q_f32(b1 + i + 8));
+            a13 = vfmaq_f32(a13, x3, vld1q_f32(b1 + i + 12));
+            a20 = vfmaq_f32(a20, x0, vld1q_f32(b2 + i));
+            a21 = vfmaq_f32(a21, x1, vld1q_f32(b2 + i + 4));
+            a22 = vfmaq_f32(a22, x2, vld1q_f32(b2 + i + 8));
+            a23 = vfmaq_f32(a23, x3, vld1q_f32(b2 + i + 12));
+            a30 = vfmaq_f32(a30, x0, vld1q_f32(b3 + i));
+            a31 = vfmaq_f32(a31, x1, vld1q_f32(b3 + i + 4));
+            a32 = vfmaq_f32(a32, x2, vld1q_f32(b3 + i + 8));
+            a33 = vfmaq_f32(a33, x3, vld1q_f32(b3 + i + 12));
+        }
+        float r0 = vaddvq_f32(vaddq_f32(vaddq_f32(a00, a01), vaddq_f32(a02, a03)));
+        float r1 = vaddvq_f32(vaddq_f32(vaddq_f32(a10, a11), vaddq_f32(a12, a13)));
+        float r2 = vaddvq_f32(vaddq_f32(vaddq_f32(a20, a21), vaddq_f32(a22, a23)));
+        float r3 = vaddvq_f32(vaddq_f32(vaddq_f32(a30, a31), vaddq_f32(a32, a33)));
+        for (; i < n; ++i) {
+            const float x = a[i];
+            r0 += x * b0[i];
+            r1 += x * b1[i];
+            r2 += x * b2[i];
+            r3 += x * b3[i];
+        }
+        out4[0] = r0;
+        out4[1] = r1;
+        out4[2] = r2;
+        out4[3] = r3;
+#else
+        out4[0] = dot_f32_neon_s(a, b0, n);
+        out4[1] = dot_f32_neon_s(a, b1, n);
+        out4[2] = dot_f32_neon_s(a, b2, n);
+        out4[3] = dot_f32_neon_s(a, b3, n);
+#endif
+    }
+
+    void project_sel_hidden_batch_m(int M, const float * hx_all, float * grv_all) const {
+        const int R = sel_rank;
+        axera_host_pool().run((R + 3) / 4, [&](int64_t bg) {
+            const int d0 = (int) (bg * 4);
+            const int d1 = std::min(R, d0 + 4);
+            const float * w0 = sel_hidden_f32.data() + (size_t) d0 * H;
+            const float * w1 = (d0 + 1 < d1) ? sel_hidden_f32.data() + (size_t) (d0 + 1) * H : w0;
+            const float * w2 = (d0 + 2 < d1) ? sel_hidden_f32.data() + (size_t) (d0 + 2) * H : w0;
+            const float * w3 = (d0 + 3 < d1) ? sel_hidden_f32.data() + (size_t) (d0 + 3) * H : w0;
+            for (int m = 0; m < M; ++m) {
+                const float * hx = hx_all + (size_t) m * H;
+                float * dst = grv_all + (size_t) m * R + d0;
+                dst[0] = dot_f32_neon_s(w0, hx, H);
+                if (d0 + 1 < d1) dst[1] = dot_f32_neon_s(w1, hx, H);
+                if (d0 + 2 < d1) dst[2] = dot_f32_neon_s(w2, hx, H);
+                if (d0 + 3 < d1) dst[3] = dot_f32_neon_s(w3, hx, H);
+            }
+        });
+    }
+
+    void read_sel_cb_row(const ggml_tensor * cb, int32_t tok, float * dst) const {
+        const void * src = (const char *) cb->data + (size_t) tok * cb->nb[1];
+        if (cb->type == GGML_TYPE_BF16) {
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, dst, sel_rank);
+        } else if (cb->type == GGML_TYPE_F32) {
+            memcpy(dst, src, (size_t) sel_rank * sizeof(float));
+        } else {
+            ggml_get_type_traits(cb->type)->to_float(src, dst, sel_rank);
+        }
+    }
+
+    void embed_token_bf16(const ggml_tensor * tok_embd, const ggml_type_traits * traits, int32_t tok_id,
+                          ggml_bf16_t * dst) {
+        const void * src = (const char *) tok_embd->data + (size_t) tok_id * tok_embd->nb[1];
+        if (tok_embd->type == GGML_TYPE_BF16) {
+            memcpy(dst, src, (size_t) H * sizeof(ggml_bf16_t));
+        } else if (tok_embd->type == GGML_TYPE_F32) {
+            ggml_fp32_to_bf16_row((const float *) src, dst, H);
+        } else {
+            if ((int) scratch_emb_tmp.size() < H) {
+                scratch_emb_tmp.resize((size_t) H);
+            }
+            traits->to_float(src, scratch_emb_tmp.data(), H);
+            ggml_fp32_to_bf16_row(scratch_emb_tmp.data(), dst, H);
+        }
+    }
+
+    // Direct NPU DFlash2 lattice drafting (bypasses llama_process(ctx_dft) + get_tensor completely).
+    bool bridge_draft_dflash2(int32_t n_slots, const int32_t * seq_ids, const int32_t * anchor_ids,
+                              const int32_t * anchor_pos, int32_t block_tokens, int32_t mask_token_id,
+                              float * out_lattice, int32_t out_stride) {
+        constexpr int TOP_K = 16;
+        if (!draft_bound || !cached_tok_embd_t || !sel_prev_t || !sel_next_t || sel_rank <= 0 ||
+            !has_draft_topk || TOPK_K != TOP_K || !rope_ready || block_tokens != B ||
+            out_stride < TOP_K + TOP_K * TOP_K) {
+            return false;
+        }
+        axera_timer tall("dflash: draft (direct)");
+        const ggml_tensor *      tok_embd  = cached_tok_embd_t;
+        const auto *             traits    = ggml_get_type_traits(tok_embd->type);
+        const size_t             row_bytes = (size_t) H * sizeof(ggml_bf16_t);
+        const int                R         = sel_rank;
+        const int                half      = ROT / 2;
+        const int64_t            pps       = slot_pages();
+        const int64_t            max_cells = pps * DF_PG;
+
+        auto run_selector_group = [&](int n_act, int s_off, const ggml_bf16_t * all_hx,
+                                      const float * npu_tv, const int32_t * npu_ti) {
+            const int n_pos_per_slot = B - 1;
+            const int M              = n_act * n_pos_per_slot;
+            scratch_hx_all.resize((size_t) M * (size_t) H);
+            scratch_grv_all.resize((size_t) M * (size_t) R);
+            if (M >= 14) {
+                axera_host_pool().run(M, [&](int64_t gi) {
+                    const int s  = (int) (gi / n_pos_per_slot);
+                    const int r  = (int) (gi % n_pos_per_slot) + 1;
+                    const int gr = s * B + r;
+                    ggml_bf16_to_fp32_row(all_hx + (size_t) gr * (size_t) H,
+                                          scratch_hx_all.data() + (size_t) gi * (size_t) H, H);
+                });
+            } else {
+                for (int gi = 0; gi < M; ++gi) {
+                    const int s  = gi / n_pos_per_slot;
+                    const int r  = (gi % n_pos_per_slot) + 1;
+                    const int gr = s * B + r;
+                    ggml_bf16_to_fp32_row(all_hx + (size_t) gr * (size_t) H,
+                                          scratch_hx_all.data() + (size_t) gi * (size_t) H, H);
+                }
+            }
+            project_sel_hidden_batch_m(M, scratch_hx_all.data(), scratch_grv_all.data());
+            axera_host_pool().run(M, [&](int64_t gi) {
+                const int       s   = (int) (gi / n_pos_per_slot);
+                const int       r   = (int) (gi % n_pos_per_slot) + 1;
+                const int       gr  = s * B + r;
+                float *         dst = out_lattice + (size_t) ((s_off + s) * B + r) * (size_t) out_stride;
+                const float *   ur  = npu_tv + (size_t) gr * TOP_K;
+                const int32_t * cr  = npu_ti + (size_t) gr * TOP_K;
+                const float *   grv = scratch_grv_all.data() + (size_t) gi * (size_t) R;
+
+                thread_local std::vector<float> next_e, cond;
+                next_e.resize((size_t) TOP_K * (size_t) R);
+                cond.resize((size_t) R);
+
+                for (int k = 0; k < TOP_K; ++k) {
+                    dst[k] = (float) cr[k];
+                    read_sel_cb_row(sel_next_t, cr[k], next_e.data() + (size_t) k * (size_t) R);
+                }
+                const bool prev_fixed = (r == 1);
+                const int  n_pred     = prev_fixed ? 1 : TOP_K;
+                for (int p = 0; p < n_pred; ++p) {
+                    const int32_t pid = prev_fixed ? anchor_ids[s_off + s] : npu_ti[(size_t) (gr - 1) * TOP_K + p];
+                    read_sel_cb_row(sel_prev_t, pid, cond.data());
+                    int d = 0;
+#if defined(__ARM_NEON)
+                    for (; d + 4 <= R; d += 4) {
+                        vst1q_f32(cond.data() + d, vmulq_f32(vld1q_f32(cond.data() + d), vld1q_f32(grv + d)));
+                    }
+#endif
+                    for (; d < R; ++d) {
+                        cond[(size_t) d] *= grv[(size_t) d];
+                    }
+                    float * sc_row = dst + TOP_K + (size_t) p * TOP_K;
+                    for (int k = 0; k < TOP_K; k += 4) {
+                        float d4[4];
+                        dot4_f32_neon_s(cond.data(),
+                                        next_e.data() + (size_t) (k + 0) * (size_t) R,
+                                        next_e.data() + (size_t) (k + 1) * (size_t) R,
+                                        next_e.data() + (size_t) (k + 2) * (size_t) R,
+                                        next_e.data() + (size_t) (k + 3) * (size_t) R,
+                                        R, d4);
+                        sc_row[k + 0] = d4[0] + ur[k + 0];
+                        sc_row[k + 1] = d4[1] + ur[k + 1];
+                        sc_row[k + 2] = d4[2] + ur[k + 2];
+                        sc_row[k + 3] = d4[3] + ur[k + 3];
+                    }
+                }
+                if (n_pred == 1) {
+                    for (int p = 1; p < TOP_K; ++p) {
+                        memcpy(dst + TOP_K + (size_t) p * TOP_K, dst + TOP_K, (size_t) TOP_K * sizeof(float));
+                    }
+                }
+            });
+        };
+
+        auto run_multi_direct = [&](multi_draft_call & md, int s_off, int n_active) {
+            const int S = md.S;
+            auto * nemb  = (ggml_bf16_t *) md.NOISE_EMB->vir;
+            auto * craw  = (ggml_bf16_t *) md.CTX_RAW->vir;
+            auto * cval  = (int32_t *) md.CTX_VALID->vir;
+            auto * cloc  = (int32_t *) md.CTX_LOC->vir;
+            auto * ip    = (int32_t *) md.INDPTR->vir;
+            auto * idx   = (int32_t *) md.INDICES->vir;
+            auto * vlen  = (int32_t *) md.VALID_KV->vir;
+            auto * cos_c = (float *) md.COS_CTX->vir;
+            auto * sin_c = (float *) md.SIN_CTX->vir;
+            auto * cos_n = (float *) md.COS_NOISE->vir;
+            auto * sin_n = (float *) md.SIN_NOISE->vir;
+
+            const bool cache_hit = md.cached_tok_embd == tok_embd->data && (int) md.cached_noise_ids.size() == S * B;
+            if (!cache_hit) {
+                memset(nemb, 0, md.NOISE_EMB->size);
+                md.cached_noise_ids.assign((size_t) (S * B), -1);
+                md.cached_tok_embd = tok_embd->data;
+            }
+            int32_t pos_seq[16];
+            int     page_cursor = 0;
+            bool    any_ctx     = false;
+            ip[0]               = 0;
+            for (int s = 0; s < S; ++s) {
+                ggml_bf16_t * nemb_s = nemb + (size_t) (s * B) * H;
+                ggml_bf16_t * craw_s = craw + (size_t) (s * B) * H;
+                int32_t *     cloc_s = cloc + (size_t) (s * B) * 2;
+                if (s >= n_active) {
+                    if (md.cached_noise_ids[(size_t) (s * B)] != -2) {
+                        memset(nemb_s, 0, (size_t) B * row_bytes);
+                        for (int r = 0; r < B; ++r) md.cached_noise_ids[(size_t) (s * B + r)] = -2;
+                        if (cache_hit) md.NOISE_EMB->flush(nemb_s, (size_t) B * row_bytes);
+                    }
+                    cval[s] = 0;
+                    for (int i = 0; i < B; ++i) {
+                        cloc_s[2 * i]     = PAGES - 1;
+                        cloc_s[2 * i + 1] = 0;
+                    }
+                    ip[s + 1] = page_cursor;
+                    vlen[s]   = 0;
+                    continue;
+                }
+                const int32_t seq_id = seq_ids[s_off + s];
+                const int32_t aid    = anchor_ids[s_off + s];
+                const int32_t apos   = anchor_pos[s_off + s];
+                for (int r = 0; r < B; ++r) {
+                    const int32_t tid = (r == 0) ? aid : mask_token_id;
+                    const size_t  ci  = (size_t) (s * B + r);
+                    if (!cache_hit || md.cached_noise_ids[ci] != tid) {
+                        embed_token_bf16(tok_embd, traits, tid, nemb_s + (size_t) r * H);
+                        md.cached_noise_ids[ci] = tid;
+                        if (cache_hit) {
+                            md.NOISE_EMB->flush(nemb_s + (size_t) r * H, row_bytes);
+                        }
+                    }
+                    pos_seq[r] = apos + r;
+                }
+                auto & pn   = s_pend_n(seq_id);
+                auto & pcmm = s_pend_cmm(seq_id);
+                auto & praw = s_pend_raw(seq_id);
+                auto & ppos = s_pend_pos(seq_id);
+                auto & ploc = s_pend_loc(seq_id);
+                auto & kvl  = s_kv_len(seq_id);
+                cval[s]     = pn;
+                if (pn > 0) {
+                    any_ctx = true;
+                    if (pcmm) {
+                        CTX_RAW->invalidate(CTX_RAW->vir, (size_t) pn * row_bytes);
+                        memcpy(craw_s, CTX_RAW->vir, (size_t) pn * row_bytes);
+                    } else {
+                        memcpy(craw_s, praw.data(), (size_t) pn * row_bytes);
+                    }
+                    for (int i = 0; i < B; ++i) {
+                        cloc_s[2 * i]     = i < pn ? ploc[(size_t) (2 * i)] : (PAGES - 1);
+                        cloc_s[2 * i + 1] = i < pn ? ploc[(size_t) (2 * i + 1)] : 0;
+                    }
+                    fill_rope_f32_at(ppos.data(), pn, B, cos_c + (size_t) (s * B) * half,
+                                     sin_c + (size_t) (s * B) * half);
+                } else {
+                    for (int i = 0; i < B; ++i) {
+                        cloc_s[2 * i]     = PAGES - 1;
+                        cloc_s[2 * i + 1] = 0;
+                    }
+                }
+                fill_rope_f32_at(pos_seq, B, B, cos_n + (size_t) (s * B) * half, sin_n + (size_t) (s * B) * half);
+
+                int64_t abs_len = std::max<int64_t>(0, std::min<int64_t>(kvl, (int64_t) apos));
+                kvl = abs_len;
+                int64_t hist_pages = 0, hist_len = 0;
+                const int64_t pbase = slot_pbase(seq_id);
+                if (abs_len <= max_cells) {
+                    hist_len   = abs_len;
+                    hist_pages = (hist_len + DF_PG - 1) / DF_PG;
+                    for (int i = 0; i < hist_pages; ++i) idx[page_cursor++] = (int32_t) (pbase + i);
+                } else {
+                    const int64_t total_pages = (abs_len + DF_PG - 1) / DF_PG;
+                    const int64_t rem         = ((abs_len - 1) % DF_PG) + 1;
+                    const int64_t oldest_pg   = (total_pages - pps) % pps;
+                    hist_pages                = pps;
+                    hist_len                  = (pps - 1) * DF_PG + rem;
+                    for (int i = 0; i < pps; ++i) idx[page_cursor++] = (int32_t) (pbase + (oldest_pg + i) % pps);
+                }
+                ip[s + 1] = page_cursor;
+                vlen[s]   = (int32_t) hist_len;
+                pn        = 0;
+                pcmm      = false;
+            }
+            if (!cache_hit) {
+                md.NOISE_EMB->flush();
+            }
+            if (any_ctx) {
+                md.CTX_RAW->flush(md.CTX_RAW->vir, (size_t) (n_active * B) * row_bytes);
+                md.COS_CTX->flush(md.COS_CTX->vir, (size_t) (n_active * B) * half * sizeof(float));
+                md.SIN_CTX->flush(md.SIN_CTX->vir, (size_t) (n_active * B) * half * sizeof(float));
+            }
+            md.CTX_VALID->flush();
+            md.CTX_LOC->flush();
+            md.INDPTR->flush();
+            if (page_cursor > 0) {
+                md.INDICES->flush(md.INDICES->vir, std::min<size_t>(md.INDICES->size, std::max<size_t>(64, (size_t) page_cursor * sizeof(int32_t))));
+            }
+            md.VALID_KV->flush();
+            md.COS_NOISE->flush(md.COS_NOISE->vir, (size_t) (n_active * B) * half * sizeof(float));
+            md.SIN_NOISE->flush(md.SIN_NOISE->vir, (size_t) (n_active * B) * half * sizeof(float));
+            {
+                const char * tag = S == 8 ? "dflash: npu draft 8x8" : "dflash: npu draft 4x8";
+                axera_timer tn(tag);
+                md.call.k->run(md.call.in, md.call.out, tag);
+            }
+            const char * sel_tag = S == 8 ? "dflash2: fast selector 8x8 (cpu)" : "dflash2: fast selector 4x8 (cpu)";
+            axera_timer tsel(sel_tag);
+            const int active_rows = n_active * B;
+            md.HEAD_X->invalidate(md.HEAD_X->vir, (size_t) active_rows * row_bytes);
+            md.TOPK_VALS->invalidate(md.TOPK_VALS->vir, (size_t) active_rows * TOP_K * sizeof(float));
+            md.TOPK_IDS->invalidate(md.TOPK_IDS->vir, (size_t) active_rows * TOP_K * sizeof(int32_t));
+            run_selector_group(n_active, s_off, (const ggml_bf16_t *) md.HEAD_X->vir,
+                               (const float *) md.TOPK_VALS->vir, (const int32_t *) md.TOPK_IDS->vir);
+        };
+
+        int si = 0;
+        while (si < n_slots) {
+            const int rem = n_slots - si;
+            if (draft8.S == 8 && rem >= 5) {
+                const int take = std::min(rem, 8);
+                run_multi_direct(draft8, si, take);
+                si += take;
+            } else if (draft4.S == 4 && rem >= 2) {
+                const int take = std::min(rem, 4);
+                run_multi_direct(draft4, si, take);
+                si += take;
+            } else {
+                const int32_t seq_id = seq_ids[si];
+                const int32_t aid    = anchor_ids[si];
+                const int32_t apos   = anchor_pos[si];
+                const bool cache_hit = cached_tok_embd == tok_embd->data && cached_noise_cnt == B &&
+                                       (int) cached_noise_ids.size() == B;
+                if (!cache_hit) {
+                    memset(NOISE_EMB->vir, 0, NOISE_EMB->size);
+                    cached_noise_ids.assign((size_t) B, -1);
+                    cached_noise_cnt = B;
+                    cached_tok_embd  = tok_embd->data;
+                }
+                int dirty_lo = B, dirty_hi = -1;
+                int32_t pos_seq[16];
+                for (int r = 0; r < B; ++r) {
+                    const int32_t tid = (r == 0) ? aid : mask_token_id;
+                    pos_seq[r] = apos + r;
+                    if (!cache_hit || cached_noise_ids[(size_t) r] != tid) {
+                        embed_token_bf16(tok_embd, traits, tid, (ggml_bf16_t *) NOISE_EMB->vir + (size_t) r * H);
+                        cached_noise_ids[(size_t) r] = tid;
+                        if (r < dirty_lo) dirty_lo = r;
+                        if (r > dirty_hi) dirty_hi = r;
+                    }
+                }
+                if (!cache_hit) {
+                    NOISE_EMB->flush();
+                } else if (dirty_hi >= dirty_lo) {
+                    NOISE_EMB->flush((char *) NOISE_EMB->vir + (size_t) dirty_lo * row_bytes,
+                                     (size_t) (dirty_hi - dirty_lo + 1) * row_bytes);
+                }
+                auto & pn   = s_pend_n(seq_id);
+                auto & pcmm = s_pend_cmm(seq_id);
+                auto & praw = s_pend_raw(seq_id);
+                auto & ppos = s_pend_pos(seq_id);
+                auto & ploc = s_pend_loc(seq_id);
+                *(int32_t *) CTX_VALID->vir = pn;
+                auto * cloc = (int32_t *) CTX_LOC->vir;
+                if (pn > 0) {
+                    if (!pcmm) {
+                        if (pn < B) {
+                            memset((char *) CTX_RAW->vir + (size_t) pn * row_bytes, 0, (size_t) (B - pn) * row_bytes);
+                        }
+                        memcpy(CTX_RAW->vir, praw.data(), (size_t) pn * row_bytes);
+                        CTX_RAW->flush();
+                    }
+                    for (int i = 0; i < B; ++i) {
+                        const int ii    = i < pn ? i : (pn - 1);
+                        cloc[2 * i]     = ploc[(size_t) (2 * ii)];
+                        cloc[2 * i + 1] = ploc[(size_t) (2 * ii + 1)];
+                    }
+                    fill_rope_f32(ppos.data(), pn, B, COS_CTX, SIN_CTX);
+                } else {
+                    memset(cloc, 0, CTX_LOC->size);
+                }
+                CTX_VALID->flush();
+                CTX_LOC->flush();
+                fill_rope_f32(pos_seq, B, B, COS_NOISE, SIN_NOISE);
+
+                const int64_t pbase   = slot_pbase(seq_id);
+                auto &        kvl     = s_kv_len(seq_id);
+                int64_t       abs_len = std::max<int64_t>(0, std::min<int64_t>(kvl, (int64_t) apos));
+                kvl = abs_len;
+                int64_t hist_pages = 0, hist_len = 0;
+                auto *  idx_ptr = (int32_t *) INDICES->vir;
+                if (abs_len <= max_cells) {
+                    hist_len   = abs_len;
+                    hist_pages = (hist_len + DF_PG - 1) / DF_PG;
+                    for (int i = 0; i < hist_pages; ++i) idx_ptr[i] = (int32_t) (pbase + i);
+                } else {
+                    const int64_t total_pages = (abs_len + DF_PG - 1) / DF_PG;
+                    const int64_t rem_p       = ((abs_len - 1) % DF_PG) + 1;
+                    const int64_t oldest_pg   = (total_pages - pps) % pps;
+                    hist_pages                = pps;
+                    hist_len                  = (pps - 1) * DF_PG + rem_p;
+                    for (int i = 0; i < pps; ++i) idx_ptr[i] = (int32_t) (pbase + (oldest_pg + i) % pps);
+                }
+                ((int32_t *) INDPTR->vir)[0] = 0;
+                ((int32_t *) INDPTR->vir)[1] = (int32_t) hist_pages;
+                *(int32_t *) VALID_KV->vir   = (int32_t) hist_len;
+                INDICES->flush(INDICES->vir, std::min<size_t>(INDICES->size, std::max<size_t>(64, (size_t) hist_pages * sizeof(int32_t))));
+                INDPTR->flush();
+                VALID_KV->flush();
+                {
+                    axera_timer tn("dflash: npu draft");
+                    draft_call.k->run(draft_call.in, draft_call.out, "dflash draft");
+                }
+                pn   = 0;
+                pcmm = false;
+
+                axera_timer tsel("dflash2: fast selector (cpu)");
+                HEAD_X->invalidate((char *) HEAD_X->vir + row_bytes, (size_t) (B - 1) * row_bytes);
+                DRAFT_TOPK_VALS->invalidate(DRAFT_TOPK_VALS->vir, (size_t) B * TOP_K * sizeof(float));
+                DRAFT_TOPK_IDS->invalidate(DRAFT_TOPK_IDS->vir, (size_t) B * TOP_K * sizeof(int32_t));
+                run_selector_group(1, si, (const ggml_bf16_t *) HEAD_X->vir,
+                                   (const float *) DRAFT_TOPK_VALS->vir, (const int32_t *) DRAFT_TOPK_IDS->vir);
+                ++si;
+            }
+        }
+        return true;
+    }
+
     // Branch 2: Non-causal Block Diffusion Draft graph ("inp_noise_embd").
     ggml_status compute_draft(ggml_cgraph * g, const std::map<std::string, ggml_tensor *> & t,
                               ggml_tensor * inp_noise) {
@@ -1460,6 +1997,7 @@ struct dflash_model final : model {
 
         const ggml_tensor * tok_embd = get_rows->src[0];
         GGML_ASSERT(tok_embd && tok_embd->ne[0] == H);
+        cached_tok_embd_t = tok_embd;
         scratch_ids.assign((const int32_t *) inp_tokens->data, (const int32_t *) inp_tokens->data + n_tok);
         scratch_pos.assign((const int32_t *) inp_pos->data, (const int32_t *) inp_pos->data + n_tok);
         const int32_t * ids       = scratch_ids.data();
@@ -1648,8 +2186,8 @@ struct dflash_model final : model {
                 pn        = 0;
                 pcmm      = false;
             }
-            for (axera_cmm * b : { &md.NOISE_EMB, &md.CTX_RAW, &md.CTX_VALID, &md.CTX_LOC, &md.INDPTR,
-                                   &md.INDICES, &md.VALID_KV, &md.COS_CTX, &md.SIN_CTX, &md.COS_NOISE, &md.SIN_NOISE }) {
+            for (axera_cmm * b : { &md.NOISE_EMB, &md.CTX_RAW, &md.CTX_VALID, &md.CTX_LOC, &md.INDPTR, &md.INDICES,
+                                   &md.VALID_KV, &md.COS_CTX, &md.SIN_CTX, &md.COS_NOISE, &md.SIN_NOISE }) {
                 (*b)->flush();
             }
             {

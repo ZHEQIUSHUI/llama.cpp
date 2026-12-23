@@ -106,6 +106,17 @@ typedef struct ggml_axera_dflash {
     // Per-slot remaining prompt tokens after the current sub-batch (for exact tail-only tap routing).
     void (*set_slot_rem_after)(int32_t seq_id, int32_t rem_after);
     void (*clear_slot_rem_after)(void);
+    // Direct NPU DFlash2 lattice drafting (bypasses llama_process(ctx_dft) graph/KV/sched/get_tensor overhead).
+    // Writes [n_slots * block_tokens, out_stride] FP32 rows (row r in [1..block_tokens-1] has [top_k cand_ids, top_k*top_k scores]).
+    // Returns 1 on success, 0 to fall back to llama_process(ctx_dft).
+    int  (*draft_dflash2)(int32_t n_slots,
+                          const int32_t * seq_ids,
+                          const int32_t * anchor_ids,
+                          const int32_t * anchor_pos,
+                          int32_t block_tokens,
+                          int32_t mask_token_id,
+                          float * out_lattice,
+                          int32_t out_stride);
 } ggml_axera_dflash;
 
 // Native in-process DSpark 3L MTP + AVX2 Markov + P0 N-Gram drafter (DeepSeek-V4.1-Flash),

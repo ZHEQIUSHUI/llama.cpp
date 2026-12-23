@@ -1032,21 +1032,22 @@ struct server_slot {
             return;
         }
         static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
-        if (dflash_adaptive && window_mode && spec_dflash && !spec_gate_locked && n_draft > 0 && n_active_gen == 1) {
+        if (dflash_adaptive && window_mode && spec_dflash && !spec_gate_locked && n_draft > 0) {
             // Block-size-invariant tau (= 1 + accepted_per_round) gate: works identically for T=8 and T=16.
-            // Break-even vs Plain T=1 is tau ~ 3.0-3.2; default 2.65 cleanly disables low-acceptance
-            // open-ended chat (~2.0) while leaving doc/code/math (>=3.6) untouched.
+            // On Qwen3.6-35B-A3B: Plain T=1 is ~12.6 ms/tok, DFlash2 verify+draft is ~29.5 ms/rd -> break-even tau ~ 2.34.
+            // Default 2.35 cleanly disables low-acceptance creative/essay tasks (~1.3-2.0) in 6 rounds while keeping
+            // code/math/table/translate (>= 3.6) completely untouched.
             static const bool dflash_ctx_adaptive = getenv("LLAMA_DFLASH_CTX_ADAPTIVE") == nullptr ||
                 atoi(getenv("LLAMA_DFLASH_CTX_ADAPTIVE")) != 0;
-            float default_close_tau = 1.95f;
+            float default_close_tau = 2.05f;
             if (dflash_ctx_adaptive) {
                 const int n_ctx_cur = prompt.n_tokens();
                 if (n_ctx_cur >= 98304) {
                     default_close_tau = 1.30f;
                 } else if (n_ctx_cur >= 49152) {
-                    default_close_tau = 1.45f;
+                    default_close_tau = 1.50f;
                 } else if (n_ctx_cur >= 16384) {
-                    default_close_tau = 1.60f;
+                    default_close_tau = 1.75f;
                 }
             }
             const float close_tau = getenv("LLAMA_DFLASH_CLOSE_TAU")
@@ -1069,7 +1070,7 @@ struct server_slot {
             spec_window_pos = (spec_window_pos + 1) % spec_window_cap;
             spec_window_rounds++;
 
-            if (spec_window_rounds >= min_rounds && spec_window_n > 0) {
+            if (n_active_gen == 1 && spec_window_rounds >= min_rounds && spec_window_n > 0) {
                 const float win_tau = 1.0f + (float) spec_window_total_acc / (float) spec_window_n;
                 const float all_tau = 1.0f + (float) spec_window_all_acc   / (float) spec_window_rounds;
                 if (win_tau < close_tau && all_tau < close_tau + 0.10f) {
@@ -6422,6 +6423,46 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+
+        // Multi-slot group adaptive DFlash2 gate: when >= 2 generating DFlash slots are active and
+        // EVERY remaining active DFlash slot has low acceptance (below batch_decode break-even),
+        // switch the group off together so they run lockstep in fast decode.batch without splitting batches.
+        {
+            static const bool df_grp_adapt = getenv("LLAMA_DFLASH_GROUP_ADAPTIVE") == nullptr ||
+                atoi(getenv("LLAMA_DFLASH_GROUP_ADAPTIVE")) != 0;
+            const int min_rounds = getenv("LLAMA_DFLASH_GROUP_WINDOW_MIN")
+                ? std::max(4, atoi(getenv("LLAMA_DFLASH_GROUP_WINDOW_MIN"))) : 6;
+            if (df_grp_adapt && spec && slots.size() > 1) {
+                std::vector<server_slot *> active_df;
+                bool all_ready = true;
+                double sum_win_tau = 0.0;
+                for (auto & sl : slots) {
+                    if (sl.state == SLOT_STATE_GENERATING && sl.spec_dflash && !sl.spec_gate_locked) {
+                        active_df.push_back(&sl);
+                        if (sl.spec_window_rounds < min_rounds || sl.spec_window_n <= 0) {
+                            all_ready = false;
+                        } else {
+                            sum_win_tau += 1.0 + (double) sl.spec_window_total_acc / (double) sl.spec_window_n;
+                        }
+                    }
+                }
+                if (active_df.size() >= 2 && all_ready) {
+                    const double mean_tau = sum_win_tau / (double) active_df.size();
+                    const double def_thr  = active_df.size() <= 2 ? 2.10 : 2.50;
+                    const double grp_thr  = getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")
+                        ? atof(getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")) : def_thr;
+                    if (mean_tau < grp_thr) {
+                        for (auto * sl : active_df) {
+                            sl->spec_gate_on     = false;
+                            sl->spec_gate_locked = true;
+                            sl->spec_draft.clear();
+                            SLT_INF(*sl, "adaptive DFlash group off (n=%zu, mean_win_tau=%.2f < %.2f)\n",
+                                    active_df.size(), mean_tau, grp_thr);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

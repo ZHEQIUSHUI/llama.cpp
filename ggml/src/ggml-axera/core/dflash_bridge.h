@@ -34,9 +34,27 @@ using dflash_project_chunk_fn = std::function<bool(const dflash_tap_cmm &  chunk
 
 using dflash_seq_rm_fn = std::function<void(int32_t seq_id, int32_t pos_from)>;
 
+using dflash_draft_dflash2_fn = std::function<bool(int32_t         n_slots,
+                                                   const int32_t * seq_ids,
+                                                   const int32_t * anchor_ids,
+                                                   const int32_t * anchor_pos,
+                                                   int32_t         block_tokens,
+                                                   int32_t         mask_token_id,
+                                                   float *         out_lattice,
+                                                   int32_t         out_stride)>;
+
 void dflash_bridge_register_draft(dflash_commit_fn        commit_cb,
                                   dflash_project_chunk_fn project_chunk_cb,
                                   dflash_seq_rm_fn        seq_rm_cb);
+void dflash_bridge_register_draft_dflash2(dflash_draft_dflash2_fn draft_dflash2_cb);
+bool dflash_bridge_draft_dflash2(int32_t         n_slots,
+                                 const int32_t * seq_ids,
+                                 const int32_t * anchor_ids,
+                                 const int32_t * anchor_pos,
+                                 int32_t         block_tokens,
+                                 int32_t         mask_token_id,
+                                 float *         out_lattice,
+                                 int32_t         out_stride);
 void dflash_bridge_unregister_draft();
 bool dflash_bridge_draft_registered();
 

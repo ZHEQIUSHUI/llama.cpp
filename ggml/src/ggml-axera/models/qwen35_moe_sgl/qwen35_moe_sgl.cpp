@@ -234,6 +234,17 @@ class qwen35_moe_sgl final : public model, public seq_model {
         call              c;
         axera_cmm         X, OUT, PIDS, SLOTS, NPREV, INDPTR, VLEN, LOC, BLK, VTOK;
         const axera_cmm * out            = nullptr;
+        // Pre-resolved input indices (eliminates 40 string map lookups per verify round).
+        int               in_d[4][3]     = {};
+        int               in_p[4][3]     = {};
+        int               in_s[4][3]     = {};
+        int               in_taps[4]     = { -1, -1, -1, -1 };
+        size_t            b_d[4][3]      = {};
+        size_t            b_p[4][3]      = {};
+        size_t            b_s[4][3]      = {};
+        size_t            b_taps[4]      = {};
+        int               in_kv_1blk     = -1;
+        size_t            b_kv_1blk      = 0;
     };
     ver_group_t                      ver1, ver2, ver4, ver1_16;
     call                             app16;  // role gdn.apply.t16: advance recurrent state by accepted T=16 deltas
@@ -371,7 +382,8 @@ class qwen35_moe_sgl final : public model, public seq_model {
         }
         return axera_io(c.get(), (char *) c->vir + (size_t) idx * (z / n), bytes);
     }
-    // the paged KV of attention layer j: entry j of the shared pool b3_kv, or its own pool (inputs b3_kv<j>)
+    // the paged KV of attention layer j: entry j of the shared pool b3_kv, or a contiguous view into KV_ALL (inputs b3_kv<j>)
+    axera_cmm              KV_ALL;
     std::vector<axera_cmm> KVL;
     int                    kv_pages        = 0;
     int                    kv_pool_pages   = 0;
@@ -870,6 +882,7 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
     kv_page_b            = page_kv;
     kv_split             = split;
     KVL.clear();
+    KV_ALL.reset();
     if (split) {
         kv_pages = llm_kv_pages(NP, PG);
         // Unified multi-slot KV allocates cells at 1-token granularity, so up to (n_seq_max - 1) extra
@@ -878,13 +891,15 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
         kv_pool_pages   = std::min(NP, kv_pages + slack);
         kv_alloc_pages  = kv_pool_pages < NP ? kv_pool_pages + 1 : kv_pool_pages;
         kv_scratch_page = kv_alloc_pages - 1;
+        const size_t layer_kv_b = (size_t) kv_alloc_pages * page_kv;
+        KV_ALL = axera_cmm_alloc((size_t) NB * layer_kv_b);
+        memset(KV_ALL->vir, 0, KV_ALL->size);
+        KV_ALL->flush();
         for (int j = 0; j < NB; ++j) {
             GGML_ASSERT(logical("b3_kv" + std::to_string(j)) == (size_t) NP * page_kv);
-            KVL.push_back(axera_cmm_alloc((size_t) kv_alloc_pages * page_kv));
-            memset(KVL[j]->vir, 0, KVL[j]->size);
-            KVL[j]->flush();
+            KVL.push_back(axera_cmm_view(KV_ALL.get(), (size_t) j * layer_kv_b, layer_kv_b));
         }
-        GGML_LOG_INFO("axera qwen35_moe_sgl: KV pools of %d (+%d pool/scratch) of the kernels' %d pages (%lld cells), %.2f GiB\n",
+        GGML_LOG_INFO("axera qwen35_moe_sgl: KV pools of %d (+%d pool/scratch) of the kernels' %d pages (%lld cells), %.2f GiB (contiguous)\n",
                       kv_pages, kv_alloc_pages - kv_pages, NP,
                       (long long) kv_pages * PG, NB * (double) kv_alloc_pages * page_kv / 1073741824.0);
     }
@@ -1586,6 +1601,35 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
                 const axera_cmm * b = d.name == "x" ? &vg.X : &vg.OUT;
                 vg.c.out.push_back(axera_io(*b, d.bytes));
                 vg.out = b;
+            }
+            static const char * DN_INIT[4][3] = {
+                { "du0", "dk0", "dg0" }, { "du1", "dk1", "dg1" },
+                { "du2", "dk2", "dg2" }, { "du3", "dk3", "dg3" },
+            };
+            static const char * PN_INIT[4][3] = {
+                { "pu0", "pk0", "pg0" }, { "pu1", "pk1", "pg1" },
+                { "pu2", "pk2", "pg2" }, { "pu3", "pk3", "pg3" },
+            };
+            static const char * SN_INIT[4][3] = {
+                { "cqsnap0", "cksnap0", "cvsnap0" }, { "cqsnap1", "cksnap1", "cvsnap1" },
+                { "cqsnap2", "cksnap2", "cvsnap2" }, { "cqsnap3", "cksnap3", "cvsnap3" },
+            };
+            static const char * TN_INIT[4] = { "dflash_taps0", "dflash_taps1", "dflash_taps2", "dflash_taps3" };
+            for (int s = 0; s < S; ++s) {
+                for (int k = 0; k < 3; ++k) {
+                    vg.in_d[s][k] = vk.input(DN_INIT[s][k]);
+                    vg.in_p[s][k] = vk.input(PN_INIT[s][k]);
+                    vg.in_s[s][k] = vk.input(SN_INIT[s][k]);
+                    vg.b_d[s][k]  = vk.in_bytes(DN_INIT[s][k]);
+                    vg.b_p[s][k]  = vk.in_bytes(PN_INIT[s][k]);
+                    vg.b_s[s][k]  = vk.in_bytes(SN_INIT[s][k]);
+                }
+                vg.in_taps[s] = vk.find_input(TN_INIT[s]);
+                vg.b_taps[s]  = vg.in_taps[s] >= 0 ? vk.in_bytes(TN_INIT[s]) : 0;
+            }
+            if (vg.is_1blk) {
+                vg.in_kv_1blk = vk.input("paged_kv_cache");
+                vg.b_kv_1blk  = vk.in_bytes("paged_kv_cache");
             }
             GGML_LOG_INFO("axera qwen35_moe_sgl: fused %dx%d multi-slot DFlash verify enabled%s%s%s%s\n",
                           S, vg.slot_rows,
@@ -4565,20 +4609,6 @@ void qwen35_moe_sgl::slot_run_verify_group(ver_group_t & vg, int n_active, const
                                            const float * const * xfs, size_t xf_nb1, const int32_t * const * toks,
                                            const int32_t * const * p4s, float * const * h_outs,
                                            bool write_h, ggml_bf16_t * bf16_dst) {
-    static const char * DN[4][3] = {
-        { "du0", "dk0", "dg0" }, { "du1", "dk1", "dg1" },
-        { "du2", "dk2", "dg2" }, { "du3", "dk3", "dg3" },
-    };
-    static const char * PN[4][3] = {
-        { "pu0", "pk0", "pg0" }, { "pu1", "pk1", "pg1" },
-        { "pu2", "pk2", "pg2" }, { "pu3", "pk3", "pg3" },
-    };
-    static const char * SN[4][3] = {
-        { "cqsnap0", "cksnap0", "cvsnap0" }, { "cqsnap1", "cksnap1", "cvsnap1" },
-        { "cqsnap2", "cksnap2", "cvsnap2" }, { "cqsnap3", "cksnap3", "cvsnap3" },
-    };
-    static const char * TN[4] = { "dflash_taps0", "dflash_taps1", "dflash_taps2", "dflash_taps3" };
-
     const int  S     = vg.S;
     const int  rows  = vg.slot_rows > 0 ? vg.slot_rows : ver_rows;
     const bool use16 = (rows == 16);
@@ -4668,12 +4698,12 @@ void qwen35_moe_sgl::slot_run_verify_group(ver_group_t & vg, int n_active, const
         auto * sn     = use16 ? sv.snap16           : sv.snap;
         auto & vt     = use16 ? sv.vtaps16          : sv.vtaps;
         for (int k = 0; k < 3; ++k) {
-            vg.c.in[vg.c.k->input(DN[s][k])] = axera_io(d_new[k], vg.c.k->in_bytes(DN[s][k]));
-            vg.c.in[vg.c.k->input(PN[s][k])] = axera_io(d_prev[k], vg.c.k->in_bytes(PN[s][k]));
-            vg.c.in[vg.c.k->input(SN[s][k])] = axera_io(sn[k], vg.c.k->in_bytes(SN[s][k]));
+            vg.c.in[vg.in_d[s][k]] = axera_io(d_new[k], vg.b_d[s][k]);
+            vg.c.in[vg.in_p[s][k]] = axera_io(d_prev[k], vg.b_p[s][k]);
+            vg.c.in[vg.in_s[s][k]] = axera_io(sn[k], vg.b_s[s][k]);
         }
-        if (ver_has_taps && vt) {
-            vg.c.in[vg.c.k->input(TN[s])] = axera_io(vt, vg.c.k->in_bytes(TN[s]));
+        if (ver_has_taps && vt && vg.in_taps[s] >= 0) {
+            vg.c.in[vg.in_taps[s]] = axera_io(vt, vg.b_taps[s]);
         }
     }
     if (n_active < S) {
@@ -4701,18 +4731,14 @@ void qwen35_moe_sgl::slot_run_verify_group(ver_group_t & vg, int n_active, const
                 loc[2 * gr + 1] = gr % PG;
             }
             for (int k = 0; k < 3; ++k) {
-                vg.c.in[vg.c.k->input(DN[s][k])] = axera_io(psv.delta[0][k], vg.c.k->in_bytes(DN[s][k]));
-                vg.c.in[vg.c.k->input(PN[s][k])] = axera_io(psv.delta[0][k], vg.c.k->in_bytes(PN[s][k]));
-                vg.c.in[vg.c.k->input(SN[s][k])] = axera_io(psv.snap[k], vg.c.k->in_bytes(SN[s][k]));
+                vg.c.in[vg.in_d[s][k]] = axera_io(psv.delta[0][k], vg.b_d[s][k]);
+                vg.c.in[vg.in_p[s][k]] = axera_io(psv.delta[0][k], vg.b_p[s][k]);
+                vg.c.in[vg.in_s[s][k]] = axera_io(psv.snap[k], vg.b_s[s][k]);
             }
-            if (ver_has_taps && psv.vtaps) {
-                vg.c.in[vg.c.k->input(TN[s])] = axera_io(psv.vtaps, vg.c.k->in_bytes(TN[s]));
+            if (ver_has_taps && psv.vtaps && vg.in_taps[s] >= 0) {
+                vg.c.in[vg.in_taps[s]] = axera_io(psv.vtaps, vg.b_taps[s]);
             }
         }
-    }
-    const int max_vidx = (int) (BINDICES->size / sizeof(int32_t));
-    if (page_cursor < max_vidx) {
-        memset(idx + page_cursor, 0, (size_t) (max_vidx - page_cursor) * sizeof(int32_t));
     }
     if (vg.has_vtok) {
         *(int32_t *) vg.VTOK->vir = n_active * rows;
@@ -4722,8 +4748,12 @@ void qwen35_moe_sgl::slot_run_verify_group(ver_group_t & vg, int n_active, const
     int embed_slot      = -1;
     prepare_ver_tap_slots(tap_slots_total, embed_slot);
 
-    for (const axera_cmm * b : { &vg.X, &vg.PIDS, &vg.SLOTS, &vg.NPREV, &vg.INDPTR, &BINDICES, &vg.VLEN, &vg.LOC }) {
+    vg.X->flush(vg.X->vir, (size_t) tot * H * sizeof(ggml_bf16_t));
+    for (const axera_cmm * b : { &vg.PIDS, &vg.SLOTS, &vg.NPREV, &vg.INDPTR, &vg.VLEN, &vg.LOC }) {
         (*b)->flush();
+    }
+    if (page_cursor > 0) {
+        BINDICES->flush(BINDICES->vir, std::min<size_t>(BINDICES->size, std::max<size_t>(64, (size_t) page_cursor * sizeof(int32_t))));
     }
     {
         const char * lbl = S == 4 ? "layers (slot verify 4x8)" :
@@ -4731,8 +4761,8 @@ void qwen35_moe_sgl::slot_run_verify_group(ver_group_t & vg, int n_active, const
                            use16  ? "layers (slot verify 1x16)" : "layers (slot verify 1x8)";
         axera_timer  tv(lbl);
         if (vg.is_1blk) {
-            const int    kv_in = vg.c.k->input("paged_kv_cache");
-            const size_t kv_b  = vg.c.k->in_bytes("paged_kv_cache");
+            const int    kv_in = vg.in_kv_1blk;
+            const size_t kv_b  = vg.b_kv_1blk;
             for (int bi = 0; bi < NB; ++bi) {
                 *(int32_t *) vg.BLK->vir = bi;
                 vg.BLK->flush();
