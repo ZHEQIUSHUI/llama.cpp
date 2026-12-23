@@ -2492,6 +2492,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t  dp_t6          = 0;
     uint32_t n_ubatch_last  = 0;
 
+    // Check whether output_reorder() will perform any swaps on this logical batch.
+    bool no_output_swaps = true;
+    {
+        const auto & init_out_ids = balloc->get_out_ids();
+        for (size_t i = 1; i < init_out_ids.size(); ++i) {
+            if (init_out_ids[i] < init_out_ids[i - 1]) {
+                no_output_swaps = false;
+                break;
+            }
+        }
+    }
+
+    const ggml_axera_argmax * ax_am = []() -> const ggml_axera_argmax * {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+        return reg ? (const ggml_axera_argmax *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_argmax") : nullptr;
+    }();
+    struct ax_argmax_ubatch_guard {
+        const ggml_axera_argmax * api;
+        ~ax_argmax_ubatch_guard() {
+            if (api && api->set_ubatch_mode) {
+                api->set_ubatch_mode(1, 1);
+            }
+        }
+    } ax_am_guard{ ax_am };
+
     do {
         const auto & ubatch = mctx->get_ubatch();
         n_ubatch_last = ubatch.n_tokens;
@@ -2510,6 +2535,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
+        }
+
+        const bool single_ubatch_sorted =
+            no_output_swaps && n_outputs_prev == 0 && n_outputs == n_outputs_all &&
+            ubatch.n_tokens == (uint32_t) n_tokens_all;
+        const bool direct_alias_ok = single_ubatch_sorted && ubatch.n_tokens == (uint32_t) n_outputs;
+        if (ax_am && ax_am->set_ubatch_mode) {
+            ax_am->set_ubatch_mode(single_ubatch_sorted ? 1 : 0, direct_alias_ok ? 1 : 0);
         }
 
         ggml_status status;
@@ -2583,10 +2616,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_res));
                 auto fn = (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_visible_output");
-                // Alias the graph's output row(s) only when this ubatch is the whole logical batch. With -ub smaller
-                // than -b the first ubatch aliased its own (small) tensor and the following ubatches copied at
-                // n_outputs_prev*n_vocab past it: a heap overwrite (llama-perplexity -ub 4 segfaulted).
-                if (fn && fn() && n_outputs_prev == 0 && n_outputs_all == n_outputs && ubatch.n_tokens == n_outputs &&
+                // Alias the graph's output row(s) only when this ubatch is the whole logical batch and requires no
+                // output_reorder() swaps. With -ub smaller than -b or multi-ubatch splits, the first ubatch would
+                // alias its own (small) tensor and following ubatches would overwrite past it or swap uninvalidated CMM.
+                if (fn && fn() && direct_alias_ok &&
                     t_logits->type == GGML_TYPE_F32 &&
                     ggml_is_contiguous(t_logits) && t_logits->nb[1] == n_vocab*sizeof(float) &&
                     t_logits->ne[1] == n_outputs) {

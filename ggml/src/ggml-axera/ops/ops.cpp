@@ -1353,9 +1353,11 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
                                                                    (size_t) logits->nb[1]);
     const int full_rows = (T / R) * R;
     const int tail_rows = T - full_rows;
-    // Skipping full-row invalidate/copy is safe only after argmax_publish() succeeds AND every output row
-    // in this batch is consumed by a pure NPU-argmax greedy sampler (-np 1, or -np > 1 all-greedy batch).
+    // Skipping full-row invalidate/copy is safe only after argmax_publish() succeeds, when llama_context
+    // will directly alias logits.data = t_logits->data (sole sorted ubatch with all tokens outputting),
+    // AND every output row in this batch is consumed by a pure NPU-argmax greedy sampler.
     const bool skip_full_logits = published && axera::argmax_wanted() &&
+                                  axera::argmax_direct_alias_ok() &&
                                   (axera_n_seq_max() <= 1 || axera::argmax_batch_all_greedy());
     if (skip_full_logits) {
         sync_combined4_argmax_only_cache(dctx, logits, N, full_rows, tail_rows, pids.data(), pvals.data());

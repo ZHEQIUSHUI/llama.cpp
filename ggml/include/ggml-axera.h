@@ -75,6 +75,10 @@ typedef struct ggml_axera_argmax {
     int  (*chain_max_n)(void);
     // multi-slot server hint: 1 iff every output row in the upcoming target batch uses a pure NPU-argmax greedy sampler
     void (*set_batch_all_greedy)(int all_greedy);
+    // per-ubatch hint from llama_context::decode:
+    //   publish_ok      = 1 iff this is the sole ubatch of the logical batch and output rows need no reorder swaps
+    //   direct_alias_ok = 1 iff publish_ok and llama_context aliases logits.data = t_logits->data (no host copy)
+    void (*set_ubatch_mode)(int publish_ok, int direct_alias_ok);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address
