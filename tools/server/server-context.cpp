@@ -5328,7 +5328,7 @@ private:
                                 const char * e = std::getenv("LLAMA_MID_PROMPT_CHECKPOINT");
                                 return !(e && e[0] && std::atoi(e) == 0);
                             }();
-                            if (n_swa > 0 && mid_ckpt_align && (n_past & 1) != 0) {
+                            if (mid_ckpt_align && (n_past & 1) != 0) {
                                 n_past--;
                             }
                         }
@@ -5603,7 +5603,7 @@ private:
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         // [P1] When mid-prompt checkpointing is active on SWA models, avoid unaligned pos=1/32/33 splits.
-                        if (do_checkpoint && !(n_swa > 0 && mid_prompt_ckpt_en) && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && !mid_prompt_ckpt_en && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -5668,11 +5668,11 @@ private:
                         // [P1] Allow periodic mid-prompt SWA checkpoints (every checkpoint_min_step tokens,
                         // ~4.3 MiB partial-only SWA ring state on DSV4.1) so single-turn RAG/THVV prompts
                         // sharing a long prefix can hit RAM prompt_cache without resetting n_past=0.
-                        const bool aligned_mid_ckpt = (n_swa > 0 && mid_prompt_ckpt_en && n_tokens_start > 0 && (n_tokens_start & 1) == 0);
+                        const bool aligned_mid_ckpt = (mid_prompt_ckpt_en && n_tokens_start > 0 && (n_tokens_start & 1) == 0);
                         if (!is_user_start && !near_prompt_end && !aligned_mid_ckpt) {
                             do_checkpoint = false;
                         }
-                        if (n_swa > 0 && mid_prompt_ckpt_en && (n_tokens_start <= 0 || (n_tokens_start & 1) != 0)) {
+                        if (mid_prompt_ckpt_en && (n_tokens_start <= 0 || (n_tokens_start & 1) != 0)) {
                             do_checkpoint = false;
                         }
                     }
