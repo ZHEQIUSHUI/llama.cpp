@@ -1,7 +1,10 @@
 // Zero-mmap positional safetensors index & Official ModelOpt NVFP4 + 3L MTP weight loader.
 #include "dsv41_internal.h"
+#include <thread>
 #if !defined(_WIN32)
 #include <dirent.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace axera {
@@ -141,6 +144,13 @@ std::string map_bank_wname(const std::string & wn, const char * pfx) {
 
 void dsv41_safetensors_index::clear() {
 #if !defined(_WIN32)
+    if (embed_mmap_ptr_ && embed_mmap_len_ > 0) {
+        ::munmap(embed_mmap_ptr_, embed_mmap_len_);
+    }
+    embed_mmap_ptr_ = nullptr;
+    embed_mmap_len_ = 0;
+    embed_mmap_off_ = 0;
+    embed_mmap_name_.clear();
     for (int fd : open_fds_) {
         if (fd >= 0) ::close(fd);
     }
@@ -226,11 +236,6 @@ bool dsv41_safetensors_index::parse_safetensors_header(const std::string & file_
     return true;
 }
 
-bool dsv41_safetensors_index::load_single_file(const std::string & safetensors_path) {
-    clear();
-    return parse_safetensors_header(safetensors_path) && !tensors_.empty();
-}
-
 bool dsv41_safetensors_index::load_dir(const std::string & checkpoint_dir) {
     clear();
     std::vector<std::string> files;
@@ -265,6 +270,64 @@ bool dsv41_safetensors_index::pread_tensor(const std::string & name, void * dst,
     return dsv41_pread_file_slice(loc->file_path, loc->data_offset + rel_offset, dst, bytes);
 }
 
+namespace {
+
+void copy_mmap_embedding_rows(const uint8_t * base, const int32_t * token_ids,
+                              int n_tokens, int hidden, int64_t vocab, uint16_t * out_bf16) {
+    const size_t  row_bytes = (size_t) hidden * sizeof(uint16_t);
+    const int64_t v_max     = std::max<int64_t>(0, vocab - 1);
+    const int     n_thr     = (n_tokens >= 512) ? std::min(8, n_tokens / 128) : 1;
+    auto copy_range = [&](int t0, int t1) {
+        for (int t = t0; t < t1; ++t) {
+            const int64_t tid = std::clamp<int64_t>(token_ids[t], 0, v_max);
+            std::memcpy(out_bf16 + (size_t) t * (size_t) hidden, base + (size_t) tid * row_bytes, row_bytes);
+        }
+    };
+    if (n_thr <= 1) {
+        copy_range(0, n_tokens);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve((size_t) n_thr - 1u);
+    const int chunk = (n_tokens + n_thr - 1) / n_thr;
+    for (int wi = 1; wi < n_thr; ++wi) {
+        const int s0 = wi * chunk;
+        const int s1 = std::min(n_tokens, s0 + chunk);
+        if (s0 < s1) workers.emplace_back(copy_range, s0, s1);
+    }
+    copy_range(0, std::min(n_tokens, chunk));
+    for (auto & th : workers) th.join();
+}
+
+}  // namespace
+
+bool dsv41_safetensors_index::ensure_embed_mmap(const std::string &         embed_name,
+                                                const dsv41_st_tensor_loc & loc) const {
+#if !defined(_WIN32)
+    if (embed_mmap_ptr_ && embed_mmap_name_ == embed_name) return true;
+    if (embed_mmap_ptr_ && embed_mmap_len_ > 0) {
+        ::munmap(embed_mmap_ptr_, embed_mmap_len_);
+        embed_mmap_ptr_ = nullptr;
+        embed_mmap_len_ = 0;
+    }
+    const size_t pg       = (size_t) std::max<long>(4096L, ::sysconf(_SC_PAGESIZE));
+    const size_t map_base = (size_t) (loc.data_offset / pg) * pg;
+    const size_t delta    = (size_t) (loc.data_offset - map_base);
+    const size_t map_len  = delta + (size_t) loc.nbytes;
+    void *       mp       = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, loc.fd, (off_t) map_base);
+    if (mp == MAP_FAILED) return false;
+    embed_mmap_ptr_  = mp;
+    embed_mmap_len_  = map_len;
+    embed_mmap_off_  = delta;
+    embed_mmap_name_ = embed_name;
+    return true;
+#else
+    (void) embed_name;
+    (void) loc;
+    return false;
+#endif
+}
+
 bool dsv41_safetensors_index::pread_embedding_rows_bf16(const std::string & embed_name,
                                                         const int32_t *     token_ids,
                                                         int                 n_tokens,
@@ -274,6 +337,13 @@ bool dsv41_safetensors_index::pread_embedding_rows_bf16(const std::string & embe
     if (!loc || !token_ids || !out_bf16 || n_tokens <= 0 || hidden <= 0 || loc->shape.size() < 2) return false;
     const int64_t vocab     = loc->shape[0];
     const size_t  row_bytes = (size_t) hidden * sizeof(uint16_t);
+#if !defined(_WIN32)
+    if (loc->fd >= 0 && ensure_embed_mmap(embed_name, *loc)) {
+        const uint8_t * base = static_cast<const uint8_t *>(embed_mmap_ptr_) + embed_mmap_off_;
+        copy_mmap_embedding_rows(base, token_ids, n_tokens, hidden, vocab, out_bf16);
+        return true;
+    }
+#endif
     for (int t = 0; t < n_tokens; ++t) {
         const int64_t tid = std::clamp<int64_t>(token_ids[t], 0, std::max<int64_t>(0, vocab - 1));
         if (!pread_tensor(embed_name, out_bf16 + (size_t) t * (size_t) hidden, row_bytes, (uint64_t) tid * row_bytes)) {
@@ -303,8 +373,7 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         const auto & rk0 = resolved_[0];
         const mc_kernel_handle * k_probe = rk0.sp4_attn_rep[0];
         for (int b = 0; !k_probe && b < DSV41_NUM_BUCKETS; ++b) {
-            if (rk0.attn_bucket[(size_t) b][0]) k_probe = rk0.attn_bucket[(size_t) b][0];
-            else if (rk0.attn_batched_bucket[(size_t) b][0]) k_probe = rk0.attn_batched_bucket[(size_t) b][0];
+            if (rk0.attn_batched_bucket[(size_t) b][0]) k_probe = rk0.attn_batched_bucket[(size_t) b][0];
             else if (rk0.sb_bucket[(size_t) b][0]) k_probe = rk0.sb_bucket[(size_t) b][0];
         }
         if (k_probe) {
@@ -529,17 +598,12 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
     struct exp_stage_buf { std::vector<uint8_t> gu_q, gu_s, dn_q, dn_s; };
     exp_stage_buf exp_bufs[2];
 
-    int moe_tp = 4;  // Wave-6 default TP4-MoE (0% tail skew); env override allowed for 1/2/4
+    int moe_tp = 1;  // Pure EP4 default (current optimal); env override allowed for 1/2/4
     if (const char * tp_env = std::getenv("GGML_AXERA_DSV41_MOE_TP")) {
         const int v = std::atoi(tp_env);
         if ((v == 1 || v == 2 || v == 4) && v <= sh_w) moe_tp = v;
     }
     if (moe_tp > sh_w) moe_tp = std::max(1, sh_w);
-    int hybrid_ep4_layers = 0;  // Single-node Hybrid-CED: L0..L(N-1) EP4 shadow experts alongside 40L TP4
-    if (const char * he = std::getenv("GGML_AXERA_DSV41_HYBRID_EP4_LAYERS")) {
-        hybrid_ep4_layers = std::clamp(std::atoi(he), 0, DSV41_LAYERS);
-    }
-    if (moe_tp != 4 || sh_w != 4) hybrid_ep4_layers = 0;
     moe_tp4_primary_ = (moe_tp == 4);
 
     for (int l = 0; l < DSV41_LAYERS; ++l) {
@@ -746,13 +810,12 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         if (probe1 && probe2 && probe1->shape.size() >= 2 && probe2->shape.size() >= 2) {
             const int64_t e1_rows = probe1->shape[0], e1_half = probe1->shape[1], e1_g16 = (e1_half * 2) / exp_grp;
             const int64_t e2_rows = probe2->shape[0], e2_half = probe2->shape[1], e2_g16 = (e2_half * 2) / exp_grp;
-            auto load_routed_experts = [&](int cur_moe_tp, bool to_ep4_shadow) {
-            const int     ep_groups   = std::max(1, sh_w / cur_moe_tp);
+            const int     ep_groups   = std::max(1, sh_w / moe_tp);
             const int     n_exp_shard = n_experts_tot / ep_groups;
-            const int64_t e1_rows_loc = e1_rows / cur_moe_tp, e2_half_loc = e2_half / cur_moe_tp, e2_g16_loc = e2_g16 / cur_moe_tp;
-            if (verbose && l == 0 && shard_rank(0) == 0 && !to_ep4_shadow && cur_moe_tp > 1) {
-                std::fprintf(stderr, "[dsv41] MoE TP=%d x EP=%d ACTIVE (n_exp=%d, inter_loc=%lld, hybrid_ep4_layers=%d)\n",
-                             cur_moe_tp, ep_groups, n_exp_shard, (long long) e1_rows_loc, hybrid_ep4_layers);
+            const int64_t e1_rows_loc = e1_rows / moe_tp, e2_half_loc = e2_half / moe_tp, e2_g16_loc = e2_g16 / moe_tp;
+            if (verbose && l == 0 && shard_rank(0) == 0 && moe_tp > 1) {
+                std::fprintf(stderr, "[dsv41] MoE TP=%d x EP=%d ACTIVE (n_exp=%d, inter_loc=%lld)\n",
+                             moe_tp, ep_groups, n_exp_shard, (long long) e1_rows_loc);
             }
             const int64_t gu_tile = k_tile_size(e1_half * 2, 1024), gu_blocks = (e1_half * 2) / gu_tile;
             const int64_t gu_w_q = gu_tile / 2, gu_w_s = gu_tile / exp_grp, gu_crows = e1_rows_loc / 4;
@@ -761,7 +824,7 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
 
             std::thread h2d_thread;
             for (int r = 0; r < world; ++r) {
-                const int     ep_rank = shard_rank(r) / cur_moe_tp, tp_rank = shard_rank(r) % cur_moe_tp;
+                const int     ep_rank = shard_rank(r) / moe_tp, tp_rank = shard_rank(r) % moe_tp;
                 const int     e_base  = ep_rank * n_exp_shard;
                 const int64_t gu_roff = (int64_t) tp_rank * e1_rows_loc, dn_boff = (int64_t) tp_rank * dn_blocks;
                 auto &        eb      = exp_bufs[r & 1];
@@ -852,9 +915,9 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                 for (auto & w : workers) w.join();
                 if (h2d_thread.joinable()) h2d_thread.join();
                 const int slot_idx = r & 1;
-                h2d_thread = std::thread([&, r, l, slot_idx, to_ep4_shadow]() {
+                h2d_thread = std::thread([&, r, l, slot_idx]() {
                     rt_.bind_thread(r);
-                    auto &       mm = to_ep4_shadow ? weights_[(size_t) r].moe_ep4_shadow[l] : weights_[(size_t) r].moe[l];
+                    auto &       mm = weights_[(size_t) r].moe[l];
                     const auto & b  = exp_bufs[slot_idx];
                     upload_raw(r, mm, "expert_gate_up",       b.gu_q.data(), b.gu_q.size());
                     upload_raw(r, mm, "expert_gate_up_scale", b.gu_s.data(), b.gu_s.size());
@@ -863,11 +926,6 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
                 });
             }
             if (h2d_thread.joinable()) h2d_thread.join();
-            };
-            load_routed_experts(moe_tp, false);
-            if (hybrid_ep4_layers > 0 && l < hybrid_ep4_layers) {
-                load_routed_experts(1, true);
-            }
         }
         if (verbose && (l == 0 || ((l + 1) % 5) == 0 || l == DSV41_LAYERS - 1)) {
             const double el = elapsed_sec();

@@ -89,12 +89,6 @@ struct dsv41_meta_slab_layout {
     }
 };
 
-inline bool dsv41_supergraph_enabled() {
-    const char * v = std::getenv("GGML_AXERA_DSV41_SUPERGRAPH");
-    if (!v || !v[0]) v = std::getenv("DSV41_SUPERGRAPH");
-    return !(v && v[0] == '0');
-}
-
 struct dsv41_sb_group_desc {
     int l0;
     int k;

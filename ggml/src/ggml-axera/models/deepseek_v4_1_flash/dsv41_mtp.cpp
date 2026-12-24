@@ -248,8 +248,6 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
 
         auto & plan           = plans_vec[(size_t) r];
         plan                  = {};
-        plan.mtp_rows         = rps;
-        plan.uses_fused_layer = true;
         plan.stages.resize(1);
         if (!dsv41_bind_named_io(*ksuper, in_sg, out_sg, plan.stages[0].fused_layer, 0)) {
             std::fprintf(stderr, "[dsv41] ERROR: mtp_3l_super_t%d bind failed rank=%d\n", rows, r);
@@ -769,20 +767,40 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
                                                       int32_t *                       out_drafts) {
     (void) shm_lb_row;
     if (!out_drafts || n_max <= 0) return 0;
-    float            unused_lb[DSV41_MAX_SLOTS][4]{};
-    vocab_shard_top1 best_buf[DSV41_MAX_SLOTS][4]{};
-    int32_t          drafts_buf[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS]{};
-    int32_t          n_out = 0;
+    float   unused_lb[DSV41_MAX_SLOTS][4]{};
+    int32_t drafts_buf[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS]{};
+    const int pass1_lim = std::min(n_max, DSV41_DSPARK_BLOCK_SIZE);
+    int32_t   n_out     = 0;
     // Note: shm_best_row is shared across MP ranks, so pass it directly via a 1-row pointer helper below.
-    if (!propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anchor_token, &anchor_pos, &n_max,
+    if (!propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anchor_token, &anchor_pos, &pass1_lim,
                                               comm, sched, unused_lb,
                                               reinterpret_cast<vocab_shard_top1 (*)[4]>(shm_best_row),
                                               barrier, drafts_buf, &n_out)) {
-        (void) best_buf;
         return 0;
     }
     if (shard_rank(0) == 0 && n_out > 0) {
         std::memcpy(out_drafts, drafts_buf[0], (size_t) n_out * sizeof(int32_t));
+    }
+    if (n_max > DSV41_DSPARK_BLOCK_SIZE && n_out == pass1_lim) {
+        // Wave-10 2-pass 3L MTP (K=7 -> T=8): all ranks enter symmetrically; sync before Pass 2 reuses shm_best_row.
+        if (shard_rank(0) == 0) shm_best_row[0].id = drafts_buf[0][pass1_lim - 1];
+        if (barrier) barrier();
+        const int32_t anch2  = shm_best_row[0].id;
+        if (barrier) barrier();
+        const int32_t pos2   = anchor_pos + pass1_lim;
+        const int     lim2   = std::min(n_max - pass1_lim, DSV41_DSPARK_BLOCK_SIZE);
+        int32_t       n_out2 = 0;
+        int32_t       drafts_buf2[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS]{};
+        if (propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anch2, &pos2, &lim2,
+                                                 comm, sched, unused_lb,
+                                                 reinterpret_cast<vocab_shard_top1 (*)[4]>(shm_best_row),
+                                                 barrier, drafts_buf2, &n_out2)) {
+            if (shard_rank(0) == 0 && n_out2 > 0) {
+                const int take2 = std::min<int>(n_out2, DSV41_DSPARK_MTP_ROWS - n_out);
+                if (take2 > 0) std::memcpy(out_drafts + n_out, drafts_buf2[0], (size_t) take2 * sizeof(int32_t));
+                n_out += take2;
+            }
+        }
     }
     return n_out;
 }
@@ -838,11 +856,12 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
         max_p = std::max(max_p, std::max(0, anchor_pos[bi]) + rps + 16);
     }
 
-    std::vector<uint16_t> anch_embs((size_t) n_batch * DSV41_HIDDEN, 0);
-    if (!idx.pread_embedding_rows_bf16("embed.weight", anch_ids.data(), n_batch, cfg_.hidden, anch_embs.data()) &&
-        !idx.pread_embedding_rows_bf16("model.embed_tokens.weight", anch_ids.data(), n_batch, cfg_.hidden, anch_embs.data())) {
+    mtp_anch_emb_buf_.resize((size_t) n_batch * DSV41_HIDDEN);
+    if (!idx.pread_embedding_rows_bf16("embed.weight", anch_ids.data(), n_batch, cfg_.hidden, mtp_anch_emb_buf_.data()) &&
+        !idx.pread_embedding_rows_bf16("model.embed_tokens.weight", anch_ids.data(), n_batch, cfg_.hidden, mtp_anch_emb_buf_.data())) {
         return false;
     }
+    auto & anch_embs = mtp_anch_emb_buf_;
 
     auto & mb = bufs_vec[0];
     const auto il = dsv41_mtp_input_slab_layout::make(rows_tot, max_seqs, cfg_.hidden);
@@ -883,8 +902,10 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
     for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
         uint8_t * dst_kv  = sh + il.window_kv[st];
         uint8_t * dst_val = sh + il.window_valid[st];
-        std::memset(dst_kv,  0, (size_t) max_seqs * wkv_seq_b);
-        std::memset(dst_val, 0, (size_t) max_seqs * wval_seq_b);
+        if (n_batch < max_seqs) {
+            std::memset(dst_kv  + (size_t) n_batch * wkv_seq_b,  0, (size_t) (max_seqs - n_batch) * wkv_seq_b);
+            std::memset(dst_val + (size_t) n_batch * wval_seq_b, 0, (size_t) (max_seqs - n_batch) * wval_seq_b);
+        }
         for (int bi = 0; bi < n_batch; ++bi) {
             const int sl = slots[(size_t) bi];
             std::memcpy(dst_kv  + (size_t) bi * wkv_seq_b,  mtp_win_kv_host_[(size_t) sl][(size_t) st].data(),  wkv_seq_b);
@@ -954,9 +975,7 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
         }
         if (di + 1 < max_bsz) barrier();
     }
-    if (gr == 0) {
-        for (int bi = 0; bi < n_batch; ++bi) out_n_drafts[bi] = block_sizes[(size_t) bi];
-    }
+    for (int bi = 0; bi < n_batch; ++bi) out_n_drafts[bi] = block_sizes[(size_t) bi];
     return true;
 }
 

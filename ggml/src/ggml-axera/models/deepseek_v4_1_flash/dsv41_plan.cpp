@@ -21,7 +21,6 @@ namespace axera {
 dsv41_layer_spec dsv41_describe_layer(int layer) {
     dsv41_layer_spec s;
     s.layer         = layer;
-    s.has_engram    = (layer == 1 || layer == 14);
     s.is_dspark_tap = (layer >= 37 && layer <= 39);
     if (layer < 2) {
         s.mode = dsv41_layer_mode::SWA;
@@ -79,18 +78,6 @@ vocab_shard_top1 dsv41_reduce_vocab_top1(const vocab_shard_top1 * rank_top1, int
 }
 
 
-bool dsv41_tribucket_enabled() {
-    return true;
-}
-
-bool dsv41_prefill_skip_tail_enabled() {
-    return true;
-}
-
-bool dsv41_fast_pack_enabled() {
-    return true;
-}
-
 int dsv41_load_threads() {
     if (const char * env = std::getenv("GGML_AXERA_LOAD_THREADS")) {
         const int v = std::atoi(env);
@@ -114,10 +101,6 @@ int dsv41_exact_bucket_index(int rows) {
         if (DSV41_BUCKET_ROWS[bi] == rows) return bi;
     }
     return dsv41_bucket_index(rows);
-}
-
-int dsv41_bucket_rows(int rows) {
-    return DSV41_BUCKET_ROWS[dsv41_bucket_index(rows)];
 }
 
 dsv41_tribucket_plan dsv41_plan_tribucket_steps(int  start_pos,
@@ -167,8 +150,6 @@ dsv41_tribucket_plan dsv41_plan_tribucket_steps(int  start_pos,
         st.replay_tokens  = carry;
         st.bucket_idx     = bi;
         st.bucket_rows    = DSV41_BUCKET_ROWS[bi];
-        st.carry_replayed = (carry != 0);
-        st.is_final_chunk = (take == remaining);
         plan.steps.push_back(st);
 
         cur_pos   += take;
@@ -276,9 +257,7 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
     out.rank_neulink_meta.resize((size_t) world);
 
     extract_json_int(json_text, "schema_version", out.schema_version);
-    extract_json_int(json_text, "count", out.entry_count);
     extract_json_int(json_text, "contexts", out.context_len);
-    extract_json_int(json_text, "slab", out.slab);
     out.dspark_v2 = (json_text.find("\"dspark_v2\": true") != std::string::npos) ||
                     (json_text.find("\"dspark_v2\":true") != std::string::npos);
 
@@ -355,10 +334,6 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         out.rank_roles[(size_t) rank]["moe_sp4_tp4_t2048"] = filename;
                         record_nl_meta(rank, "moe_sp4_tp4_t2048", "odd");
                         ++out.mapped_entries;
-                    } else if (parse_rank_suffix(k_val, "neulink_ag_hi_even_r", rank) && rank >= 0 && rank < world) {
-                        out.rank_roles[(size_t) rank]["neulink_ag_hi_even_t2048"] = filename;
-                        record_nl_meta(rank, "neulink_ag_hi_even_t2048", "even");
-                        ++out.mapped_entries;
                     } else if (parse_rank_suffix(k_val, "neulink_add_even_r", rank) && rank >= 0 && rank < world) {
                         const std::string role = "neulink_add_even_t2048";
                         out.rank_roles[(size_t) rank][role] = filename;
@@ -414,34 +389,12 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                     } else if (k_val == "mtp_head_fused") {
                         out.shared_roles["mtp_head_fused" + tsfx] = filename;
                         ++out.mapped_entries;
-                    } else {
-                        out.optional_roles[entry_key] = filename;
-                        ++out.optional_entries;
                     }
                 } else if (rows == 1 || rows == 4 || rows == 6 || rows == 8 || rows == 16 || rows == 56 || rows == 32 || rows == 64 || rows == 128 || rows == 256 || rows == 280 || rows == 512) {
                     const std::string tsfx = "_t" + std::to_string(rows);
                     int               rank = -1;
                     std::string       parity_val;
-                    if (k_val == "attention_opt" && parse_kv_token(entry_key, "mode", mode_val)) {
-                        const std::string ms = map_attn_mode_suffix(mode_val);
-                        if (!ms.empty()) {
-                            const std::string role = "attn_" + ms + tsfx;
-                            out.shared_roles[role] = filename;
-                            record_nl_meta(-1, role, "even");
-                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
-                            ++out.mapped_entries;
-                        }
-                    } else if (parse_rank_suffix(k_val, "attention_opt_r", rank) &&
-                               parse_kv_token(entry_key, "mode", mode_val)) {
-                        const std::string ms = map_attn_mode_suffix(mode_val);
-                        if (rank >= 0 && rank < world && !ms.empty()) {
-                            const std::string role = "attn_" + ms + tsfx;
-                            out.rank_roles[(size_t) rank][role] = filename;
-                            record_nl_meta(rank, role, "even");
-                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
-                            ++out.mapped_entries;
-                        }
-                    } else if (parse_rank_suffix(k_val, "moe_prefill_opt_r", rank)) {
+                    if (parse_rank_suffix(k_val, "moe_prefill_opt_r", rank)) {
                         if (rank >= 0 && rank < world) {
                             const std::string role = "moe" + tsfx;
                             out.rank_roles[(size_t) rank][role] = filename;
@@ -532,6 +485,13 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                             record_nl_meta(rank, role, "even");
                             ++out.mapped_entries;
                         }
+                    } else if (parse_rank_suffix(k_val, "sp4_c2c_r3_to_all_r", rank)) {
+                        if (rank >= 0 && rank < world) {
+                            const std::string role = "sp4_c2c_r3_to_all" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "even");
+                            ++out.mapped_entries;
+                        }
                     } else if (parse_rank_suffix(k_val, "neulink_add_r", rank) &&
                                parse_kv_token(entry_key, "parity", parity_val) &&
                                (parity_val == "even" || parity_val == "odd")) {
@@ -610,11 +570,9 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         }
                     } else if (k_val == "mtp_attn_batched8" || k_val == "dspark_mtp_attn_batched8_c4") {
                         out.shared_roles["dspark_mtp_attn_batched8" + tsfx] = filename;
-                        out.has_batched_mtp8                                = true;
                         ++out.mapped_entries;
                     } else if (k_val == "mtp_attn_batched" || k_val == "dspark_mtp_attn_batched_c4") {
                         out.shared_roles["dspark_mtp_attn_batched" + tsfx] = filename;
-                        out.has_batched_mtp                                = true;
                         ++out.mapped_entries;
                     } else if (k_val == "dspark_main_proj" || k_val == "dspark_main_proj_c4") {
                         out.shared_roles["dspark_main_proj" + tsfx] = filename;
@@ -624,6 +582,9 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         ++out.mapped_entries;
                     } else if (k_val == "sp4_mhc_ffn_prep") {
                         out.shared_roles["sp4_mhc_ffn_prep" + tsfx] = filename;
+                        ++out.mapped_entries;
+                    } else if (k_val == "sp4_emb_bcast4") {
+                        out.shared_roles["sp4_emb_bcast4" + tsfx] = filename;
                         ++out.mapped_entries;
                     } else if (k_val == "sp4_kv_append" && parse_kv_token(entry_key, "mode", mode_val)) {
                         const std::string ms = map_attn_mode_suffix(mode_val);
@@ -660,32 +621,8 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                             out.rank_roles[(size_t) rank]["mtp_head_fused" + tsfx] = filename;
                             ++out.mapped_entries;
                         }
-                    } else if (k_val == "attention_opt_tree" && parse_kv_token(entry_key, "mode", mode_val)) {
-                        std::string pfx;
-                        if (mode_val.rfind("swa_", 0) == 0) pfx = "attn_tree_swa";
-                        else if (mode_val.rfind("full_", 0) == 0) pfx = "attn_tree_full";
-                        else if (mode_val == "reuse_L03") pfx = "attn_tree_reuse_r2";
-                        else if (mode_val.rfind("publish_", 0) == 0) pfx = "attn_tree_publish";
-                        else if (mode_val == "reuse_L21") pfx = "attn_tree_reuse_r1";
-                        else if (mode_val.rfind("reindex_", 0) == 0) pfx = "attn_tree_reindex";
-                        if (!pfx.empty()) {
-                            out.optional_roles[pfx + tsfx] = filename;
-                        } else {
-                            out.optional_roles[entry_key] = filename;
-                        }
-                        ++out.optional_entries;
-                    } else {
-                        // Gracefully record/ignore extra optional entries (e.g. future spec-tree variants).
-                        out.optional_roles[entry_key] = filename;
-                        ++out.optional_entries;
                     }
-                } else {
-                    out.optional_roles[entry_key] = filename;
-                    ++out.optional_entries;
                 }
-            } else {
-                out.optional_roles[entry_key] = filename;
-                ++out.optional_entries;
             }
         }
         pos = obj_close + 1;
@@ -704,11 +641,12 @@ dsv41_lm_head_fmt dsv41_resolve_lm_head_fmt_from_env() {
 
 dsv41_weight_precision dsv41_resolve_precision_from_env() {
     if (const char * e = std::getenv("GGML_AXERA_DSV41_PRECISION")) {
+        if (std::strcmp(e, "native") == 0 || std::strcmp(e, "NATIVE") == 0) return dsv41_weight_precision::NATIVE;
         if (std::strcmp(e, "mxfp4") == 0 || std::strcmp(e, "MXFP4") == 0) return dsv41_weight_precision::MXFP4;
         if (std::strcmp(e, "hybrid4") == 0 || std::strcmp(e, "HYBRID4") == 0) return dsv41_weight_precision::HYBRID4;
         if (std::strcmp(e, "nvfp4") == 0 || std::strcmp(e, "NVFP4") == 0) return dsv41_weight_precision::NVFP4;
     }
-    return dsv41_weight_precision::NATIVE;
+    return dsv41_weight_precision::NVFP4;
 }
 
 bool dsv41_ngram_draft_enabled() {
@@ -724,56 +662,15 @@ bool dsv41_dspark_draft_enabled() {
     return std::atoi(e) != 0;
 }
 
-bool dsv41_adaptive_draft_enabled() {
-    return true;
-}
-
-std::array<int, 4> dsv41_parse_draft_k_table(const char * spec) {
-    std::array<int, 4> tbl = { 5, 5, 3, 3 };
-    if (!spec || !spec[0]) return tbl;
-    const char * p   = spec;
-    int          idx = 0;
-    while (*p && idx < 4) {
-        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
-        if (!*p) break;
-        char * endp = nullptr;
-        long   v    = std::strtol(p, &endp, 10);
-        if (endp == p) break;
-        tbl[(size_t) idx] = std::clamp((int) v, 0, DSV41_DSPARK_BLOCK_SIZE);
-        ++idx;
-        p = endp;
-        while (*p && *p != ',') ++p;
-        if (*p == ',') ++p;
-    }
-    for (int i = idx; i < 4 && idx > 0; ++i) {
-        tbl[(size_t) i] = tbl[(size_t) (idx - 1)];
-    }
-    return tbl;
-}
-
 int dsv41_adaptive_draft_k(int active_seqs, int user_n_max) {
     if (active_seqs > 8) return 0;
-    const int base_max = std::clamp(user_n_max, 0, DSV41_DSPARK_BLOCK_SIZE);
-    // Real-silicon Pareto (4xAX8860 7500M): C=1 k=5 (T=6), C=2..4 k=3 (T=16), C>=5 k=0 (T=8 native > T=32 verify).
-    constexpr std::array<int, 4> tbl = { 5, 5, 3, 0 };
+    const bool allow_2pass = (active_seqs <= 1) && (user_n_max > DSV41_DSPARK_BLOCK_SIZE);
+    const int  max_cap     = allow_2pass ? 7 : DSV41_DSPARK_BLOCK_SIZE;
+    const int  base_max    = std::clamp(user_n_max, 0, max_cap);
+    // Real-silicon Pareto (4xAX8860 7500M): C=1 k=5 (T=6) or k=7 (T=8 2-pass), C=2..4 k=3, C>=5 k=0.
+    const std::array<int, 4> tbl = { max_cap, 5, 3, 0 };
     const int tier = (active_seqs <= 1) ? 0 : (active_seqs == 2 ? 1 : (active_seqs <= 4 ? 2 : 3));
     return std::min(base_max, tbl[(size_t) tier]);
-}
-
-bool dsv41_batched_attn_enabled() {
-    return true;
-}
-
-bool dsv41_batched_mtp_enabled() {
-    return true;
-}
-
-bool dsv41_zero_replay_carry_enabled() {
-    return true;
-}
-
-bool dsv41_iso_zerocopy_enabled() {
-    return true;
 }
 
 namespace {
@@ -937,8 +834,6 @@ dsv41_batched_attn_meta dsv41_build_batched_attn_meta(const std::vector<dsv41_ba
         const int cap   = dsv41_kv_pool_capacity(context_len, max_bucket, ratio);
         const int trash = ps * cap;
         const int M     = (ratio == 2 && use_carry_pool) ? T : std::max(1, T / ratio);
-        rm.cap_per_seq  = cap;
-        rm.trash_row    = trash;
         rm.n_pairs      = M;
         rm.main_base.assign((size_t) T, solo_sl * cap);
         rm.valid_lengths.assign((size_t) T, 0);
@@ -1029,6 +924,34 @@ void dsv41_write_output_logits_row(float * row_logits,
         std::fill(row_logits, row_logits + vocab_size, -1e9f);
     }
     if (best_id >= 0 && best_id < vocab_size) {
+        row_logits[best_id] = best_val;
+    }
+}
+
+void dsv41_write_output_logits_row_topk(float *                row_logits,
+                                        int32_t                vocab_size,
+                                        const dsv41_row_topk & topk,
+                                        int32_t                best_id,
+                                        float                  best_val,
+                                        bool                   clear_background) {
+    if (!row_logits || vocab_size <= 0) return;
+    if (clear_background) {
+        std::fill(row_logits, row_logits + vocab_size, -1e9f);
+    }
+    if (topk.valid) {
+        const int nr = std::clamp(topk.n_ranks, 0, 4);
+        for (int r = 0; r < nr; ++r) {
+            for (int k = 0; k < DSV41_LM_TOPK_PER_RANK; ++k) {
+                const int32_t gid = topk.idx[r][k];
+                if (gid < 0 || gid >= vocab_size) continue;
+                const uint32_t bits = static_cast<uint32_t>(topk.val[r][k]) << 16;
+                float v = 0.0f;
+                std::memcpy(&v, &bits, sizeof(float));
+                if (std::isfinite(v)) row_logits[gid] = v;
+            }
+        }
+    }
+    if (best_id >= 0 && best_id < vocab_size && std::isfinite(best_val)) {
         row_logits[best_id] = best_val;
     }
 }
