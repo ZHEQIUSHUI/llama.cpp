@@ -310,6 +310,9 @@ bool kq_mask_check() {
 
 bool mmproj_host_weights(const manifest & m) {
     if (m.model == "unlimited_svg") return true;
+    if (m.model == "qwen3_omni_moe" && m.has("vit") && m.has("audio.enc")) {
+        return true;
+    }
     bool whole = false, other = false;
     for (const auto & [role, k] : m.kernels) {
         whole = whole || role == "vit";

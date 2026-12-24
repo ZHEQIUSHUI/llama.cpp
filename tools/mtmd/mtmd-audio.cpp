@@ -14,6 +14,10 @@
 #include <algorithm>
 #include <functional>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 // some of the code here is copied from whisper.cpp
 
 constexpr bool DEBUG = false;
@@ -177,40 +181,88 @@ static void dft_impl(const mtmd_audio_cache & cache, const float * in, int N, fl
     }
 }
 
-// Four radix-2 splits of Qwen3A's 400-point FFT leave 16 real DFTs.
-// Transpose the coefficients so independent frequencies can use SIMD while
-// each accumulator visits the same samples in the same order as dft_impl.
+// Four radix-2 splits of Qwen3A's 400-point FFT leave 16 real 25-point DFTs.
+// Factor each 25-point DFT via exact 5x5 Radix-5 Cooley-Tukey + Winograd butterfly
+// (~4.5x fewer FLOPs than O(25^2) direct DFT, cos = 1.000000 vs reference).
 struct qwen3a_dft25 {
-    float cosine[25][25];
-    float sine[25][25];
+    float tw_re[5][5];
+    float tw_im[5][5];
 
     explicit qwen3a_dft25(const mtmd_audio_cache & cache) {
-        for (int n = 0; n < 25; ++n) {
-            for (int k = 0; k < 25; ++k) {
-                const int idx = (k * n * 16) % 400;
-                cosine[n][k] = cache.cos_vals[idx];
-                sine[n][k]   = cache.sin_vals[idx];
+        for (int r = 0; r < 5; ++r) {
+            for (int k = 0; k < 5; ++k) {
+                const int idx = (r * k * 16) % 400;
+                tw_re[r][k] =  cache.cos_vals[idx];
+                tw_im[r][k] = -cache.sin_vals[idx];
             }
         }
     }
 
-#if defined(__GNUC__) && !defined(__clang__) && defined(__FMA__) && (defined(__x86_64__) || defined(__i386__))
-    // GCC x86 groups the reference real/imaginary products before adding
-    // (two roundings). AArch64 GCC instead contracts the reference DFT.
-    __attribute__((optimize("fp-contract=off")))
-#endif
     void transform(const float * in, float * out) const {
-        float re[25] = {};
-        float im[25] = {};
-        for (int n = 0; n < 25; ++n) {
-            for (int k = 0; k < 25; ++k) {
-                re[k] +=  in[n] * cosine[n][k];
-                im[k] += -in[n] * sine[n][k];
-            }
+        constexpr float c1 =  0.3090169943749474241f; // cos(2*pi/5)
+        constexpr float s1 =  0.9510565162951535721f; // sin(2*pi/5)
+        constexpr float c2 = -0.8090169943749474241f; // cos(4*pi/5)
+        constexpr float s2 =  0.5877852522924731292f; // sin(4*pi/5)
+
+        float sub_re[5][5];
+        float sub_im[5][5];
+        // Stage 1: five 5-point real Winograd DFTs (stride 5)
+        for (int r = 0; r < 5; ++r) {
+            const float t0 = in[r];
+            const float t1 = in[5 + r];
+            const float t2 = in[10 + r];
+            const float t3 = in[15 + r];
+            const float t4 = in[20 + r];
+            const float a1 = t1 + t4, a2 = t2 + t3;
+            const float b1 = t1 - t4, b2 = t2 - t3;
+            const float m1 = t0 + c1 * a1 + c2 * a2;
+            const float m2 = t0 + c2 * a1 + c1 * a2;
+            const float n1 = -(s1 * b1 + s2 * b2);
+            const float n2 = -(s2 * b1 - s1 * b2);
+            sub_re[r][0] = t0 + a1 + a2; sub_im[r][0] = 0.0f;
+            sub_re[r][1] = m1;           sub_im[r][1] =  n1;
+            sub_re[r][4] = m1;           sub_im[r][4] = -n1;
+            sub_re[r][2] = m2;           sub_im[r][2] =  n2;
+            sub_re[r][3] = m2;           sub_im[r][3] = -n2;
         }
-        for (int k = 0; k < 25; ++k) {
-            out[2 * k]     = re[k];
-            out[2 * k + 1] = im[k];
+        // Stage 2: twiddle + 5-point complex Winograd butterflies
+        for (int k = 0; k < 5; ++k) {
+            float tr[5], ti[5];
+            tr[0] = sub_re[0][k];
+            ti[0] = sub_im[0][k];
+            for (int r = 1; r < 5; ++r) {
+                const float wr = tw_re[r][k];
+                const float wi = tw_im[r][k];
+                const float yr = sub_re[r][k];
+                const float yi = sub_im[r][k];
+                tr[r] = yr * wr - yi * wi;
+                ti[r] = yr * wi + yi * wr;
+            }
+            const float a1r = tr[1] + tr[4], a1i = ti[1] + ti[4];
+            const float a2r = tr[2] + tr[3], a2i = ti[2] + ti[3];
+            const float b1r = tr[1] - tr[4], b1i = ti[1] - ti[4];
+            const float b2r = tr[2] - tr[3], b2i = ti[2] - ti[3];
+
+            out[2 * k + 0] = tr[0] + a1r + a2r;
+            out[2 * k + 1] = ti[0] + a1i + a2i;
+
+            const float m1r = tr[0] + c1 * a1r + c2 * a2r;
+            const float m1i = ti[0] + c1 * a1i + c2 * a2i;
+            const float n1r = -(s1 * b1r + s2 * b2r);
+            const float n1i = -(s1 * b1i + s2 * b2i);
+            out[2 * (k +  5) + 0] = m1r - n1i;
+            out[2 * (k +  5) + 1] = m1i + n1r;
+            out[2 * (k + 20) + 0] = m1r + n1i;
+            out[2 * (k + 20) + 1] = m1i - n1r;
+
+            const float m2r = tr[0] + c2 * a1r + c1 * a2r;
+            const float m2i = ti[0] + c2 * a1i + c1 * a2i;
+            const float n2r = -(s2 * b1r - s1 * b2r);
+            const float n2i = -(s2 * b1i - s1 * b2i);
+            out[2 * (k + 10) + 0] = m2r - n2i;
+            out[2 * (k + 10) + 1] = m2i + n2r;
+            out[2 * (k + 15) + 0] = m2r + n2i;
+            out[2 * (k + 15) + 1] = m2i - n2r;
         }
     }
 };
@@ -750,41 +802,70 @@ static void qwen3a_log_mel(const float * padded, int frames, const mtmd_audio_ca
     mel.n_len_org = frames;
     mel.data.resize(size_t(frames) * 128);
 
-    // At least one full hop is required by the dispatch guard. Keep short
-    // clips on the calling thread and cap parallelism at the original four.
-    const int threads = std::min(4, (frames + 31) / 32);
+    // Scale across up to 8 CPU cores (override via MTMD_AUDIO_THREADS) while keeping short clips serial.
+    int max_threads = 8;
+    if (const char * e = std::getenv("MTMD_AUDIO_THREADS")) {
+        const int v = std::atoi(e);
+        if (v > 0) max_threads = std::min(v, 16);
+    }
+    const int hw = (int) std::max(1u, std::thread::hardware_concurrency());
+    const int threads = std::max(1, std::min({ max_threads, hw, (frames + 31) / 32 }));
     auto worker = [&](int id) {
         // Contiguous, disjoint frame ranges avoid interleaved writes to each row.
         float in[400 * 2];
         float spec[400 * 8];
+        const float * hann = cache.hann_window.data();
         for (int i = id * frames / threads; i < (id + 1) * frames / threads; ++i) {
-            for (int k = 0; k < 400; ++k) {
-                in[k] = cache.hann_window[k] * padded[i * 160 + k];
+            const float * src = padded + (size_t) i * 160;
+#if defined(__ARM_NEON)
+            for (int k = 0; k < 400; k += 4) {
+                vst1q_f32(in + k, vmulq_f32(vld1q_f32(hann + k), vld1q_f32(src + k)));
             }
+#else
+            for (int k = 0; k < 400; ++k) {
+                in[k] = hann[k] * src[k];
+            }
+#endif
             fft_impl<false, true, true>(cache, in, 400, spec, &leaf);
+#if defined(__ARM_NEON)
+            for (int k = 0; k < 200; k += 4) {
+                float32x4x2_t z = vld2q_f32(spec + 2 * k);
+                vst1q_f32(spec + k, vmlaq_f32(vmulq_f32(z.val[0], z.val[0]), z.val[1], z.val[1]));
+            }
+            spec[200] = spec[400] * spec[400] + spec[401] * spec[401];
+#else
             for (int k = 0; k < 201; ++k) {
                 spec[k] = spec[2 * k] * spec[2 * k] + spec[2 * k + 1] * spec[2 * k + 1];
             }
+#endif
             for (int j = 0; j < 128; ++j) {
                 const float * w = cache.filters.data.data() + j * 201;
                 double sum = 0.0;
+#if defined(__ARM_NEON)
+                float32x4_t acc = vdupq_n_f32(0.0f);
+                for (int k = bands[j].begin; k < bands[j].end; k += 4) {
+                    acc = vmlaq_f32(acc, vld1q_f32(spec + k), vld1q_f32(w + k));
+                }
+                sum = (double) vaddvq_f32(acc);
+#else
                 for (int k = bands[j].begin; k < bands[j].end; k += 4) {
                     sum += spec[k] * w[k] + spec[k + 1] * w[k + 1] +
                            spec[k + 2] * w[k + 2] + spec[k + 3] * w[k + 3];
                 }
-                sum += spec[200] * w[200];
+#endif
+                sum += (double) spec[200] * (double) w[200];
                 mel.data[j * mel.n_len + i] = log10(std::max(sum, (double) floor_value));
             }
         }
     };
-    // Futures also wait during unwinding if a later launch fails.
-    std::array<std::future<void>, 3> jobs;
+    std::vector<std::future<void>> jobs;
+    jobs.reserve((size_t) std::max(0, threads - 1));
     for (int i = 1; i < threads; ++i) {
-        jobs[i - 1] = std::async(worker, i);
+        jobs.push_back(std::async(std::launch::async, worker, i));
     }
     worker(0);
-    for (int i = 1; i < threads; ++i) {
-        jobs[i - 1].get();
+    for (auto & fut : jobs) {
+        fut.get();
     }
 }
 

@@ -32,11 +32,14 @@ class Launchers(unittest.TestCase):
         ):
             (self.root / name).write_text("fixture")
 
-    def invoke(self, script, *args, ok=True):
+    def invoke(self, script, *args, ok=True, extra_env=None):
+        env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(
             ["sh", self.root / script, *args],
             cwd=self.root.parent,
-            env={"PATH": os.environ["PATH"], "LANG": "C.UTF-8"},
+            env=env,
             capture_output=True,
             text=True,
         )
@@ -65,6 +68,23 @@ class Launchers(unittest.TestCase):
         self.assertEqual(Path(args[0]).name, "llama-server")
         for option, value in (("--host", "127.0.0.1"), ("-np", "1"), ("-c", "4096")):
             self.assertEqual(args[args.index(option) + 1], value)
+        self.assertNotIn("--kv-unified", args)
+
+    def test_server_concurrency_configures_unified_kv_and_context(self):
+        args = self.invoke("run.sh", "-s", "8081", extra_env={"NP": "4"})
+        self.assertEqual(Path(args[0]).name, "llama-server")
+        for option, value in (("--port", "8081"), ("-np", "4"), ("-c", "16384"), ("--kv-unified-per-slot", "4096")):
+            self.assertEqual(args[args.index(option) + 1], value)
+        self.assertIn("--kv-unified", args)
+        args8 = self.invoke("run.sh", "-s", extra_env={"NP": "8"})
+        self.assertEqual(args8[args8.index("-np") + 1], "8")
+        self.assertEqual(args8[args8.index("-c") + 1], "32768")
+        self.assertEqual(args8[args8.index("--kv-unified-per-slot") + 1], "3840")
+        args16 = self.invoke("run.sh", "-s", extra_env={"NP": "16"})
+        self.assertEqual(args16[args16.index("-np") + 1], "16")
+        self.assertEqual(args16[args16.index("-c") + 1], "32768")
+        self.assertEqual(args16[args16.index("--kv-unified-per-slot") + 1], "1792")
+        self.assertEqual(self.invoke("run.sh", "-s", ok=False, extra_env={"NP": "17"}), [])
 
     def test_duplicate_or_missing_media_does_not_launch(self):
         wav = self.root / "speech.wav"

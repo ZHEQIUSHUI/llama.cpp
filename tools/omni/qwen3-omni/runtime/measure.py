@@ -38,6 +38,20 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def prefill_widths(manifest_path):
+    if not manifest_path.is_file():
+        return [256, 1024, 1536, 4096]
+    kernels = read(manifest_path).get("kernels", {})
+    widths = []
+    for role, item in kernels.items():
+        if not role.startswith("prefill"):
+            continue
+        ins = {x["name"]: x["shape"] for x in item.get("in", [])}
+        if ins.get("head_x", [0])[0] == 1 and "x" in ins:
+            widths.append(int(ins["x"][0]))
+    return sorted(set(widths)) or [256, 1024, 1536, 4096]
+
+
 def save(path, obj):
     path.write_text(json.dumps(obj, indent=2, allow_nan=False, ensure_ascii=False) + "\n")
 
@@ -168,6 +182,7 @@ def stats(rows):
 
 def report(folder):
     spec = read(folder / "config.json")
+    widths = tuple(spec.get("prefill_widths", (256, 1024, 1536, 4096)))
     suite = read(folder / "suite.json")
     check(suite == plan(read(ROOT / "cases.json"), spec["selection"], spec["passes"]), "different suite")
     ref = read(ROOT / "reference.json")
@@ -183,7 +198,7 @@ def report(folder):
         previous = row["start_s"] + row["last_token_ms"] / 1000
         row["system"] = samples_for(samples, row["start_s"], previous)
         total = row["input_rows"]
-        routes.append(route("exact", 0, total, [total - 1]))
+        routes.append(route("exact", 0, total, [total - 1], widths=widths))
         rows.append(row)
     check((folder / "status").read_text().strip() == "0", "native status")
     calls(
@@ -232,7 +247,10 @@ def run(selection, passes):
     folder = Path(tempfile.mkdtemp(prefix="bench-", dir=str(ROOT / "runs")))
     print("Results", folder, flush=True)
     save(folder / "suite.json", suite)
-    save(folder / "config.json", dict(selection=selection, passes=passes))
+    save(
+        folder / "config.json",
+        dict(selection=selection, passes=passes, prefill_widths=prefill_widths(ROOT / "kernels/manifest.json")),
+    )
     (detail,) = Path("/proc/ax_proc").glob("*/top_detail")
     (folder / "sdk.txt").write_bytes(detail.with_name("version").read_bytes())
     before = detail.read_text()

@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -1566,6 +1567,35 @@ struct mtmd_tokenizer {
 
         auto merged_bitmaps = mtmd_group_mergeable_bitmaps(parts, n_merge_frames);
 
+        // When a prompt mixes audio and image inputs, preprocess image bitmaps in parallel
+        // with audio Mel extraction (disjoint read-only preprocessors) to overlap CPU latency.
+        std::vector<std::future<mtmd_image_preproc_out>> prefetched_img;
+        const bool preproc_cache_on = ctx->img_preproc_cache.limit_entries > 0;
+        if (merged_bitmaps.size() >= 2 && !preproc_cache_on && ctx->ctx_v && ctx->image_preproc) {
+            bool has_audio = false, has_vision = false;
+            for (const auto & bmps : merged_bitmaps) {
+                if (!bmps.empty()) {
+                    if (bmps[0]->is_audio) has_audio = true;
+                    else                   has_vision = true;
+                }
+            }
+            if (has_audio && has_vision) {
+                prefetched_img.resize(merged_bitmaps.size());
+                for (size_t k = 0; k < merged_bitmaps.size(); ++k) {
+                    const auto & bmps = merged_bitmaps[k];
+                    if (bmps.size() == 1 && !bmps[0]->is_audio && bmps[0]->nx > 0 && bmps[0]->ny > 0) {
+                        const mtmd_bitmap * bmp = bmps[0];
+                        prefetched_img[k] = std::async(std::launch::async, [this, bmp]() {
+                            clip_image_u8 img_u8;
+                            img_u8.set_size({(int) bmp->nx, (int) bmp->ny}, bmp->is_placeholder());
+                            img_u8.cpy_buf(bmp->get_ro_buf());
+                            return ctx->image_preproc->preprocess(img_u8);
+                        });
+                    }
+                }
+            }
+        }
+
         size_t i_bm = 0;
         for (const auto & p : parts) {
             if (p.bitmap != nullptr) {
@@ -1574,9 +1604,16 @@ struct mtmd_tokenizer {
                             __func__, merged_bitmaps.size(), parts.size() - 1);
                     return 1;
                 }
-                auto bmps = merged_bitmaps[i_bm++];
+                const size_t bm_idx = i_bm++;
+                auto bmps = merged_bitmaps[bm_idx];
+                mtmd_image_preproc_out * precomputed_img = nullptr;
+                mtmd_image_preproc_out   precomputed_buf;
                 const int64_t t_add = ggml_time_us();
-                int32_t res = add_media(bmps);
+                if (bm_idx < prefetched_img.size() && prefetched_img[bm_idx].valid()) {
+                    precomputed_buf = prefetched_img[bm_idx].get();
+                    precomputed_img = &precomputed_buf;
+                }
+                int32_t res = add_media(bmps, precomputed_img);
                 media_us += ggml_time_us() - t_add;
                 ++n_media_calls;
                 if (res != 0) {
@@ -1661,7 +1698,8 @@ struct mtmd_tokenizer {
         }
     }
 
-    int32_t add_media(std::vector<const mtmd_bitmap *> & bitmaps) {
+    int32_t add_media(std::vector<const mtmd_bitmap *> & bitmaps,
+                      mtmd_image_preproc_out * precomputed_img = nullptr) {
         GGML_ASSERT(!bitmaps.empty());
 
         // note: only one type of media is supported per call, caller should enforce this
@@ -1687,7 +1725,9 @@ struct mtmd_tokenizer {
             size_t n_preproc_hits = 0;
             const int64_t t_pre0 = prof ? ggml_time_us() : 0;
 
-            for (const auto * bmp : bitmaps) {
+            if (precomputed_img != nullptr) {
+                preproc_out = std::move(*precomputed_img);
+            } else for (const auto * bmp : bitmaps) {
                 // sanity check
                 GGML_ASSERT(!bmp->is_audio);
                 GGML_ASSERT(ctx->image_preproc != nullptr);

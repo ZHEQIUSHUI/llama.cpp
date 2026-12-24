@@ -3,6 +3,7 @@
 set -eu
 ulimit -c 0
 export MTMD_OMNI_AUDIO_FAST="${MTMD_OMNI_AUDIO_FAST:-1}"
+export MTMD_AUDIO_THREADS="${MTMD_AUDIO_THREADS:-8}"
 export MTMD_OMNI_IMAGE_FAST="${MTMD_OMNI_IMAGE_FAST:-exact}"
 H=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
 usage() {
@@ -16,9 +17,9 @@ sh run.sh -a speech.mp3 'Transcribe the audio.' [N]
 sh run.sh -i bus.jpg -a speech.mp3 'Describe both.' [N]
 sh run.sh --speech -a speech30.wav 'Summarize this.' 128  text + WAV
 sh run.sh --speech --help                         speech input and output options
-sh run.sh -s [PORT]                               local OpenAI-compatible API
+sh run.sh -s [PORT]                               local OpenAI-compatible API (NP=1..16, CTX=4096..32768)
 sh bench.sh                                       benchmark and raw logs
-For text, N is the maximum new tokens (default 512). Use input plus output <=4096.
+For text, N is the maximum new tokens (default 512). Context CTX supports 4096..32768 (multiple of 256).
 HELP
 }
 die() { printf '%s\n' "$*" >&2; exit 2; }
@@ -34,9 +35,20 @@ if [ "$1" = --speech ]; then
 fi
 G=${GGUF:-$H/Qwen3-Omni-30B-A3B-NVFP4.gguf}
 MM=${MMPROJ:-$H/mmproj-Qwen3-Omni-30B-A3B-BF16.gguf}
-C=${CTX:-4096}
-[ "$C" = 4096 ] || die 'This kernel set requires CTX=4096'
-[ "${IMAGE_CTX:-4096}" = 4096 ] || die 'This kernel set requires IMAGE_CTX=4096'
+np=${NP:-1}
+number "$np" NP 16
+if [ "${1:-}" = -s ] && [ -z "${CTX:-}" ] && [ "$np" -gt 1 ]; then
+    C=$((4096 * np))
+    [ "$C" -le 32768 ] || C=32768
+else
+    C=${CTX:-4096}
+fi
+number "$C" CTX 32768
+[ "$C" -ge 4096 ] && [ "$((C % 256))" -eq 0 ] || die 'CTX must be a multiple of 256 between 4096 and 32768'
+ic=${IMAGE_CTX:-4096}
+number "$ic" IMAGE_CTX 32768
+[ "$ic" -ge 4096 ] || die 'IMAGE_CTX must be between 4096 and 32768'
+max_n=$((C - 1))
 pixels=${IMAGE_MAX_TOKENS:-384}
 number "$pixels" IMAGE_MAX_TOKENS 384
 threads=${THREADS:-8}
@@ -62,8 +74,19 @@ case $mode in
         exe=llama-server
         set -- --mmproj "$MM" --mmproj-device "$device" --image-max-tokens "$pixels" \
             --jinja --chat-template-file "$H/chat_template.jinja" --reasoning off \
-            -np 1 -ctxcp 0 --cache-ram 0 --no-context-shift --no-ui \
+            -np "$np" -ctxcp 0 --cache-ram 0 --no-context-shift --no-ui \
             --host "${HOST:-127.0.0.1}" --port "$port" --alias Qwen3-Omni
+        if [ "$np" -gt 1 ]; then
+            export LLAMA_PREFILL_ROUND_ROBIN="${LLAMA_PREFILL_ROUND_ROBIN:-0}"
+            kv_pages=$(( (C + 255) / 256 + 1 ))
+            [ "$kv_pages" -le 128 ] || kv_pages=128
+            per_slot=$(( ((kv_pages - 1) / np) * 256 ))
+            [ "$per_slot" -ge 256 ] || die 'CTX too small for requested NP'
+            set -- "$@" --kv-unified --kv-unified-per-slot "$per_slot"
+        fi
+        if [ -n "${MEDIA_PATH:-}" ]; then
+            set -- "$@" --media-path "$MEDIA_PATH"
+        fi
         ;;
     -c)
         [ "$#" = 1 ] || die 'Usage: sh run.sh -c'
@@ -85,7 +108,7 @@ case $mode in
         done
         [ "$#" -le 2 ] && [ -n "$1" ] || die 'Expected a question and optional N'
         n=${2:-512}
-        number "$n" N 4095
+        number "$n" N "$max_n"
         set -- --mmproj "$MM" --mmproj-device "$device" --image-max-tokens "$pixels" \
             --jinja --chat-template "$(cat "$H/chat_template.jinja")" -p "$1" -n "$n"
         if [ "$mode" = -i ] && [ -n "$audio" ]; then
@@ -102,7 +125,7 @@ case $mode in
         esac
         [ "$#" -ge 1 ] && [ "$#" -le 2 ] && [ -n "$1" ] || die 'Expected a prompt and optional N'
         n=${2:-512}
-        number "$n" N 4095
+        number "$n" N "$max_n"
         case $mode in
             -f) readable "$1"; set -- -no-cnv -f "$1" ;;
             --ask) set -- -cnv --single-turn --jinja --chat-template-file "$H/chat_template.jinja" -p "$1" ;;

@@ -94,6 +94,9 @@ class TestReplay(unittest.TestCase):
         for tokens, width in ((256, 256), (257, 1024), (1025, 1536), (1537, 4096)):
             self.assertEqual(route("exact", 0, tokens, [tokens - 1]), (0, tokens, width, 8, 1))
         self.assertEqual(route("exact", 0, 257, [1, 256]), (0, 257, 4096, 8, 256))
+        p3_widths = (256, 512, 1024, 1280, 1536, 2048, 4096)
+        for tokens, width in ((256, 256), (374, 512), (400, 512), (766, 1024), (1200, 1280), (1400, 1536), (1790, 2048), (2049, 4096)):
+            self.assertEqual(route("exact", 0, tokens, [tokens - 1], widths=p3_widths), (0, tokens, width, 8, 1))
 
     def test_stop_when_the_driver_does_not_confirm_success(self):
         start = "header\n01 12 a COMPLETED\n"
