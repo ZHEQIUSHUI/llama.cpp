@@ -432,7 +432,7 @@ struct server_slot {
     // tokens, so every token in the new prompt after it is a plain append
     bool prompt_continuation = false;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) {
+    bool prompt_save(server_prompt_cache & prompt_cache, uint64_t protect_id = server_prompt_cache::INVALID_STATE_ID) {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -446,7 +446,7 @@ struct server_slot {
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
         const int64_t t_save0 = ggml_time_us();
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, protect_id);
         if (cur == nullptr) {
             return false;
         }
@@ -1032,21 +1032,22 @@ struct server_slot {
             return;
         }
         static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
-        if (dflash_adaptive && window_mode && spec_dflash && !spec_gate_locked && n_draft > 0 && n_active_gen == 1) {
+        if (dflash_adaptive && window_mode && spec_dflash && !spec_gate_locked && n_draft > 0) {
             // Block-size-invariant tau (= 1 + accepted_per_round) gate: works identically for T=8 and T=16.
-            // Break-even vs Plain T=1 is tau ~ 3.0-3.2; default 2.65 cleanly disables low-acceptance
-            // open-ended chat (~2.0) while leaving doc/code/math (>=3.6) untouched.
+            // On Qwen3.6-35B-A3B: Plain T=1 is ~12.6 ms/tok, DFlash2 verify+draft is ~29.5 ms/rd -> break-even tau ~ 2.34.
+            // Default 2.35 cleanly disables low-acceptance creative/essay tasks (~1.3-2.0) in 6 rounds while keeping
+            // code/math/table/translate (>= 3.6) completely untouched.
             static const bool dflash_ctx_adaptive = getenv("LLAMA_DFLASH_CTX_ADAPTIVE") == nullptr ||
                 atoi(getenv("LLAMA_DFLASH_CTX_ADAPTIVE")) != 0;
-            float default_close_tau = 1.95f;
+            float default_close_tau = 2.05f;
             if (dflash_ctx_adaptive) {
                 const int n_ctx_cur = prompt.n_tokens();
                 if (n_ctx_cur >= 98304) {
                     default_close_tau = 1.30f;
                 } else if (n_ctx_cur >= 49152) {
-                    default_close_tau = 1.45f;
+                    default_close_tau = 1.50f;
                 } else if (n_ctx_cur >= 16384) {
-                    default_close_tau = 1.60f;
+                    default_close_tau = 1.75f;
                 }
             }
             const float close_tau = getenv("LLAMA_DFLASH_CLOSE_TAU")
@@ -1069,7 +1070,7 @@ struct server_slot {
             spec_window_pos = (spec_window_pos + 1) % spec_window_cap;
             spec_window_rounds++;
 
-            if (spec_window_rounds >= min_rounds && spec_window_n > 0) {
+            if (n_active_gen == 1 && spec_window_rounds >= min_rounds && spec_window_n > 0) {
                 const float win_tau = 1.0f + (float) spec_window_total_acc / (float) spec_window_n;
                 const float all_tau = 1.0f + (float) spec_window_all_acc   / (float) spec_window_rounds;
                 if (win_tau < close_tau && all_tau < close_tau + 0.10f) {
@@ -2681,7 +2682,9 @@ private:
     server_slot * get_available_slot(server_task & task) {
         server_slot * ret = nullptr;
 
-        bool update_cache = false;
+        bool update_cache        = false;
+        bool clear_on_cache_miss = false;
+        uint64_t best_cache_id   = server_prompt_cache::INVALID_STATE_ID;
 
         // if a specific slot is requested, use it (still goes through cache update logic below)
         if (task.id_slot != -1) {
@@ -2743,7 +2746,16 @@ private:
 
                 // if we are about to lose a large portion of the existing context - save it in the prompt cache
                 if (f_keep < 0.5f) {
-                    update_cache = true;
+                    update_cache        = true;
+                    clear_on_cache_miss = true;
+                } else if (prompt_cache && !task.is_stateless()) {
+                    best_cache_id = prompt_cache->find_best_match(ret->prompt, task.tokens);
+                    if (best_cache_id != server_prompt_cache::INVALID_STATE_ID) {
+                        SLT_INF(*ret, "found better prompt cache match than live slot (f_sim = %.3f, f_keep = %.3f)\n",
+                                f_sim_best, f_keep);
+                        update_cache        = true;
+                        clear_on_cache_miss = false;
+                    }
                 }
             }
         }
@@ -2757,7 +2769,8 @@ private:
 
                 SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt.n_tokens(), ret->t_last_used);
 
-                update_cache = true;
+                update_cache        = true;
+                clear_on_cache_miss = true;
             }
         }
 
@@ -2772,10 +2785,16 @@ private:
 
                 const int64_t t_start = ggml_time_us();
 
-                ret->prompt_save(*prompt_cache);
+                if (best_cache_id == server_prompt_cache::INVALID_STATE_ID) {
+                    best_cache_id = prompt_cache->find_best_match(ret->prompt, task.tokens);
+                }
+
+                ret->prompt_save(*prompt_cache, best_cache_id);
 
                 if (!ret->prompt_load(*prompt_cache, task.tokens)) {
-                    ret->prompt_clear();
+                    if (clear_on_cache_miss) {
+                        ret->prompt_clear();
+                    }
                 }
 
                 prompt_cache->update();
@@ -4702,8 +4721,10 @@ private:
         std::vector<server_slot *> drafting;
 
         if (spec) {
-            static const bool df_adapt = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
-            static const int  df_max_c = getenv("LLAMA_DFLASH_MAX_CONC") ? atoi(getenv("LLAMA_DFLASH_MAX_CONC")) : 4;
+            static const bool   df_adapt     = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
+            static const char * df_max_c_env = getenv("LLAMA_DFLASH_MAX_CONC");
+            const int           df_max_c     = df_max_c_env ? atoi(df_max_c_env)
+                                                            : (common_speculative_has_dflash_8x4(spec.get()) ? 8 : 4);
             if (df_adapt && df_max_c > 0) {
                 int n_busy = 0;
                 for (const auto & sl : slots) {
@@ -5406,17 +5427,14 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
-                    // On the Axera NPU a checkpoint forces a prompt batch to end at the last user message (and at the
-                    // near-end offsets), which leaves the tail unaligned. qwen4exp can only prefill a whole 256-token
-                    // page, so plan_batch() decodes that unaligned tail one token at a time: a <256 token prompt then
-                    // costs 27 ms/token instead of one page, and every longer prompt pays a fixed ~7 s for its last
-                    // ~256 tokens. A pure append still reuses the live state at the prompt tip; a rewritten prefix
-                    // replays the prompt in one batch. LLAMA_SERVER_CKPT_AXERA=1 restores checkpoints for debugging.
+                    // On Axera hybrid/recurrent models with mixed.step + ckpt_tail_one, context checkpoints
+                    // (-ctxcp > 0) are safe and prevent full cold re-prefills on tail edits / thinking-strip.
+                    // Set LLAMA_SERVER_CKPT_AXERA=0 to disable checkpoints on AXERA (e.g. legacy qwen4exp).
                     static const bool ckpt_axera = [] {
                         const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
-                        return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") != nullptr;
+                        return e ? atoi(e) != 0 : true;
                     }();
-                    if (ckpt_axera) {
+                    if (!ckpt_axera && ggml_backend_reg_by_name("AXERA") != nullptr) {
                         do_checkpoint = false;
                     }
 
@@ -5507,6 +5525,13 @@ private:
                         if (n_rem > room && (slot.prompt.n_tokens() % 256) == 0) {
                             b_lim = batch.size() + (room & ~255);
                         }
+                    } else if (ggml_backend_reg_by_name("AXERA") != nullptr && n_rem > room && (slot.prompt.n_tokens() % 256) != 0) {
+                        // Re-align multi-batch prefill back onto a 256-token page boundary after an unaligned
+                        // checkpoint break (e.g. system prompt end) so subsequent 4096-token batches stay aligned.
+                        const int align_rem = 256 - (slot.prompt.n_tokens() % 256);
+                        if (room >= align_rem) {
+                            b_lim = batch.size() + align_rem + ((room - align_rem) & ~255);
+                        }
                     }
                     // Under round-robin concurrent prefill, coalesce the final 256-token page across peer slots
                     // so concurrent requests finish prefill together and decode in lockstep without prefill stalls.
@@ -5517,6 +5542,25 @@ private:
                     if (can_rr_coalesce) {
                         b_lim = batch.size() + (n_rem - rr_tail_sync);
                     }
+
+                    static const bool ckpt_tail = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL");
+                        return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") == nullptr;
+                    }();
+                    // On Axera hybrid/recurrent models, when thinking is enabled and a client omits reasoning_content
+                    // on the next turn (e.g. WorkBuddy / OpenAI MCP clients), BPE merges the trailing '\n' of "<think>\n"
+                    // with the next '\n' into "\n\n", shifting LCP to N-1 (1 token before prompt end). Splitting only
+                    // the final text token anchors a PARTIAL_ONLY checkpoint at N-1 while evaluating token N-1 via a
+                    // single 1-token decode (~15-30 ms).
+                    static const bool ckpt_tail_one = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE");
+                        return e ? atoi(e) != 0 : (!ckpt_tail && ggml_backend_reg_by_name("AXERA") != nullptr);
+                    }();
+                    static const int64_t ckpt_tail_one_step = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE_STEP");
+                        return e ? std::max<int64_t>(0, atoll(e)) : (int64_t) 512;
+                    }();
+                    bool broke_for_tail_one = false;
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < b_lim) {
@@ -5586,11 +5630,13 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                        // On Axera, skip breaking for tiny (< 256 token) system prefixes so cold prompts stay 4096-aligned.
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back().n_tokens + params_base.checkpoint_min_step) {
+                            if ((ckpt_tail || pos >= 256) &&
+                                    (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back().n_tokens + params_base.checkpoint_min_step)) {
                                 break;
                             }
                         }
@@ -5603,10 +5649,6 @@ private:
                         // On the Axera NPU every extra prompt batch pays a graph rebuild and a restart of the prefill
                         // kernels, and a checkpoint copies hundreds of MiB: keep only the user-message checkpoints
                         // there (a regenerate replays the last user message). LLAMA_SERVER_CKPT_TAIL=1/0 overrides.
-                        static const bool ckpt_tail = [] {
-                            const char * e = getenv("LLAMA_SERVER_CKPT_TAIL");
-                            return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") == nullptr;
-                        }();
                         if (do_checkpoint && ckpt_tail) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
@@ -5619,6 +5661,15 @@ private:
                                 }
                             }
                             if (should_break) {
+                                break;
+                            }
+                        }
+                        if (do_checkpoint && ckpt_tail_one && slot.task->n_tokens() >= 2 &&
+                                slot.prompt.n_tokens() + 1 == slot.task->n_tokens() &&
+                                input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL) {
+                            const int64_t last_ckpt = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back().n_tokens;
+                            if (last_ckpt < 0 || slot.prompt.n_tokens() > last_ckpt + ckpt_tail_one_step) {
+                                broke_for_tail_one = true;
                                 break;
                             }
                         }
@@ -5667,6 +5718,18 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
+                    const bool is_tail_one_anchor = ckpt_tail_one &&
+                        slot.prompt.n_tokens() == slot.task->n_tokens() &&
+                        n_tokens_cur == 1 && n_tokens_start >= 1;
+
+                    // When breaking at N-1 solely to create the tail-one anchor on the next 1-token batch,
+                    // avoid taking a redundant near_prompt_end checkpoint right before this batch.
+                    if (broke_for_tail_one && !is_user_start &&
+                            (slot.prompt.checkpoints.empty() ||
+                             n_tokens_start <= slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step)) {
+                        do_checkpoint = false;
+                    }
+
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
@@ -5676,12 +5739,16 @@ private:
                     // A continuation already has a checkpoint at or just before the old tip, and the checkpoint data
                     // lives on the host. Creating the usual cluster of near-end checkpoints copies hundreds of MiB per
                     // turn from the NPU for a state that the next request can restore just as well from the older
-                    // checkpoint. Create a fresh anchor only once the prompt has moved a full min-step past it.
-                    if (do_checkpoint && slot.prompt_continuation && !slot.prompt.checkpoints.empty() &&
-                            slot.task->n_tokens() - slot.prompt.checkpoints.back().n_tokens <= params_base.checkpoint_min_step) {
-                        SLT_DBG(slot, "skipping checkpoint creation for a continuation (last checkpoint at %" PRId64 ", task has %d tokens)\n",
-                                slot.prompt.checkpoints.back().n_tokens, slot.task->n_tokens());
-                        do_checkpoint = false;
+                    // checkpoint. Create a fresh anchor once past min-step (or ckpt_tail_one_step for N-1 anchors).
+                    if (do_checkpoint && slot.prompt_continuation && !slot.prompt.checkpoints.empty()) {
+                        const int64_t step_limit = is_tail_one_anchor ? ckpt_tail_one_step : params_base.checkpoint_min_step;
+                        const int64_t dist = (is_tail_one_anchor ? n_tokens_start : (int64_t) slot.task->n_tokens()) -
+                                             slot.prompt.checkpoints.back().n_tokens;
+                        if (dist <= step_limit) {
+                            SLT_DBG(slot, "skipping checkpoint creation for a continuation (last checkpoint at %" PRId64 ", task has %d tokens)\n",
+                                    slot.prompt.checkpoints.back().n_tokens, slot.task->n_tokens());
+                            do_checkpoint = false;
+                        }
                     }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -6374,6 +6441,48 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+
+        // Multi-slot group adaptive DFlash2 gate: when >= 2 generating DFlash slots are active and
+        // EVERY remaining active DFlash slot has low acceptance (below batch_decode break-even),
+        // switch the group off together so they run lockstep in fast decode.batch without splitting batches.
+        {
+            static const bool df_grp_adapt = getenv("LLAMA_DFLASH_GROUP_ADAPTIVE") == nullptr ||
+                atoi(getenv("LLAMA_DFLASH_GROUP_ADAPTIVE")) != 0;
+            const int min_rounds = getenv("LLAMA_DFLASH_GROUP_WINDOW_MIN")
+                ? std::max(4, atoi(getenv("LLAMA_DFLASH_GROUP_WINDOW_MIN"))) : 6;
+            if (df_grp_adapt && spec && slots.size() > 1) {
+                std::vector<server_slot *> active_df;
+                bool all_ready = true;
+                double sum_win_tau = 0.0;
+                for (auto & sl : slots) {
+                    if (sl.state == SLOT_STATE_GENERATING && sl.spec_dflash && !sl.spec_gate_locked) {
+                        active_df.push_back(&sl);
+                        if (sl.spec_window_rounds < min_rounds || sl.spec_window_n <= 0) {
+                            all_ready = false;
+                        } else {
+                            sum_win_tau += 1.0 + (double) sl.spec_window_total_acc / (double) sl.spec_window_n;
+                        }
+                    }
+                }
+                if (active_df.size() >= 2 && all_ready) {
+                    const double mean_tau = sum_win_tau / (double) active_df.size();
+                    const double def_thr  = active_df.size() >= 5 ? 1.70
+                                          : active_df.size() <= 2 ? 2.00
+                                                                  : 2.05;
+                    const double grp_thr  = getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")
+                        ? atof(getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")) : def_thr;
+                    if (mean_tau < grp_thr) {
+                        for (auto * sl : active_df) {
+                            sl->spec_gate_on     = false;
+                            sl->spec_gate_locked = true;
+                            sl->spec_draft.clear();
+                            SLT_INF(*sl, "adaptive DFlash group off (n=%zu, mean_win_tau=%.2f < %.2f)\n",
+                                    active_df.size(), mean_tau, grp_thr);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

@@ -2689,7 +2689,39 @@ server_prompt_cache::~server_prompt_cache() {
     }
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+uint64_t server_prompt_cache::find_best_match(const server_prompt & prompt, const server_tokens & tokens_new) const {
+    if (tokens_new.empty()) {
+        return INVALID_STATE_ID;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+
+    int   lcp_best    = prompt.tokens.get_common_prefix(tokens_new);
+    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f;
+    float f_sim_best  = float(lcp_best) / tokens_new.size();
+
+    uint64_t best_id = INVALID_STATE_ID;
+
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        if ((*it)->prompt.tokens.empty()) {
+            continue;
+        }
+        const int   lcp_cur    = (*it)->prompt.tokens.get_common_prefix(tokens_new);
+        const float f_keep_cur = float(lcp_cur) / (*it)->prompt.tokens.size();
+        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
+
+        if (is_better_match(lcp_best, f_keep_best, f_sim_best, lcp_cur, f_keep_cur, f_sim_cur)) {
+            lcp_best    = lcp_cur;
+            f_keep_best = f_keep_cur;
+            f_sim_best  = f_sim_cur;
+            best_id     = (*it)->id;
+        }
+    }
+
+    return best_id;
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, uint64_t protect_id) {
     std::lock_guard<std::mutex> lock(mutex);
 
     // first check if the current state is contained fully in the cache
@@ -2702,10 +2734,35 @@ server_prompt_cache_state * server_prompt_cache::alloc(server_prompt & prompt, s
         }
     }
 
-    // calculate checkpoints size to see if it will fit with the prompt
+    // calculate checkpoints size to see if it will fit with the prompt.
+    // On hybrid/recurrent models each checkpoint can be tens to hundreds of MiB;
+    // storing many stale historical checkpoints inside a RAM cache entry bloats long-context entries
+    // past --cache-ram and causes the entire entry to be skipped. Trim the oldest checkpoints first
+    // while keeping the newest anchor(s) intact.
     size_t checkpoints_size = 0;
     for (const auto & ckpt : prompt.checkpoints) {
         checkpoints_size += ckpt.size();
+    }
+
+    if (ram_enabled && limit_size > 0 && prompt.checkpoints.size() > 1) {
+        size_t trimmed = 0;
+        while (prompt.checkpoints.size() > 2 &&
+                (state_size_tgt + state_size_dft + checkpoints_size > limit_size ||
+                 checkpoints_size > limit_size / 4)) {
+            checkpoints_size -= prompt.checkpoints.front().size();
+            prompt.checkpoints.pop_front();
+            trimmed++;
+        }
+        while (prompt.checkpoints.size() > 1 &&
+                state_size_tgt + state_size_dft + checkpoints_size > limit_size) {
+            checkpoints_size -= prompt.checkpoints.front().size();
+            prompt.checkpoints.pop_front();
+            trimmed++;
+        }
+        if (trimmed > 0) {
+            SRV_INF(" - trimmed %zu oldest checkpoint(s) from prompt cache entry (%zu kept, %.1f MiB)\n",
+                    trimmed, prompt.checkpoints.size(), checkpoints_size / (1024.0 * 1024.0));
+        }
     }
 
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
@@ -2743,10 +2800,22 @@ server_prompt_cache_state * server_prompt_cache::alloc(server_prompt & prompt, s
     }
 
     if (ram_enabled && limit_size > 0) {
+        // If we are saving an outgoing slot right before loading `protect_id` (which load() will
+        // immediately remove from RAM if RAM-only), exclude `protect_id` from eviction so a tight
+        // --cache-ram limit cannot evict the exact entry we are about to restore.
+        size_t protect_ram_size = 0;
+        if (protect_id != INVALID_STATE_ID) {
+            for (const auto & st : states) {
+                if (st->id == protect_id && st->keep_ram && st->data) {
+                    protect_ram_size = st->size();
+                    break;
+                }
+            }
+        }
         // make room before allocating the new vectors to avoid breaching the limit
-        while (size_locked() + state_size_new > limit_size) {
-            auto it = std::find_if(states.begin(), states.end(), [](const auto & state) {
-                return state->keep_ram && state->data;
+        while (size_locked() - protect_ram_size + state_size_new > limit_size) {
+            auto it = std::find_if(states.begin(), states.end(), [protect_id](const auto & state) {
+                return state->id != protect_id && state->keep_ram && state->data;
             });
             if (it == states.end()) {
                 break;
@@ -2924,19 +2993,28 @@ void server_prompt_cache::finish_disk() {
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    if (tokens_new.empty()) {
+        return true;
+    }
+
     std::lock_guard<std::mutex> lock(mutex);
 
-    const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
+    const int64_t t_load0 = ggml_time_us();
+    const int n_prev = (int) prompt.tokens.size();
+    int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
     float f_sim_best  = float(lcp_best) / tokens_new.size();
 
-    SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+    SRV_TRC(" - looking for better prompt, base lcp = %d, f_keep = %.3f, f_sim = %.3f\n", lcp_best, f_keep_best, f_sim_best);
 
     auto it_best = states.end();
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if ((*it)->prompt.tokens.empty()) {
+            continue;
+        }
         const int lcp_cur = (*it)->prompt.tokens.get_common_prefix(tokens_new);
 
         const float f_keep_cur = float(lcp_cur) / (*it)->prompt.tokens.size();
@@ -2944,12 +3022,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", (*it)->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
-            continue;
-        }
-
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        if (is_better_match(lcp_best, f_keep_best, f_sim_best, lcp_cur, f_keep_cur, f_sim_cur)) {
+            lcp_best    = lcp_cur;
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
 
@@ -2958,7 +3032,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
 
     if (it_best != states.end()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+        SRV_TRC(" - found better prompt with lcp = %d, f_keep = %.3f, f_sim = %.3f\n", lcp_best, f_keep_best, f_sim_best);
 
 #ifndef _WIN32
         if ((*it_best)->data && (*it_best)->data->map && !(*it_best)->data->map_tmp.empty()) {
@@ -3051,12 +3125,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             prompt.checkpoints = std::move(data->checkpoints);
         }
 
+        const int n_loaded = (int) prompt.tokens.size();
         if (keep_disk) {
             // most recently used entries go to the back of the LRU list
             states.splice(states.end(), states, it_best);
         } else {
             remove_state(it_best);
         }
+        SRV_INF("prompt cache load: %d -> %d tokens (lcp %d, f_sim %.3f, f_keep %.3f, %.1f ms)\n",
+                n_prev, n_loaded, lcp_best, f_sim_best, f_keep_best, (ggml_time_us() - t_load0) / 1000.0);
     }
 
     return true;

@@ -75,6 +75,10 @@ typedef struct ggml_axera_argmax {
     int  (*chain_max_n)(void);
     // multi-slot server hint: 1 iff every output row in the upcoming target batch uses a pure NPU-argmax greedy sampler
     void (*set_batch_all_greedy)(int all_greedy);
+    // per-ubatch hint from llama_context::decode:
+    //   publish_ok      = 1 iff this is the sole ubatch of the logical batch and output rows need no reorder swaps
+    //   direct_alias_ok = 1 iff publish_ok and llama_context aliases logits.data = t_logits->data (no host copy)
+    void (*set_ubatch_mode)(int publish_ok, int direct_alias_ok);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address
@@ -102,6 +106,19 @@ typedef struct ggml_axera_dflash {
     // Per-slot remaining prompt tokens after the current sub-batch (for exact tail-only tap routing).
     void (*set_slot_rem_after)(int32_t seq_id, int32_t rem_after);
     void (*clear_slot_rem_after)(void);
+    // Direct NPU DFlash2 lattice drafting (bypasses llama_process(ctx_dft) graph/KV/sched/get_tensor overhead).
+    // Writes [n_slots * block_tokens, out_stride] FP32 rows (row r in [1..block_tokens-1] has [top_k cand_ids, top_k*top_k scores]).
+    // Returns 1 on success, 0 to fall back to llama_process(ctx_dft).
+    int  (*draft_dflash2)(int32_t n_slots,
+                          const int32_t * seq_ids,
+                          const int32_t * anchor_ids,
+                          const int32_t * anchor_pos,
+                          int32_t block_tokens,
+                          int32_t mask_token_id,
+                          float * out_lattice,
+                          int32_t out_stride);
+    // 1 when BOTH target decode.verify.batch8x4 and draft dflash.draft8x4 are loaded (NP=5..8 native 8x4 mode).
+    int  (*has_8x4)(void);
 } ggml_axera_dflash;
 
 // Native in-process DSpark 3L MTP + AVX2 Markov + P0 N-Gram drafter (DeepSeek-V4.1-Flash),

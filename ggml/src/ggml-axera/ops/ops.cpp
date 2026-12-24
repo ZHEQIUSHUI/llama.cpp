@@ -773,8 +773,9 @@ bool output_head::bind_combined4(const kernel & lm, const ggml_tensor * output_w
         return false;
     }
     const int64_t N = w->ne[1], K = w->ne[0];
+    const bool    has_out = lm.find_output("out") >= 0;
     if (lm.find_input("x") < 0 || lm.find_input("norm_w") < 0 || lm.find_input("w") < 0 ||
-        lm.find_input("s") < 0 || lm.find_input("m") < 0 || lm.find_output("out") < 0 ||
+        lm.find_input("s") < 0 || lm.find_input("m") < 0 ||
         lm.find_output("ids") < 0 || lm.find_output("top_logits") < 0) {
         return false;
     }
@@ -783,7 +784,7 @@ bool output_head::bind_combined4(const kernel & lm, const ggml_tensor * output_w
         lm.in_bytes("norm_w") != (uint32_t) (K * sizeof(float)) ||
         lm.in_bytes("w") != (uint32_t) (mx4 ? N * K / 2 : N * K) ||
         lm.in_bytes("s") != (uint32_t) (N * K / AXERA_MX_GROUP) || lm.in_bytes("m") != sizeof(int32_t) ||
-        lm.out_bytes("out") != (uint32_t) ((size_t) R * N * sizeof(float)) ||
+        (has_out && lm.out_bytes("out") != (uint32_t) ((size_t) R * N * sizeof(float))) ||
         lm.out_bytes("ids") != (uint32_t) ((size_t) R * sizeof(int32_t)) ||
         lm.out_bytes("top_logits") != (uint32_t) ((size_t) R * sizeof(float))) {
         return false;
@@ -798,8 +799,9 @@ bool output_head::bind_combined4(const kernel & lm, const ggml_tensor * output_w
         c4gw   = nullptr;
     }
     combined_multi e;
-    e.k   = &lm;
-    e.R   = R;
+    e.k       = &lm;
+    e.R       = R;
+    e.has_out = has_out;
     e.x   = axera_cmm_alloc((size_t) R * K * sizeof(ggml_bf16_t));
     e.m   = axera_cmm_alloc(sizeof(int32_t));
     e.ids = axera_cmm_alloc((size_t) R * sizeof(int32_t));
@@ -1177,33 +1179,48 @@ void output_head::run_combined(ggml_cgraph * g, const graph_names & names, const
     after(g, names);
 }
 
-output_head::combined_multi * output_head::pick_combined4(int T) {
-    combined_multi * best = nullptr;
-    for (auto & e : c4) {
-        if (e.R == T) {
-            return &e;
-        }
-    }
-    // Prefer the smallest kernel with R >= T only for T <= 16 (e.g. T=9..15 -> R=16).
-    // For T > 16 (e.g. 3-slot verify T=24), prefer the largest kernel with R <= T (R=16 -> 16+8)
-    // to avoid padded R=32 verify32 degradation.
-    if (T <= 16) {
+output_head::combined_multi * output_head::pick_combined4(int T, bool prefer_argmax_only) {
+    auto search = [&](bool want_no_out) -> combined_multi * {
+        combined_multi * best = nullptr;
         for (auto & e : c4) {
-            if (e.R >= T && (!best || e.R < best->R)) {
+            if (e.has_out == want_no_out) {
+                continue;
+            }
+            if (e.R == T) {
+                return &e;
+            }
+        }
+        // Prefer the smallest kernel with R >= T for T <= 32 (e.g. T=9..15 -> R=16, T=17..32 -> R=32
+        // so 3x8=24 and 5x4..8x4=20..32 read the 270 MB LM head ONCE and keep direct_xb=true).
+        if (T <= 32) {
+            for (auto & e : c4) {
+                if (e.has_out == want_no_out) {
+                    continue;
+                }
+                if (e.R >= T && (!best || e.R < best->R)) {
+                    best = &e;
+                }
+            }
+            if (best) {
+                return best;
+            }
+        }
+        for (auto & e : c4) {
+            if (e.has_out == want_no_out) {
+                continue;
+            }
+            if (e.R <= T && (!best || e.R > best->R)) {
                 best = &e;
             }
         }
-        if (best) {
-            return best;
+        return best;
+    };
+    if (prefer_argmax_only) {
+        if (combined_multi * m = search(true)) {
+            return m;
         }
     }
-    // For T > max(R) (e.g. T=32 for 4x8), pick the largest kernel with R <= T.
-    for (auto & e : c4) {
-        if (e.R <= T && (!best || e.R > best->R)) {
-            best = &e;
-        }
-    }
-    return best;
+    return search(false);
 }
 
 // Invalidate only the single 64-byte cache line per row that argmax_take() reads to verify freshness,
@@ -1284,7 +1301,10 @@ static void sync_combined4_full_logits_cache(ggml_backend_axera_buffer_context *
 
 void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, const std::vector<float> & h, int T,
                                 bool publish_argmax, const axera_cmm * xb) {
-    combined_multi * c4p = pick_combined4(T);
+    const bool want_argmax_only = publish_argmax && axera::argmax_wanted() &&
+                                  axera::argmax_direct_alias_ok() &&
+                                  (axera_n_seq_max() <= 1 || axera::argmax_batch_all_greedy());
+    combined_multi * c4p = pick_combined4(T, want_argmax_only);
     ggml_tensor *    logits = graph_head(names);
     GGML_ASSERT(logits && logits->op == GGML_OP_MUL_MAT && logits->src[0] == w && logits->type == GGML_TYPE_F32 &&
                 logits->ne[1] == T && T >= 1 && c4p != nullptr && ggml_backend_buffer_is_axera(logits->buffer));
@@ -1299,7 +1319,12 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     const float * gw = final_norm(hn, (int) K, &eps);
     const bool    direct_xb = xb != nullptr && (T <= R || T % R == 0) &&
                               (*xb)->size >= (size_t) std::max(T, R) * K * sizeof(ggml_bf16_t);
-    GGML_ASSERT(gw && eps == 1e-6f && (direct_xb || h.size() >= (size_t) T * K));
+    const bool    stage_xb  = xb != nullptr && !direct_xb &&
+                              (*xb)->size >= (size_t) T * K * sizeof(ggml_bf16_t);
+    GGML_ASSERT(gw && eps == 1e-6f && (direct_xb || stage_xb || h.size() >= (size_t) T * K));
+    if (stage_xb) {
+        (*xb)->invalidate((*xb)->vir, (size_t) T * K * sizeof(ggml_bf16_t));
+    }
     if (gw != c4gw) {
         memcpy(c4norm->vir, gw, (size_t) K * sizeof(float));
         c4norm->flush(c4norm->vir, (size_t) K * sizeof(float));
@@ -1316,6 +1341,15 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
         if (direct_xb) {
             char * xptr = (char *) (*xb)->vir + (size_t) r0 * K * sizeof(ggml_bf16_t);
             h4.in[h4.k->input("x")] = axera_io(xb->get(), xptr, (size_t) R * K * sizeof(ggml_bf16_t));
+        } else if (stage_xb) {
+            h4.in[h4.k->input("x")] = axera_io(h4.x, (size_t) R * K * sizeof(ggml_bf16_t));
+            memcpy(h4.x->vir, (const ggml_bf16_t *) (*xb)->vir + (size_t) r0 * K,
+                   (size_t) r_live * K * sizeof(ggml_bf16_t));
+            if (r_live < R) {
+                memset((ggml_bf16_t *) h4.x->vir + (size_t) r_live * K, 0,
+                       (size_t) (R - r_live) * K * sizeof(ggml_bf16_t));
+            }
+            h4.x->flush(h4.x->vir, (size_t) R * K * sizeof(ggml_bf16_t));
         } else {
             h4.in[h4.k->input("x")] = axera_io(h4.x, (size_t) R * K * sizeof(ggml_bf16_t));
             ggml_fp32_to_bf16_row(h.data() + (size_t) r0 * K, (ggml_bf16_t *) h4.x->vir, (int) ((size_t) r_live * K));
@@ -1325,8 +1359,12 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
             }
             h4.x->flush(h4.x->vir, (size_t) R * K * sizeof(ggml_bf16_t));
         }
-        void * chunk_dst = (char *) logits->data + (size_t) r0 * logits->nb[1];
-        if (r_live == R) {
+        if (!h4.has_out) {
+            axera_timer tk("lm_head (combined verify argmax)");
+            h4.k->run(h4.in, h4.out, "output head (combined verify argmax)");
+            tk.stop();
+        } else if (r_live == R) {
+            void * chunk_dst = (char *) logits->data + (size_t) r0 * logits->nb[1];
             h4.out[h4.k->output("out")] = axera_io(dctx, chunk_dst, (size_t) R * N * sizeof(float));
             {
                 axera_timer tk("lm_head (combined verify)");
@@ -1351,12 +1389,12 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     }
     const bool published = publish_argmax && axera::argmax_publish(pids.data(), pvals.data(), T, logits->data,
                                                                    (size_t) logits->nb[1]);
-    const int full_rows = (T / R) * R;
+    const int full_rows = h4.has_out ? ((T / R) * R) : 0;
     const int tail_rows = T - full_rows;
-    // Skipping full-row invalidate/copy is safe only after argmax_publish() succeeds AND every output row
-    // in this batch is consumed by a pure NPU-argmax greedy sampler (-np 1, or -np > 1 all-greedy batch).
-    const bool skip_full_logits = published && axera::argmax_wanted() &&
-                                  (axera_n_seq_max() <= 1 || axera::argmax_batch_all_greedy());
+    // Skipping full-row invalidate/copy is safe only after argmax_publish() succeeds, when llama_context
+    // will directly alias logits.data = t_logits->data (sole sorted ubatch with all tokens outputting),
+    // AND every output row in this batch is consumed by a pure NPU-argmax greedy sampler.
+    const bool skip_full_logits = !h4.has_out || (published && want_argmax_only);
     if (skip_full_logits) {
         sync_combined4_argmax_only_cache(dctx, logits, N, full_rows, tail_rows, pids.data(), pvals.data());
     } else {

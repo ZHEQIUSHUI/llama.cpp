@@ -34,14 +34,50 @@ using dflash_project_chunk_fn = std::function<bool(const dflash_tap_cmm &  chunk
 
 using dflash_seq_rm_fn = std::function<void(int32_t seq_id, int32_t pos_from)>;
 
+using dflash_draft_dflash2_fn = std::function<bool(int32_t         n_slots,
+                                                   const int32_t * seq_ids,
+                                                   const int32_t * anchor_ids,
+                                                   const int32_t * anchor_pos,
+                                                   int32_t         block_tokens,
+                                                   int32_t         mask_token_id,
+                                                   float *         out_lattice,
+                                                   int32_t         out_stride)>;
+
 void dflash_bridge_register_draft(dflash_commit_fn        commit_cb,
                                   dflash_project_chunk_fn project_chunk_cb,
                                   dflash_seq_rm_fn        seq_rm_cb);
+void dflash_bridge_register_draft_dflash2(dflash_draft_dflash2_fn draft_dflash2_cb);
+bool dflash_bridge_draft_dflash2(int32_t         n_slots,
+                                 const int32_t * seq_ids,
+                                 const int32_t * anchor_ids,
+                                 const int32_t * anchor_pos,
+                                 int32_t         block_tokens,
+                                 int32_t         mask_token_id,
+                                 float *         out_lattice,
+                                 int32_t         out_stride);
 void dflash_bridge_unregister_draft();
 bool dflash_bridge_draft_registered();
 
+struct dflash_fc_banks_cmm {
+    const void * w_cmm    = nullptr;
+    void *       w_vir    = nullptr;
+    uint32_t     w_bytes  = 0;
+    const void * s_cmm    = nullptr;
+    void *       s_vir    = nullptr;
+    uint32_t     s_bytes  = 0;
+    const void * z_cmm    = nullptr;
+    void *       z_vir    = nullptr;
+    uint32_t     z_bytes  = 0;
+    int32_t      num_taps = 0;
+};
+
 void dflash_bridge_set_fc_ready(bool ready);
 bool dflash_bridge_fc_ready();
+void dflash_bridge_set_fc_banks(const dflash_fc_banks_cmm & banks);
+bool dflash_bridge_get_fc_banks(dflash_fc_banks_cmm * out);
+void dflash_bridge_set_target_8x4(bool ready);
+void dflash_bridge_set_draft_8x4(bool ready);
+bool dflash_bridge_has_8x4();
 
 void dflash_bridge_register_target(bool on);
 bool dflash_bridge_target_registered();
@@ -64,6 +100,7 @@ bool dflash_bridge_zero_copy_taps();
 void dflash_bridge_begin_target_batch();
 void dflash_bridge_begin_slot(int32_t seq_id);
 void dflash_bridge_publish_vtaps(const dflash_tap_cmm & vtaps, int32_t seq_id = 0);
+void dflash_bridge_publish_ctx_raw(const uint16_t * ctx_raw_bf16, int32_t n_rows, int32_t hidden, int32_t seq_id = 0);
 bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_t live_rows, int32_t seq_id = 0);
 bool dflash_bridge_stage_prefill_mixed(const dflash_tap_cmm & chunk_taps, int32_t total_rows,
                                        const int32_t * seq_ids, const int32_t * row_begs,

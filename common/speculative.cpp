@@ -330,6 +330,7 @@ struct common_speculative_impl {
     // adaptive-gate helpers, implemented by the MTP / DFlash drafters
     virtual void set_observe(bool /*observe*/) {}
     virtual void set_dflash_taps(bool /*enable*/) {}
+    virtual bool has_dflash_8x4() const { return false; }
     virtual bool flush_observed() { return true; }
     virtual bool probe(llama_seq_id /*seq_id*/, llama_token /*id_last*/, llama_pos /*pos0*/, int /*n*/,
                        llama_token * /*out*/) { return false; }
@@ -1351,12 +1352,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool dflash_taps_enabled = true;
+    std::vector<float> direct_lattice_buf;
 
     void set_dflash_taps(bool enable) override {
         dflash_taps_enabled = enable;
+        // When Axera NPU zero-copy taps are active, extract_layer_inputs() already skips host copies
+        // with zero overhead on T=1 decode; toggling embeddings_layer_inp mutates graph topology and
+        // causes a ~350 ms graph rebuild on the next request.
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        if (df && df->zero_copy_taps && df->zero_copy_taps()) {
+            return;
+        }
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(params.ctx_tgt, (uint32_t) target_layer_ids[k], enable);
         }
+    }
+
+    bool has_dflash_8x4() const override {
+        static const bool dflash_8x4_en = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_8X4");
+            return !v || std::atoi(v) != 0;
+        }();
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        return dflash_8x4_en && is_dflash2 && !is_lilicorr && !is_dspark && df && df->has_8x4 && df->has_8x4();
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1540,6 +1558,20 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        int32_t n_drafting_seqs = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (dparams[seq_id].drafting) {
+                ++n_drafting_seqs;
+            }
+        }
+        static const bool dflash_8x4_en = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_8X4");
+            return !v || std::atoi(v) != 0;
+        }();
+        const bool use_8x4_mode = dflash_8x4_en && is_dflash2 && !is_lilicorr && !is_dspark &&
+                                  n_drafting_seqs >= 5 && df && df->has_8x4 && df->has_8x4();
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1551,8 +1583,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const int32_t n = (int32_t) dp.pos0;
 
             const int32_t single_pass_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
-            const int32_t n_draft = std::min(params.n_max, single_pass_max);
-            const int32_t n_block_tokens = is_lilicorr ? block_size : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
+            const int32_t eff_n_max       = use_8x4_mode ? std::min<int32_t>(params.n_max, 3) : params.n_max;
+            const int32_t n_draft         = std::min(eff_n_max, single_pass_max);
+            const int32_t n_block_tokens  = is_lilicorr ? block_size : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
@@ -1570,22 +1603,65 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
-        const ggml_axera_dflash * df = spec_axera_dflash_api();
-        const bool npu_greedy_draft = (n_seq == 1 && !is_dflash2 && !is_lilicorr && !is_dspark &&
-                                       params.p_min <= 0.0f && df && df->active && df->active() &&
-                                       df->set_greedy_draft && df->take_draft_ids);
-        if (npu_greedy_draft) {
-            df->set_greedy_draft(1);
+        // Fast direct NPU DFlash2 path: bypasses llama_process(ctx_dft) graph/KV/sched/get_tensor overhead
+        // completely and writes compact [n_active * block_tokens, top_k + top_k*top_k] lattice rows directly.
+        static const bool direct_dflash2_en = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_DIRECT_DRAFT");
+            return !v || std::atoi(v) != 0;
+        }();
+        static const int32_t chain_max_passes_cfg = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_CHAIN_MAX_PASSES");
+            return v ? std::max(1, std::min(4, std::atoi(v))) : 1;
+        }();
+        bool used_direct_dflash2 = false;
+        int32_t direct_lattice_stride = 0;
+        if (direct_dflash2_en && is_dflash2 && !is_lilicorr && !is_dspark && chain_max_passes_cfg <= 1 &&
+            df && df->draft_dflash2 && selector_top_k > 0) {
+            std::vector<int32_t> d_sids, d_aids, d_apos;
+            int32_t uniform_btok = 0;
+            bool all_same_btok = true;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] < 0) {
+                    continue;
+                }
+                if (uniform_btok == 0) {
+                    uniform_btok = n_block[seq_id];
+                } else if (n_block[seq_id] != uniform_btok) {
+                    all_same_btok = false;
+                    break;
+                }
+                d_sids.push_back(seq_id);
+                d_aids.push_back(dparams[seq_id].id_last);
+                d_apos.push_back((int32_t) dparams[seq_id].pos0);
+            }
+            if (all_same_btok && !d_sids.empty() && uniform_btok > 1) {
+                const int32_t stride = selector_top_k + selector_top_k * selector_top_k;
+                direct_lattice_buf.resize((size_t) d_sids.size() * (size_t) uniform_btok * (size_t) stride);
+                if (df->draft_dflash2((int32_t) d_sids.size(), d_sids.data(), d_aids.data(), d_apos.data(),
+                                      uniform_btok, mask_token_id, direct_lattice_buf.data(), stride) != 0) {
+                    used_direct_dflash2 = true;
+                    direct_lattice_stride = stride;
+                }
+            }
         }
 
-        // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        if (npu_greedy_draft) {
-            df->set_greedy_draft(0);
-        }
-        if (ret != 0) {
-            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
-            return;
+        const bool npu_greedy_draft = (!used_direct_dflash2 && n_seq == 1 && !is_dflash2 && !is_lilicorr && !is_dspark &&
+                                       params.p_min <= 0.0f && df && df->active && df->active() &&
+                                       df->set_greedy_draft && df->take_draft_ids);
+        if (!used_direct_dflash2) {
+            if (npu_greedy_draft) {
+                df->set_greedy_draft(1);
+            }
+
+            // decode all sequence's noise block in a single batch
+            int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (npu_greedy_draft) {
+                df->set_greedy_draft(0);
+            }
+            if (ret != 0) {
+                LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+                return;
+            }
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -1631,13 +1707,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float inv_t = do_sample_rej ? (1.0f / std::max(1e-4f, dp.temp * rej_temp_scale)) : 1.0f;
                 std::mt19937 rng((uint32_t) (dp.seed ^ ((uint32_t) seq_id * 2654435761u) ^ ((uint32_t) dp.pos0 * 2246822519u)));
 
+                const int32_t lat_stride = used_direct_dflash2 ? direct_lattice_stride : n_embd_dec;
                 auto walk_lattice = [&](const float * lat, int32_t row_beg, int32_t start_i, int32_t end_i,
                                         int32_t max_emit, float & prod_prob, float & min_prob) {
                     const int32_t top_k = is_dflash2 ? selector_top_k : lilicorr_top_k;
                     int32_t predecessor = 0;
                     std::vector<float> probs((size_t) top_k);
                     for (int32_t i = start_i; i < end_i && (int32_t) result.size() < max_emit; ++i) {
-                        const float * row    = lat + (size_t) (row_beg + i) * n_embd_dec;
+                        const float * row    = lat + (size_t) (row_beg + i) * lat_stride;
                         const float * scores = row + top_k + (size_t) predecessor * top_k;
 
                         float s_max = scores[0];
@@ -1694,13 +1771,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                 };
 
-                const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+                const float * lattice = used_direct_dflash2 ? direct_lattice_buf.data() : llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+
+                const int32_t eff_n_max = use_8x4_mode ? std::min<int32_t>(params.n_max, 3) : params.n_max;
+                const size_t  eff_n_min = use_8x4_mode ? std::min<size_t>((size_t) params.n_min, (size_t) eff_n_max)
+                                                       : (size_t) params.n_min;
 
                 float p1_prod = 1.0f;
                 float p1_min  = 1.0f;
                 walk_lattice(lattice, beg, 1, is_dflash2 ? n_block_tokens : params.n_max + 1,
-                             params.n_max, p1_prod, p1_min);
+                             eff_n_max, p1_prod, p1_min);
 
                 // Confidence-gated adaptive multi-pass overlapped-prefix chaining for T=16 verify!
                 if (is_dflash2 && n_seq == 1 && chain_max_passes > 1 &&
@@ -1743,7 +1824,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                 }
 
-                if (result.size() < (size_t) params.n_min) {
+                if (result.size() < eff_n_min) {
                     result.clear();
                     if (dp.result_q) {
                         dp.result_q->clear();
@@ -1818,7 +1899,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
-            if (result.size() < (size_t) params.n_min) {
+            const size_t eff_n_min_other = use_8x4_mode
+                ? std::min<size_t>((size_t) params.n_min, (size_t) std::min<int32_t>(params.n_max, 3))
+                : (size_t) params.n_min;
+            if (result.size() < eff_n_min_other) {
                 result.clear();
             }
         }
@@ -3747,6 +3831,18 @@ void common_speculative_set_dflash_taps(common_speculative * spec, bool enable) 
     for (auto & impl : spec->impls) {
         impl->set_dflash_taps(enable);
     }
+}
+
+bool common_speculative_has_dflash_8x4(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->has_dflash_8x4()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool common_speculative_flush(common_speculative * spec) {

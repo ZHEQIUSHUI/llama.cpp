@@ -175,17 +175,18 @@ struct output_head {
     axera_cmm                                  na, nnorm, nbt, nbs, nbs2, nout;
     const float *                              ngw = nullptr;
     bool bind_norm_gemm(const kernel & lm, const ggml_tensor * output_weight, float scale2);
-    // multi-row combined heads (lm_head.verify, lm_head.verify16; input m = valid rows)
+    // multi-row combined heads (lm_head.verify, lm_head.verify16, lm_head.verify32 + zero-write argmax variants)
     struct combined_multi {
-        const kernel *                     k = nullptr;
-        int                                R = 0;
+        const kernel *                     k       = nullptr;
+        int                                R       = 0;
+        bool                               has_out = true;
         axera_cmm                          x, m, ids, top, pad;
         std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
     };
     std::vector<combined_multi> c4;
     axera_cmm                   c4norm, c4ids, c4top;
     const float *               c4gw = nullptr;
-    combined_multi *            pick_combined4(int T);
+    combined_multi *            pick_combined4(int T, bool prefer_argmax_only = false);
 
     void bind(const kernel & lm, const ggml_tensor * output_weight);
     void bind_topk(const kernel & lm);  // after bind, when the manifest has lm_head.topk

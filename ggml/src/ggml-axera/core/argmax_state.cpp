@@ -29,6 +29,8 @@ struct state {
     };
     mutable std::mutex   mu;
     bool                 enabled = false;
+    bool                 ubatch_publish_ok = true;
+    bool                 ubatch_direct_alias_ok = true;
     int32_t              R = 0;
     std::vector<publication> pubs;
     std::vector<int32_t> suppress;
@@ -140,6 +142,19 @@ bool argmax_batch_all_greedy() {
     return g_batch_all_greedy.load(std::memory_order_acquire);
 }
 
+void argmax_set_ubatch_mode(bool publish_ok, bool direct_alias_ok) {
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    v.ubatch_publish_ok      = publish_ok;
+    v.ubatch_direct_alias_ok = publish_ok && direct_alias_ok;
+}
+
+bool argmax_direct_alias_ok() {
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    return v.ubatch_direct_alias_ok;
+}
+
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
@@ -174,7 +189,9 @@ int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
 void argmax_reset() {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
-    v.enabled = false;
+    v.enabled                = false;
+    v.ubatch_publish_ok      = true;
+    v.ubatch_direct_alias_ok = true;
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
@@ -201,6 +218,12 @@ bool argmax_publish(const int32_t * ids, const float * logits, int32_t rows, con
     auto drop_rows = [&]() {
         v.pubs.erase(std::remove_if(v.pubs.begin(), v.pubs.end(), same_rows), v.pubs.end());
     };
+    if (!v.ubatch_publish_ok) {
+        // Multi-ubatch or reordered logical batch: drop any stale publication for this logits buffer
+        // and force full-logits materialization instead of ubatch-local argmax publication.
+        drop_rows();
+        return false;
+    }
     for (int32_t r = 0; r < rows; ++r) {
         if (std::binary_search(v.suppress.begin(), v.suppress.end(), ids[r])) {
             drop_rows();
@@ -254,9 +277,10 @@ int argmax_take(int idx, const void * row_logits, int32_t * id, float * logit) {
                 continue;
             }
             // a backend without a zero-copy host alias hands the sampler a copy of the graph row.  The row index the
-            // caller passes is the graph row; the copied value at the published id still matches bit-exactly.
+            // caller passes is the graph row; require the current graph epoch so a multi-ubatch decode (which does not
+            // publish) can never falsely match a stale publication from an earlier batch by host-copy row index.
             const bool direct = (const char *) row_logits == it->base + (size_t) row * it->stride;
-            if (!direct && idx != row) {
+            if (!direct && (idx != row || it->epoch != axera_graph_epoch)) {
                 continue;
             }
             // The same host buffer can be reused by a later graph while an older publication still names it.  Only

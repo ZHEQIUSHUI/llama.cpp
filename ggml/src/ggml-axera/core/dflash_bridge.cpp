@@ -25,10 +25,15 @@ struct bridge_state {
     bool draft_registered  = false;
     bool draft_fc_ready    = false;
     bool target_registered = false;
+    bool target_8x4        = false;
+    bool draft_8x4         = false;
+    bool has_fc_banks      = false;
+    dflash_fc_banks_cmm fc_banks{};
 
     dflash_commit_fn        commit_cb;
     dflash_project_chunk_fn project_chunk_cb;
     dflash_seq_rm_fn        seq_rm_cb;
+    dflash_draft_dflash2_fn draft_dflash2_cb;
 
     std::vector<int32_t> target_layer_ids;
     int32_t              block_size   = 0;
@@ -65,14 +70,44 @@ void dflash_bridge_register_draft(dflash_commit_fn        commit_cb,
     s.draft_registered = true;
 }
 
+void dflash_bridge_register_draft_dflash2(dflash_draft_dflash2_fn draft_dflash2_cb) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.draft_dflash2_cb = std::move(draft_dflash2_cb);
+}
+
+bool dflash_bridge_draft_dflash2(int32_t         n_slots,
+                                 const int32_t * seq_ids,
+                                 const int32_t * anchor_ids,
+                                 const int32_t * anchor_pos,
+                                 int32_t         block_tokens,
+                                 int32_t         mask_token_id,
+                                 float *         out_lattice,
+                                 int32_t         out_stride) {
+    dflash_draft_dflash2_fn fn;
+    {
+        auto & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        fn = s.draft_dflash2_cb;
+    }
+    if (!fn || n_slots <= 0 || !seq_ids || !anchor_ids || !anchor_pos || !out_lattice || out_stride <= 0) {
+        return false;
+    }
+    return fn(n_slots, seq_ids, anchor_ids, anchor_pos, block_tokens, mask_token_id, out_lattice, out_stride);
+}
+
 void dflash_bridge_unregister_draft() {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
     s.draft_registered = false;
     s.draft_fc_ready   = false;
+    s.draft_8x4        = false;
+    s.has_fc_banks     = false;
+    s.fc_banks         = {};
     s.commit_cb        = nullptr;
     s.project_chunk_cb = nullptr;
     s.seq_rm_cb        = nullptr;
+    s.draft_dflash2_cb = nullptr;
     s.greedy_draft     = false;
     s.max_ctx_rows     = 0;
     s.draft_ids.clear();
@@ -96,11 +131,50 @@ bool dflash_bridge_fc_ready() {
     return s.draft_fc_ready;
 }
 
+void dflash_bridge_set_fc_banks(const dflash_fc_banks_cmm & banks) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.fc_banks     = banks;
+    s.has_fc_banks = (banks.w_cmm != nullptr && banks.s_cmm != nullptr && banks.z_cmm != nullptr &&
+                      banks.w_bytes > 0 && banks.s_bytes > 0 && banks.z_bytes > 0 && banks.num_taps > 0);
+}
+
+bool dflash_bridge_get_fc_banks(dflash_fc_banks_cmm * out) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.has_fc_banks) {
+        return false;
+    }
+    if (out) {
+        *out = s.fc_banks;
+    }
+    return true;
+}
+
+void dflash_bridge_set_target_8x4(bool ready) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.target_8x4 = ready;
+}
+
+void dflash_bridge_set_draft_8x4(bool ready) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.draft_8x4 = ready;
+}
+
+bool dflash_bridge_has_8x4() {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.target_8x4 && s.draft_8x4;
+}
+
 void dflash_bridge_register_target(bool on) {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
     s.target_registered = on;
     if (!on) {
+        s.target_8x4 = false;
         s.slots.clear();
     }
 }
@@ -206,6 +280,20 @@ void dflash_bridge_publish_vtaps(const dflash_tap_cmm & vtaps, int32_t seq_id) {
     sl.has_staged_ctx  = false;
     sl.staged_rows     = 0;
     sl.staged_ctx_raw.clear();
+}
+
+void dflash_bridge_publish_ctx_raw(const uint16_t * ctx_raw_bf16, int32_t n_rows, int32_t hidden, int32_t seq_id) {
+    if (!ctx_raw_bf16 || n_rows <= 0 || hidden <= 0) {
+        return;
+    }
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto & sl          = s.slots[seq_id];
+    sl.has_vtaps       = false;
+    sl.staged_rows     = n_rows;
+    sl.staged_hidden   = hidden;
+    sl.staged_ctx_raw.assign(ctx_raw_bf16, ctx_raw_bf16 + (size_t) n_rows * (size_t) hidden);
+    sl.has_staged_ctx  = true;
 }
 
 bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_t live_rows, int32_t seq_id) {
@@ -402,9 +490,14 @@ void dflash_bridge_reset_for_test() {
     s.draft_registered  = false;
     s.draft_fc_ready    = false;
     s.target_registered = false;
+    s.target_8x4        = false;
+    s.draft_8x4         = false;
+    s.has_fc_banks      = false;
+    s.fc_banks          = {};
     s.commit_cb         = nullptr;
     s.project_chunk_cb  = nullptr;
     s.seq_rm_cb         = nullptr;
+    s.draft_dflash2_cb  = nullptr;
     s.target_layer_ids.clear();
     s.block_size   = 0;
     s.max_ctx_rows = 0;
