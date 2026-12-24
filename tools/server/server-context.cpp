@@ -5648,9 +5648,14 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // [P1] Allow periodic mid-prompt SWA checkpoints (every checkpoint_min_step tokens,
+                        // ~4.3 MiB partial-only SWA ring state on DSV4.1) so single-turn RAG/THVV prompts
+                        // sharing a long prefix can hit RAM prompt_cache without resetting n_past=0.
+                        static const bool mid_prompt_ckpt = []() {
+                            const char * e = std::getenv("LLAMA_MID_PROMPT_CHECKPOINT");
+                            return !(e && e[0] && std::atoi(e) == 0);
+                        }();
+                        if (!is_user_start && !near_prompt_end && !(n_swa > 0 && mid_prompt_ckpt)) {
                             do_checkpoint = false;
                         }
                     }

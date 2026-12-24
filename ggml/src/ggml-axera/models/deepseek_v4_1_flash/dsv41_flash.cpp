@@ -46,6 +46,98 @@ struct dsv41_pending_step {
     int                  orig_start_pos = 0;
 };
 
+// [P0] Per-slot EMA acceptance controller for adaptive speculative window K in {3, 5, 7}.
+struct dsv41_slot_spec_ctrl {
+    float   ema_accept_rate = 0.65f;  // warm start so initial steps evaluate full window
+    int32_t last_draft_k    = 0;
+    int32_t rounds          = 0;
+
+    void reset() {
+        ema_accept_rate = 0.65f;
+        last_draft_k    = 0;
+        rounds          = 0;
+    }
+
+    void record_accept(int32_t n_accepted) {
+        if (last_draft_k <= 0) return;
+        const float rate = std::clamp(static_cast<float>(n_accepted) / static_cast<float>(last_draft_k), 0.0f, 1.0f);
+        ema_accept_rate  = (rounds == 0) ? (0.5f * ema_accept_rate + 0.5f * rate)
+                                         : (0.75f * ema_accept_rate + 0.25f * rate);
+        rounds++;
+        last_draft_k = 0;
+    }
+};
+
+// [P2a] Zero-alloc fixed 16K direct-mapped 3-gram index per slot (O(1) lookup even at 128K/256K).
+struct dsv41_slot_ngram_table {
+    static constexpr int kTableSize = 16384;
+    static constexpr int kTableMask = kTableSize - 1;
+
+    std::array<int32_t, kTableSize> pos_by_hash{};
+    int32_t                         indexed_upto = 0;
+
+    dsv41_slot_ngram_table() { reset(); }
+
+    void reset() {
+        pos_by_hash.fill(-1);
+        indexed_upto = 0;
+    }
+
+    static uint32_t hash3(int32_t t0, int32_t t1, int32_t t2) {
+        uint32_t h = static_cast<uint32_t>(t0) * 2654435761u;
+        h ^= static_cast<uint32_t>(t1) * 2246822519u;
+        h ^= static_cast<uint32_t>(t2) * 3266489917u;
+        h ^= h >> 15;
+        return h & static_cast<uint32_t>(kTableMask);
+    }
+
+    void update(const int32_t * tokens, int32_t n_tokens) {
+        if (!tokens || n_tokens < 4) {
+            if (indexed_upto > 0) reset();
+            return;
+        }
+        if (n_tokens < indexed_upto) {
+            reset();
+        }
+        const int32_t end_p = n_tokens - 3;
+        for (int32_t p = indexed_upto; p < end_p; ++p) {
+            pos_by_hash[hash3(tokens[p], tokens[p + 1], tokens[p + 2])] = p;
+        }
+        indexed_upto = std::max(indexed_upto, end_p);
+    }
+
+    int lookup(const int32_t * tokens, int32_t n_tokens, int32_t anchor_token,
+               int lim, int32_t * out_drafts) {
+        if (!tokens || n_tokens < 4 || lim <= 0 || !out_drafts) return 0;
+        update(tokens, n_tokens);
+        const int32_t k0 = tokens[n_tokens - 2];
+        const int32_t k1 = tokens[n_tokens - 1];
+        const int32_t p  = pos_by_hash[hash3(k0, k1, anchor_token)];
+        if (p >= 0 && p + 3 < n_tokens &&
+            tokens[p] == k0 && tokens[p + 1] == k1 && tokens[p + 2] == anchor_token) {
+            const int32_t avail = n_tokens - (p + 3);
+            if (avail >= 3) {
+                const int take = std::min<int>(lim, static_cast<int>(avail));
+                for (int i = 0; i < take; ++i) out_drafts[i] = tokens[p + 3 + i];
+                return take;
+            }
+        }
+        // Bounded 4K tail fallback in case of hash collision on very recent text.
+        const int32_t lo = std::max<int32_t>(0, n_tokens - 4096);
+        for (int32_t q = n_tokens - 4; q >= lo; --q) {
+            if (tokens[q] == k0 && tokens[q + 1] == k1 && tokens[q + 2] == anchor_token) {
+                const int32_t avail = n_tokens - (q + 3);
+                if (avail >= 3) {
+                    const int take = std::min<int>(lim, static_cast<int>(avail));
+                    for (int i = 0; i < take; ++i) out_drafts[i] = tokens[q + 3 + i];
+                    return take;
+                }
+            }
+        }
+        return 0;
+    }
+};
+
 struct dsv41_slot_state_hdr {
     uint32_t magic;            // 0x31345644u ("DV41")
     uint32_t version;          // 1u
@@ -71,8 +163,10 @@ struct dsv41_flash_model final : model {
     dsv41_safetensors_index                            ckpt_index;
     dsv41_dspark_state                                 tx;
     std::array<dsv41_dspark_state, DSV41_MAX_SLOTS>    slot_tx{};
-    std::array<std::vector<int32_t>, DSV41_MAX_SLOTS>  slot_tokens{};
-    std::array<dsv41_slot_seed_info, DSV41_MAX_SLOTS>  slot_seed{};
+    std::array<std::vector<int32_t>, DSV41_MAX_SLOTS>      slot_tokens{};
+    std::array<dsv41_slot_seed_info, DSV41_MAX_SLOTS>      slot_seed{};
+    std::array<dsv41_slot_spec_ctrl, DSV41_MAX_SLOTS>      slot_spec_ctrl{};
+    std::array<dsv41_slot_ngram_table, DSV41_MAX_SLOTS>    slot_ngram{};
 
     std::vector<uint16_t> host_emb_scratch;
     std::vector<uint16_t> step_emb_scratch;
@@ -88,6 +182,8 @@ struct dsv41_flash_model final : model {
     static constexpr int  kCedDecTailRows = 8;
 
     bool enable_ngram      = true;
+    bool enable_fast_ngram = true;
+    bool enable_adaptive_k = true;
     bool enable_ced        = true;
     bool enable_dspark     = true;
     int  context_len       = 4096;
@@ -99,6 +195,10 @@ struct dsv41_flash_model final : model {
         const char *    ced_env = std::getenv("GGML_AXERA_DSV41_CED");
         const bool      ced_on  = !(ced_env && ced_env[0] && std::atoi(ced_env) == 0);
 
+        const char * ak_env = std::getenv("GGML_AXERA_DSV41_ADAPTIVE_K");
+        enable_adaptive_k   = !(ak_env && ak_env[0] && std::atoi(ak_env) == 0);
+        const char * fn_env = std::getenv("GGML_AXERA_DSV41_FAST_NGRAM");
+        enable_fast_ngram   = !(fn_env && fn_env[0] && std::atoi(fn_env) == 0);
         enable_ced    = ced_on && (m.has("ced_kv_proj") || m.has("ced_l20_kv_write"));
         enable_dspark = dsv41_dspark_draft_enabled() &&
                         (m.has("dspark.draft") || m.has("dspark_mtp_attn_t8") || !m.aot_manifest_path.empty());
@@ -196,23 +296,39 @@ struct dsv41_flash_model final : model {
         std::vector<dsv41_mp_commit_desc> mp_commits;
         self->collect_worker_staged_commits(mp_commits, n_seqs == 1 ? std::clamp(seq_ids[0] % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1) : -1);
 
+        const bool has_t6 = self->engine.batched_attn_carry_ready(DSV41_BUCKET_IDX_T6);
         for (int32_t i = 0; i < n_seqs; ++i) {
             out_n_drafts[i] = 0;
-            const int sl  = std::clamp(seq_ids[i] % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1);
-            const int lim = dsv41_adaptive_draft_k((int) n_seqs, (int) n_max_per_seq[i]);
-            if (lim <= 0 || !out_drafts[i]) continue;
+            const int sl     = std::clamp(seq_ids[i] % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1);
+            const int base_k = dsv41_adaptive_draft_k((int) n_seqs, (int) n_max_per_seq[i]);
+            if (base_k <= 0 || !out_drafts[i]) continue;
             if (self->enable_ngram) {
-                // Wave-7 #5: C=1 N-gram matches up to k=7 (1+7=8 -> existing T=8 Cross-Expert Super-Block),
-                // while MTP stays capped at DSV41_DSPARK_BLOCK_SIZE=5 (T=6 Super-Block).
-                const int       ngram_lim = (n_seqs == 1) ? std::min(7, (int) n_max_per_seq[i]) : lim;
+                // C=1 N-gram matches up to k=7 (1+7=8 -> T=8 Super-Block), bypassing MTP completely.
+                const int       ngram_lim = (n_seqs == 1) ? std::min(7, (int) n_max_per_seq[i]) : base_k;
                 const int32_t * p_tok     = prompt_tokens ? prompt_tokens[i] : nullptr;
                 const int32_t   p_len     = n_prompts ? n_prompts[i] : 0;
-                const int       take      = try_ngram_lookup(p_tok, p_len, anchor_tokens[i], ngram_lim, out_drafts[i]);
+                const int       take      = self->enable_fast_ngram
+                    ? self->slot_ngram[(size_t) sl].lookup(p_tok, p_len, anchor_tokens[i], ngram_lim, out_drafts[i])
+                    : try_ngram_lookup(p_tok, p_len, anchor_tokens[i], ngram_lim, out_drafts[i]);
                 if (take > 0) {
                     out_n_drafts[i] = take;
+                    self->slot_spec_ctrl[(size_t) sl].last_draft_k = take;
                     continue;
                 }
             }
+            // [P0] Adaptive MTP window K in {3, 5, 7} from per-slot EMA acceptance rate.
+            int lim = base_k;
+            if (self->enable_adaptive_k && n_seqs == 1 && base_k > 3) {
+                const float ema = self->slot_spec_ctrl[(size_t) sl].ema_accept_rate;
+                if (ema >= 0.62f) {
+                    lim = base_k;                                                // high acceptance: full K=7 (V8) / K=5 (V6)
+                } else if (ema >= 0.40f && has_t6) {
+                    lim = std::min(base_k, DSV41_DSPARK_BLOCK_SIZE);             // mid acceptance: 1-Pass K=5 -> T=6
+                } else {
+                    lim = std::min(base_k, 3);                                   // low acceptance: cheap T=4 Verify
+                }
+            }
+            self->slot_spec_ctrl[(size_t) sl].last_draft_k = lim;
             mtp_pending.push_back({ (int) i, sl, anchor_tokens[i], anchor_pos[i], lim, out_drafts[i] });
         }
 
@@ -249,7 +365,9 @@ struct dsv41_flash_model final : model {
                     mp_commits, cnt, c_slots.data(), c_anch.data(), c_pos.data(),
                     c_lims.data(), c_outs.data(), c_got.data())) {
                 for (int k = 0; k < cnt; ++k) {
-                    out_n_drafts[mtp_pending[off + (size_t) k].out_idx] = c_got[(size_t) k];
+                    const auto & req = mtp_pending[off + (size_t) k];
+                    out_n_drafts[req.out_idx] = c_got[(size_t) k];
+                    self->slot_spec_ctrl[(size_t) req.slot_id].last_draft_k = c_got[(size_t) k];
                 }
             }
             mp_commits.clear();
@@ -261,6 +379,7 @@ struct dsv41_flash_model final : model {
         auto * self = static_cast<dsv41_flash_model *>(ud);
         if (!self || !self->ready) return;
         const int sl = std::clamp(seq_id % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1);
+        self->slot_spec_ctrl[(size_t) sl].record_accept(n_accepted);
         auto &    sd = self->slot_seed[(size_t) sl];
         if (sd.pending_commit && sd.worker_staged && sd.n_rows > 0) {
             sd.accepted_to_commit = std::clamp(n_accepted + 1, 1, sd.n_rows);
@@ -276,6 +395,8 @@ struct dsv41_flash_model final : model {
             self->slot_tokens[(size_t) sl].clear();
             self->slot_tx[(size_t) sl].committed_pos = 0;
             self->slot_tx[(size_t) sl].carry_pending = false;
+            self->slot_spec_ctrl[(size_t) sl].reset();
+            self->slot_ngram[(size_t) sl].reset();
         }
         if (self->ready) {
             self->engine.reset_dspark_window_kv(sl, pos_from);

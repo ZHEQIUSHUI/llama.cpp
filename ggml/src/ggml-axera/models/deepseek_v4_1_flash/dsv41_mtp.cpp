@@ -385,6 +385,16 @@ bool dsv41_rank_engine::dspark_proj_has_rope(int rank) const {
     return false;
 }
 
+static float dsv41_mtp_conf_exit_thresh() {
+    static const float thresh = []() -> float {
+        const char * e = std::getenv("GGML_AXERA_DSV41_MTP_CONF_EXIT");
+        if (!e || !e[0]) return 0.32f;
+        const float v = std::strtof(e, nullptr);
+        return (v > 0.0f && v < 1.0f) ? v : 0.0f;
+    }();
+    return thresh;
+}
+
 static vocab_shard_top1 dsv41_markov_shard_argmax_from_top256(const uint16_t * vals_bf16,
                                                               const int32_t *  gids_i32,
                                                               const float *    head_f32,
@@ -392,17 +402,32 @@ static vocab_shard_top1 dsv41_markov_shard_argmax_from_top256(const uint16_t * v
                                                               int              n_cand,
                                                               int              v_shard,
                                                               int              mrank,
-                                                              int              vocab_offset) {
+                                                              int              vocab_offset,
+                                                              float *          out_shard_sum_exp = nullptr) {
     vocab_shard_top1 res;
-    if (!vals_bf16 || !gids_i32 || !head_f32 || !prev_emb_f32 || n_cand <= 0 || v_shard <= 0 || mrank <= 0) return res;
+    if (!vals_bf16 || !gids_i32 || !head_f32 || !prev_emb_f32 || n_cand <= 0 || v_shard <= 0 || mrank <= 0) {
+        if (out_shard_sum_exp) *out_shard_sum_exp = 0.0f;
+        return res;
+    }
+    float   scores[256];
+    const int n_use = std::min(n_cand, 256);
     float   bv = -1e38f;
     int32_t bi = vocab_offset;
-    for (int i = 0; i < n_cand; ++i) {
+    for (int i = 0; i < n_use; ++i) {
         const int32_t gid = gids_i32[i];
         const int     loc = std::clamp(gid - vocab_offset, 0, v_shard - 1);
         const float   sc  = bf16_to_f32(vals_bf16[i]) +
                             dsv41_dot_f32(head_f32 + (size_t) loc * (size_t) mrank, prev_emb_f32, mrank);
+        scores[i] = sc;
         if (sc > bv) { bv = sc; bi = gid; }
+    }
+    if (out_shard_sum_exp) {
+        float sum_e = 0.0f;
+        for (int i = 0; i < n_use; ++i) {
+            const float d = scores[i] - bv;
+            if (d > -20.0f) sum_e += std::exp(d);
+        }
+        *out_shard_sum_exp = sum_e;
     }
     res.val = bv;
     res.id  = bi;
@@ -765,15 +790,15 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
                                                       vocab_shard_top1 *              shm_best_row,
                                                       const std::function<void()> &   barrier,
                                                       int32_t *                       out_drafts) {
-    (void) shm_lb_row;
     if (!out_drafts || n_max <= 0) return 0;
-    float   unused_lb[DSV41_MAX_SLOTS][4]{};
+    float   local_lb[DSV41_MAX_SLOTS][4]{};
+    float (*lb_ptr)[4]  = shm_lb_row ? reinterpret_cast<float (*)[4]>(shm_lb_row) : local_lb;
     int32_t drafts_buf[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS]{};
     const int pass1_lim = std::min(n_max, DSV41_DSPARK_BLOCK_SIZE);
     int32_t   n_out     = 0;
-    // Note: shm_best_row is shared across MP ranks, so pass it directly via a 1-row pointer helper below.
+    // Both shm_lb_row and shm_best_row are shared across MP ranks for cross-rank top-1 + confidence reduction.
     if (!propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anchor_token, &anchor_pos, &pass1_lim,
-                                              comm, sched, unused_lb,
+                                              comm, sched, lb_ptr,
                                               reinterpret_cast<vocab_shard_top1 (*)[4]>(shm_best_row),
                                               barrier, drafts_buf, &n_out)) {
         return 0;
@@ -782,7 +807,7 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
         std::memcpy(out_drafts, drafts_buf[0], (size_t) n_out * sizeof(int32_t));
     }
     if (n_max > DSV41_DSPARK_BLOCK_SIZE && n_out == pass1_lim) {
-        // Wave-10 2-pass 3L MTP (K=7 -> T=8): all ranks enter symmetrically; sync before Pass 2 reuses shm_best_row.
+        // 2-pass 3L MTP (K=7 -> T=8): entered only when Pass 1 stayed high-confidence across all 5 steps.
         if (shard_rank(0) == 0) shm_best_row[0].id = drafts_buf[0][pass1_lim - 1];
         if (barrier) barrier();
         const int32_t anch2  = shm_best_row[0].id;
@@ -792,7 +817,7 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
         int32_t       n_out2 = 0;
         int32_t       drafts_buf2[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS]{};
         if (propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anch2, &pos2, &lim2,
-                                                 comm, sched, unused_lb,
+                                                 comm, sched, lb_ptr,
                                                  reinterpret_cast<vocab_shard_top1 (*)[4]>(shm_best_row),
                                                  barrier, drafts_buf2, &n_out2)) {
             if (shard_rank(0) == 0 && n_out2 > 0) {
@@ -945,8 +970,11 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
     const float * head_w    = mtp_aux_.markov_head_shard_f32[0].data();
     const int     topk_rank = std::max(32, (1024 + sh_w - 1) / std::max(1, sh_w));
 
+    const float conf_exit = (n_batch == 1 && mb.uses_top256 && shm_lb != nullptr)
+        ? dsv41_mtp_conf_exit_thresh() : 0.0f;
     int max_bsz = 0;
     std::array<int32_t, DSV41_MAX_SLOTS> prev_t{};
+    std::array<int, DSV41_MAX_SLOTS>     emitted{};
     for (int bi = 0; bi < n_batch; ++bi) {
         max_bsz = std::max(max_bsz, block_sizes[(size_t) bi]);
         prev_t[(size_t) bi] = std::clamp(anchor_tokens[bi], 0, std::max(0, mtp_aux_.vocab_size - 1));
@@ -957,25 +985,43 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
             const float * prev_emb = emb_tb + (size_t) prev_t[(size_t) bi] * (size_t) mrank;
             const size_t  row_i    = (size_t) (bi * rps + di);
             if (mb.uses_top256) {
+                float sum_e = 0.0f;
                 shm_best[bi][gr] = dsv41_markov_shard_argmax_from_top256(
                     mtp_top256_val_host_.data() + row_i * 256u,
                     mtp_top256_idx_host_.data() + row_i * 256u,
-                    head_w, prev_emb, 256, v_sh, mrank, gr * v_sh);
+                    head_w, prev_emb, 256, v_sh, mrank, gr * v_sh,
+                    conf_exit > 0.0f ? &sum_e : nullptr);
+                if (conf_exit > 0.0f) shm_lb[bi][gr] = sum_e;
             } else {
                 const uint16_t * br = logits_host_vec[0].data() + row_i * (size_t) v_sh;
                 shm_best[bi][gr] = dsv41_markov_shard_argmax_topk(br, head_w, prev_emb, v_sh, mrank, gr * v_sh, topk_rank);
             }
         }
         barrier();
+        bool early_stop = false;
         for (int bi = 0; bi < n_batch; ++bi) {
             if (di >= block_sizes[(size_t) bi]) continue;
             const vocab_shard_top1 best = dsv41_reduce_vocab_top1(shm_best[bi], sh_w);
             if (gr == 0) out_drafts[bi][di] = best.id;
             prev_t[(size_t) bi] = std::clamp(best.id, 0, std::max(0, mtp_aux_.vocab_size - 1));
+            emitted[(size_t) bi] = di + 1;
+            // [P2b] Confidence Early-Exit: after >= 3 tokens (T=4 minimum), if global top-1 prob across
+            // all 4x256=1024 candidates drops below conf_exit, stop drafting symmetrically on all ranks
+            // so we drop into a cheaper Verify bucket (T=4/T=6) and skip Pass 2 MTP.
+            if (conf_exit > 0.0f && di >= 2) {
+                float denom = 0.0f;
+                for (int r = 0; r < sh_w; ++r) {
+                    const float d = shm_best[bi][r].val - best.val;
+                    if (d > -20.0f) denom += shm_lb[bi][r] * std::exp(d);
+                }
+                const float p1 = (denom > 0.0f) ? (1.0f / denom) : 1.0f;
+                if (p1 < conf_exit) early_stop = true;
+            }
         }
+        if (early_stop) break;
         if (di + 1 < max_bsz) barrier();
     }
-    for (int bi = 0; bi < n_batch; ++bi) out_n_drafts[bi] = block_sizes[(size_t) bi];
+    for (int bi = 0; bi < n_batch; ++bi) out_n_drafts[bi] = emitted[(size_t) bi];
     return true;
 }
 
