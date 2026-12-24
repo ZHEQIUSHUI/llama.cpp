@@ -5322,17 +5322,6 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
-                        // [P1] Keep cached resume position even-aligned for ratio=2 KV engines (avoids odd start_pos=1 on BOS-only match).
-                        {
-                            static const bool mid_ckpt_align = []() {
-                                const char * e = std::getenv("LLAMA_MID_PROMPT_CHECKPOINT");
-                                return !(e && e[0] && std::atoi(e) == 0);
-                            }();
-                            if (mid_ckpt_align && (n_past & 1) != 0) {
-                                n_past--;
-                            }
-                        }
-
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
