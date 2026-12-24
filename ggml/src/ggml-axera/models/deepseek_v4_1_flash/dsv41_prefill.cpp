@@ -960,12 +960,14 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
     // 1. Upload ONLY this rank's 512-row embeddings + L00 mHC + 2x256 chunk metadata (0 hot-path heap allocs!)
     thread_local std::vector<uint16_t> tl_res4;
     thread_local std::vector<float>    tl_z_post, tl_i_pre, tl_i_comb;
-    if (tl_res4.size() != (size_t) kLocal * DSV41_HC_STREAMS * h) {
-        tl_res4.resize((size_t) kLocal * DSV41_HC_STREAMS * h);
-        tl_z_post.assign((size_t) kLocal * DSV41_HC_STREAMS, 0.0f);
-        tl_i_pre.assign((size_t) kLocal * DSV41_HC_STREAMS, 0.0f);
-        tl_i_comb.assign((size_t) kLocal * DSV41_HC_STREAMS * DSV41_HC_STREAMS, 0.0f);
-        for (int t = 0; t < kLocal; ++t) {
+    // Allocate once at max SP4 local width (512 rows) so T=1024/T=2048 switches never reallocate tl_res4.
+    constexpr int kMaxLocal = 512;
+    if (tl_res4.size() != (size_t) kMaxLocal * DSV41_HC_STREAMS * h) {
+        tl_res4.resize((size_t) kMaxLocal * DSV41_HC_STREAMS * h);
+        tl_z_post.assign((size_t) kMaxLocal * DSV41_HC_STREAMS, 0.0f);
+        tl_i_pre.assign((size_t) kMaxLocal * DSV41_HC_STREAMS, 0.0f);
+        tl_i_comb.assign((size_t) kMaxLocal * DSV41_HC_STREAMS * DSV41_HC_STREAMS, 0.0f);
+        for (int t = 0; t < kMaxLocal; ++t) {
             tl_i_pre[(size_t) t * DSV41_HC_STREAMS] = 1.0f;
             for (int d = 0; d < DSV41_HC_STREAMS; ++d) {
                 tl_i_comb[((size_t) t * DSV41_HC_STREAMS + (size_t) d) * DSV41_HC_STREAMS + (size_t) d] = 1.0f;
@@ -1008,7 +1010,7 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
             return false;
         }
     } else {
-        rt_.memcpy_h2d(0, mb.residual.ptr, tl_res4.data(), tl_res4.size() * sizeof(uint16_t), step1_async);
+        rt_.memcpy_h2d(0, mb.residual.ptr, tl_res4.data(), (size_t) kLocal * DSV41_HC_STREAMS * h_b, /*async=*/false);
     }
     rt_.memcpy_d2d(0, static_cast<uint8_t *>(mb.ar_recv.ptr) + (size_t) gr * (size_t) kLocal * h_b, sb.zero_512.ptr, (size_t) kLocal * h_b, step1_async);
     rt_.memcpy_d2d(0, mb.mhc_post_a.ptr, sb.init_mhc_post.ptr, sb.init_mhc_post.bytes, step1_async);
