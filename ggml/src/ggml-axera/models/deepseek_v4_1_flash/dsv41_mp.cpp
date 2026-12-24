@@ -57,16 +57,13 @@ void refresh_caps_from_engine(const dsv41_rank_engine & eng, dsv41_mp_caps & c) 
     c.kv_context_len               = eng.kv_context_len();
     c.kv_max_bucket                = eng.kv_max_bucket();
     c.max_loaded_bucket_rows       = eng.max_loaded_bucket_rows(0);
-    c.max_tail_bucket_rows         = eng.max_tail_bucket_rows(0);
     for (int nt = 0; nt <= 1; ++nt) {
         for (int rc = 0; rc <= 1; ++rc) {
             c.max_batched_bucket_rows[nt][rc] = eng.max_batched_bucket_rows(nt != 0, rc != 0);
         }
     }
     for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
-        const int rows = DSV41_BUCKET_ROWS[bi];
         c.bucket_loaded[bi]            = eng.bucket_loaded(0, bi) ? 1u : 0u;
-        c.has_bucket_attn[bi]          = (eng.resolve_bucket_attn(0, rows, 0) != nullptr) ? 1u : 0u;
         c.batched_attn_ready[bi]       = eng.batched_attn_ready(bi) ? 1u : 0u;
         c.batched_attn_carry_ready[bi] = eng.batched_attn_carry_ready(bi) ? 1u : 0u;
     }
@@ -345,7 +342,8 @@ bool dsv41_mp_coordinator::run_macro_prefill_2048_all_ranks_slot(int slot_id, in
                                                                  int context_len, bool in_graph_comm,
                                                                  bool ced_enc_only, int sp4_flags) {
     if (!shm_ || !emb_2048_bf16) return false;
-    const int n_valid = ((sp4_flags >> 8) > 0) ? std::min(2048, sp4_flags >> 8) : 2048;
+    const int raw_nv  = (sp4_flags >> 8) & 0xFFF;
+    const int n_valid = (raw_nv > 0) ? std::min(2048, raw_nv) : 2048;
     std::memcpy(shm_->emb_bf16, emb_2048_bf16, (size_t) n_valid * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
     if (n_valid < 2048) {
         std::memset(shm_->emb_bf16 + (size_t) n_valid * (size_t) DSV41_HIDDEN, 0,
@@ -368,7 +366,9 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
                                             int bucket_idx, int context_len, bool in_graph_comm,
                                             bool run_tails, bool use_carry_pool, bool want_top1,
                                             const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
-                                            std::vector<vocab_shard_top1> & out_top1, bool run_dspark_tail) {
+                                            std::vector<vocab_shard_top1> & out_top1, bool run_dspark_tail,
+                                            std::vector<dsv41_row_topk> * out_topk,
+                                            int start_sb_group, int tail_slice_off) {
     if (!shm_ || items.empty() || (int) items.size() > DSV41_MAX_SLOTS ||
         bucket_rows <= 0 || bucket_rows > DSV41_MP_MAX_EMB_ROWS) return false;
     if (emb_bf16) {
@@ -376,6 +376,7 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
     }
     shm_->arg_i0 = bank;        shm_->arg_i1 = bucket_rows;
     shm_->arg_i2 = bucket_idx;  shm_->arg_i3 = context_len;
+    shm_->arg_i4 = (start_sb_group & 0xFF) | ((tail_slice_off & 0xFFF) << 8);
     shm_->arg_b0 = in_graph_comm ? 1u : 0u;
     shm_->arg_b1 = run_tails ? 1u : 0u;
     shm_->arg_b2 = use_carry_pool ? 1u : 0u;
@@ -399,6 +400,26 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
                 if (shm_->top1[r][row].val > best.val) best = shm_->top1[r][row];
             }
             out_top1[(size_t) row] = best;
+        }
+        if (out_topk) {
+            bool all_topk = (world_ > 0);
+            for (int r = 0; r < world_; ++r) {
+                if (!shm_->topk_valid[r]) { all_topk = false; break; }
+            }
+            out_topk->resize((size_t) n_rows);
+            if (all_topk) {
+                for (int row = 0; row < n_rows; ++row) {
+                    auto & dst = (*out_topk)[(size_t) row];
+                    dst.valid   = true;
+                    dst.n_ranks = world_;
+                    for (int r = 0; r < world_; ++r) {
+                        std::memcpy(dst.val[r], shm_->topk_val[r][row], sizeof(dst.val[r]));
+                        std::memcpy(dst.idx[r], shm_->topk_idx[r][row], sizeof(dst.idx[r]));
+                    }
+                }
+            } else {
+                for (int row = 0; row < n_rows; ++row) (*out_topk)[(size_t) row].valid = false;
+            }
         }
     }
     return true;
@@ -603,9 +624,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;
             case dsv41_mp_cmd::MACRO_PREFILL_2048: {
-                const char * sp4_env = std::getenv("GGML_AXERA_DSV41_SP4_PREFILL");
-                const bool   use_sp4 = !(sp4_env && sp4_env[0] == '0') &&
-                                       eng.sp4_prefill_2048_ready() && ((shm->arg_i1 % 2) == 0);
+                const bool use_sp4 = eng.sp4_prefill_2048_ready() && ((shm->arg_i1 % 2) == 0);
                 if (use_sp4) {
                     ok = eng.run_macro_prefill_2048_sp4_mp_worker(
                         shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, shm->arg_b1 != 0, barrier_fn,
@@ -630,16 +649,28 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 const bool in_g = shm->arg_b0 != 0, tails = shm->arg_b1 != 0, carry = shm->arg_b2 != 0;
                 const bool want_t1 = shm->arg_b3 != 0, want_st = shm->arg_b4 != 0, has_emb = shm->arg_b5 != 0;
                 std::vector<dsv41_batched_seq_item> its(shm->items, shm->items + shm->n_items);
-                if (has_emb) ok = eng.upload_input_bf16_slot(bank, shm->emb_bf16, b_rows, &local_sched);
+                const int start_g   = shm->arg_i4 & 0xFF;
+                const int slice_off = (shm->arg_i4 >> 8) & 0xFFF;
+                if (start_g > 0) {
+                    ok = eng.upload_ced_dec_tail_slice(bank, slice_off, b_rows);
+                } else if (has_emb) {
+                    ok = eng.upload_input_bf16_slot(bank, shm->emb_bf16, b_rows, &local_sched);
+                }
                 if (ok) ok = eng.prepare_batched_step_state(its, b_rows, ctx_len, &local_sched, carry);
                 const bool run_dspark = want_st && tails;
-                if (ok) ok = eng.run_batched_40l_all_ranks(its, b_idx, local_comm, local_sched, in_g, tails, carry, run_dspark);
+                if (ok) ok = eng.run_batched_40l_all_ranks(its, b_idx, local_comm, local_sched, in_g, tails, carry, run_dspark, start_g);
                 if (ok && want_t1 && tails) {
                     std::vector<vocab_shard_top1> t1;
                     ok = eng.read_lm_head_top1_all_rows(bank, b_rows, local_sched, t1);
                     if (ok) {
                         const int n = std::min<int>((int) t1.size(), DSV41_MP_MAX_TOP1_ROWS);
                         for (int i = 0; i < n; ++i) shm->top1[rank][i] = t1[(size_t) i];
+                        if (b_rows <= DSV41_MP_MAX_TOP1_ROWS && eng.lm_head_has_topk(0, b_rows) &&
+                            eng.read_lm_head_topk_local(0, bank, b_rows, &shm->topk_val[rank][0][0], &shm->topk_idx[rank][0][0])) {
+                            shm->topk_valid[rank] = 1u;
+                        } else {
+                            shm->topk_valid[rank] = 0u;
+                        }
                     }
                 }
                 if (ok && want_st && tails && shm->n_seed_stages > 0) {
@@ -664,7 +695,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 }
                 break;
             }
-            case dsv41_mp_cmd::COMMIT_AND_PROPOSE:
+            case dsv41_mp_cmd::COMMIT_AND_PROPOSE: {
                 if (shm->n_commits > 0) {
                     if (eng.dspark_proj_outputs_kv()) {
                         ok = eng.commit_dspark_mtp_kv_batch_local(shm->n_commits, shm->commits);
@@ -684,6 +715,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                         local_comm, local_sched, shm->mtp_lb, shm->mtp_best, barrier_fn, shm->mtp_drafts, shm->mtp_got);
                 }
                 break;
+            }
             case dsv41_mp_cmd::RESET_SLOT:
                 eng.reset_dspark_window_kv(shm->arg_i0, shm->arg_i1);
                 if (shm->arg_b0 != 0) eng.reset_slot_carry(shm->arg_i0);

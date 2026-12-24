@@ -2578,7 +2578,7 @@ struct common_speculative_impl_dspark_native : public common_speculative_impl {
             const common_params_speculative & params, uint32_t n_seq,
             const ggml_axera_dspark_draft * api_in)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, n_seq,
-                                  params.draft.n_max > 0 ? std::min<int32_t>(params.draft.n_max, 5) : 5)
+                                  params.draft.n_max > 0 ? std::min<int32_t>(params.draft.n_max, 7) : 5)
         , api(api_in)
     {
         SPC_TRC("%s", "adding native in-process speculative implementation 'draft-dspark' (3L MTP + Markov + N-gram)\n");

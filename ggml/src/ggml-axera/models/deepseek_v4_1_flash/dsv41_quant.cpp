@@ -41,28 +41,6 @@ inline uint8_t encode_e2m1(float v) {
     return static_cast<uint8_t>(sign | c);
 }
 
-inline float dot_f32_fast(const float * a, const float * b, int n) {
-    float acc = 0.0f;
-    int   k   = 0;
-#if defined(__AVX2__)
-    if (n >= 8) {
-        __m256 vsum = _mm256_setzero_ps();
-        for (; k + 8 <= n; k += 8) {
-            const __m256 va = _mm256_loadu_ps(a + k);
-            const __m256 vb = _mm256_loadu_ps(b + k);
-            vsum            = _mm256_add_ps(vsum, _mm256_mul_ps(va, vb));
-        }
-        alignas(32) float tmp[8];
-        _mm256_store_ps(tmp, vsum);
-        acc = ((tmp[0] + tmp[1]) + (tmp[2] + tmp[3])) + ((tmp[4] + tmp[5]) + (tmp[6] + tmp[7]));
-    }
-#endif
-    for (; k < n; ++k) {
-        acc += a[k] * b[k];
-    }
-    return acc;
-}
-
 }  // namespace
 
 namespace {
@@ -244,10 +222,6 @@ void dsv41_nvfp4_g16_to_mxfp4_g32(const uint8_t * packed_in,
                                   int64_t         rows,
                                   int64_t         half_cols,
                                   int64_t         scale_cols) {
-    static constexpr float kE2M1[16] = {
-         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
     if (!packed_in || !scale_fp8 || !packed_out || !scale_e8m0_out || rows <= 0 || half_cols <= 0 || scale_cols <= 0) {
         return;
     }
@@ -256,135 +230,74 @@ void dsv41_nvfp4_g16_to_mxfp4_g32(const uint8_t * packed_in,
     const int64_t grp_in = width / scale_cols;
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (dsv41_fast_pack_enabled() && grp_in == 16 && __builtin_cpu_supports("avx2")) {
+    if (grp_in == 16 && __builtin_cpu_supports("avx2")) {
         nvfp4_g16_to_mxfp4_g32_avx2(packed_in, scale_fp8, scale2, packed_out, scale_e8m0_out,
                                     rows, half_cols, scale_cols, get_pack_luts());
         return;
     }
 #endif
-    if (dsv41_fast_pack_enabled()) {
-        const auto & luts = get_pack_luts();
-        for (int64_t r = 0; r < rows; ++r) {
-            const uint8_t * pin  = packed_in + r * half_cols;
-            const uint8_t * sin  = scale_fp8 + r * scale_cols;
-            uint8_t *       pout = packed_out + r * half_cols;
-            uint8_t *       sout = scale_e8m0_out + r * g32;
-
-            if (grp_in == 16) {
-                for (int64_t g = 0; g < g32; ++g) {
-                    const uint8_t * p0 = pin + g * 16;
-                    uint8_t *       q0 = pout + g * 16;
-                    const float     s0 = luts.fp8_f32[sin[g * 2]] * scale2;
-                    const float     s1 = luts.fp8_f32[sin[g * 2 + 1]] * scale2;
-
-                    float max_m0 = 0.0f;
-                    for (int i = 0; i < 8; ++i) {
-                        const float m = luts.byte_max_e2m1[p0[i]];
-                        if (m > max_m0) max_m0 = m;
-                    }
-                    float max_m1 = 0.0f;
-                    for (int i = 8; i < 16; ++i) {
-                        const float m = luts.byte_max_e2m1[p0[i]];
-                        if (m > max_m1) max_m1 = m;
-                    }
-                    const float a0   = max_m0 * std::fabs(s0);
-                    const float a1   = max_m1 * std::fabs(s1);
-                    const float amax = (a0 > a1) ? a0 : a1;
-
-                    float inv_s = 1.0f;
-                    sout[g]     = compute_e8m0_scale_fast(amax, 6.0f, inv_s);
-
-                    uint8_t map0[16];
-                    uint8_t map1[16];
-                    build_e2m1_nibble_map(s0 * inv_s, map0);
-                    build_e2m1_nibble_map(s1 * inv_s, map1);
-                    for (int i = 0; i < 8; ++i) {
-                        const uint8_t b = p0[i];
-                        q0[i]           = static_cast<uint8_t>((map0[b >> 4] << 4) | map0[b & 0x0Fu]);
-                    }
-                    for (int i = 8; i < 16; ++i) {
-                        const uint8_t b = p0[i];
-                        q0[i]           = static_cast<uint8_t>((map1[b >> 4] << 4) | map1[b & 0x0Fu]);
-                    }
-                }
-            } else {
-                for (int64_t g = 0; g < g32; ++g) {
-                    const uint8_t * p0 = pin + g * 16;
-                    uint8_t *       q0 = pout + g * 16;
-                    const float     s0 = luts.fp8_f32[sin[g]] * scale2;
-                    float           max_m = 0.0f;
-                    for (int i = 0; i < 16; ++i) {
-                        const float m = luts.byte_max_e2m1[p0[i]];
-                        if (m > max_m) max_m = m;
-                    }
-                    float inv_s = 1.0f;
-                    sout[g]     = compute_e8m0_scale_fast(max_m * std::fabs(s0), 6.0f, inv_s);
-                    uint8_t map0[16];
-                    build_e2m1_nibble_map(s0 * inv_s, map0);
-                    for (int i = 0; i < 16; ++i) {
-                        const uint8_t b = p0[i];
-                        q0[i]           = static_cast<uint8_t>((map0[b >> 4] << 4) | map0[b & 0x0Fu]);
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    // Verified reference scalar fallback (GGML_AXERA_FAST_PACK=0).
+    const auto & luts = get_pack_luts();
     for (int64_t r = 0; r < rows; ++r) {
         const uint8_t * pin  = packed_in + r * half_cols;
         const uint8_t * sin  = scale_fp8 + r * scale_cols;
         uint8_t *       pout = packed_out + r * half_cols;
         uint8_t *       sout = scale_e8m0_out + r * g32;
-        float           buf[32];
 
-        for (int64_t g = 0; g < g32; ++g) {
-            const int64_t base_b = g * 16;
-            float         amax   = 0.0f;
-            if (grp_in == 16) {
-                const float s0 = fp8_e4m3_to_f32(sin[g * 2]) * scale2;
-                const float s1 = fp8_e4m3_to_f32(sin[g * 2 + 1]) * scale2;
+        if (grp_in == 16) {
+            for (int64_t g = 0; g < g32; ++g) {
+                const uint8_t * p0 = pin + g * 16;
+                uint8_t *       q0 = pout + g * 16;
+                const float     s0 = luts.fp8_f32[sin[g * 2]] * scale2;
+                const float     s1 = luts.fp8_f32[sin[g * 2 + 1]] * scale2;
+
+                float max_m0 = 0.0f;
                 for (int i = 0; i < 8; ++i) {
-                    const uint8_t byte = pin[base_b + i];
-                    const float   v0   = kE2M1[byte & 0x0Fu] * s0;
-                    const float   v1   = kE2M1[byte >> 4] * s0;
-                    buf[i * 2]         = v0;
-                    buf[i * 2 + 1]     = v1;
-                    amax               = std::max(amax, std::max(std::fabs(v0), std::fabs(v1)));
+                    const float m = luts.byte_max_e2m1[p0[i]];
+                    if (m > max_m0) max_m0 = m;
+                }
+                float max_m1 = 0.0f;
+                for (int i = 8; i < 16; ++i) {
+                    const float m = luts.byte_max_e2m1[p0[i]];
+                    if (m > max_m1) max_m1 = m;
+                }
+                const float a0   = max_m0 * std::fabs(s0);
+                const float a1   = max_m1 * std::fabs(s1);
+                const float amax = (a0 > a1) ? a0 : a1;
+
+                float inv_s = 1.0f;
+                sout[g]     = compute_e8m0_scale_fast(amax, 6.0f, inv_s);
+
+                uint8_t map0[16];
+                uint8_t map1[16];
+                build_e2m1_nibble_map(s0 * inv_s, map0);
+                build_e2m1_nibble_map(s1 * inv_s, map1);
+                for (int i = 0; i < 8; ++i) {
+                    const uint8_t b = p0[i];
+                    q0[i]           = static_cast<uint8_t>((map0[b >> 4] << 4) | map0[b & 0x0Fu]);
                 }
                 for (int i = 8; i < 16; ++i) {
-                    const uint8_t byte = pin[base_b + i];
-                    const float   v0   = kE2M1[byte & 0x0Fu] * s1;
-                    const float   v1   = kE2M1[byte >> 4] * s1;
-                    buf[i * 2]         = v0;
-                    buf[i * 2 + 1]     = v1;
-                    amax               = std::max(amax, std::max(std::fabs(v0), std::fabs(v1)));
+                    const uint8_t b = p0[i];
+                    q0[i]           = static_cast<uint8_t>((map1[b >> 4] << 4) | map1[b & 0x0Fu]);
                 }
-            } else {
-                const float s0 = fp8_e4m3_to_f32(sin[g]) * scale2;
+            }
+        } else {
+            for (int64_t g = 0; g < g32; ++g) {
+                const uint8_t * p0 = pin + g * 16;
+                uint8_t *       q0 = pout + g * 16;
+                const float     s0 = luts.fp8_f32[sin[g]] * scale2;
+                float           max_m = 0.0f;
                 for (int i = 0; i < 16; ++i) {
-                    const uint8_t byte = pin[base_b + i];
-                    const float   v0   = kE2M1[byte & 0x0Fu] * s0;
-                    const float   v1   = kE2M1[byte >> 4] * s0;
-                    buf[i * 2]         = v0;
-                    buf[i * 2 + 1]     = v1;
-                    amax               = std::max(amax, std::max(std::fabs(v0), std::fabs(v1)));
+                    const float m = luts.byte_max_e2m1[p0[i]];
+                    if (m > max_m) max_m = m;
                 }
-            }
-
-            int exp_i = 0;
-            if (amax > 0.0f) {
-                exp_i = static_cast<int>(std::ceil(std::log2(amax / 6.0f)));
-                if (exp_i < -127) exp_i = -127;
-                if (exp_i > 127) exp_i = 127;
-            }
-            sout[g]           = static_cast<uint8_t>(exp_i + 127);
-            const float inv_s = std::ldexp(1.0f, -exp_i);
-            for (int i = 0; i < 16; ++i) {
-                const uint8_t q0 = encode_e2m1(buf[i * 2] * inv_s);
-                const uint8_t q1 = encode_e2m1(buf[i * 2 + 1] * inv_s);
-                pout[base_b + i] = static_cast<uint8_t>((q1 << 4) | (q0 & 0x0Fu));
+                float inv_s = 1.0f;
+                sout[g]     = compute_e8m0_scale_fast(max_m * std::fabs(s0), 6.0f, inv_s);
+                uint8_t map0[16];
+                build_e2m1_nibble_map(s0 * inv_s, map0);
+                for (int i = 0; i < 16; ++i) {
+                    const uint8_t b = p0[i];
+                    q0[i]           = static_cast<uint8_t>((map0[b >> 4] << 4) | map0[b & 0x0Fu]);
+                }
             }
         }
     }
@@ -459,18 +372,6 @@ inline uint8_t encode_fp8_e4m3fn_fast(float v) {
     if (q <= 0) return sign;
     if (q >= 8) return static_cast<uint8_t>(sign | 0x08u);
     return static_cast<uint8_t>(sign | static_cast<uint8_t>(q));
-}
-
-inline uint8_t compute_e8m0_scale(float amax, float max_repr, float & inv_scale_out) {
-    if (amax == 0.0f) {
-        inv_scale_out = 1.0f;
-        return 127u;
-    }
-    int exp_i = static_cast<int>(std::ceil(std::log2(static_cast<double>(amax / max_repr))));
-    if (exp_i < -127) exp_i = -127;
-    if (exp_i > 127) exp_i = 127;
-    inv_scale_out = std::ldexp(1.0f, -exp_i);
-    return static_cast<uint8_t>(exp_i + 127);
 }
 
 }  // namespace

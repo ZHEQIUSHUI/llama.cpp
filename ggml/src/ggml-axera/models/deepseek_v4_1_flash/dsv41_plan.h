@@ -46,7 +46,6 @@ struct dsv41_layer_spec {
     int              ratio            = 0;
     int              kv_source        = -1;
     int              selection_source = -1;
-    bool             has_engram       = false;
     bool             is_dspark_tap    = false;  // layers 37, 38, 39
 };
 
@@ -79,24 +78,14 @@ enum class dsv41_weight_precision {
     NVFP4   = 3,
 };
 
-bool                   dsv41_tribucket_enabled();
-bool                   dsv41_prefill_skip_tail_enabled();
-bool                   dsv41_fast_pack_enabled();
 int                    dsv41_load_threads();
 int                    dsv41_bucket_index(int rows);
 int                    dsv41_exact_bucket_index(int rows);
-int                    dsv41_bucket_rows(int rows);
 dsv41_lm_head_fmt      dsv41_resolve_lm_head_fmt_from_env();
 dsv41_weight_precision dsv41_resolve_precision_from_env();
 bool                   dsv41_ngram_draft_enabled();
 bool                   dsv41_dspark_draft_enabled();
-bool                   dsv41_adaptive_draft_enabled();
-std::array<int, 4>     dsv41_parse_draft_k_table(const char * spec);
 int                    dsv41_adaptive_draft_k(int active_seqs, int user_n_max);
-bool                   dsv41_batched_attn_enabled();
-bool                   dsv41_batched_mtp_enabled();
-bool                   dsv41_zero_replay_carry_enabled();
-bool                   dsv41_iso_zerocopy_enabled();
 
 struct dsv41_tribucket_step {
     int  start_pos      = 0;
@@ -104,8 +93,6 @@ struct dsv41_tribucket_step {
     int  replay_tokens  = 0;
     int  bucket_rows    = 8;
     int  bucket_idx     = 0;
-    bool carry_replayed = false;
-    bool is_final_chunk = false;
 };
 
 struct dsv41_tribucket_plan {
@@ -156,21 +143,15 @@ struct dsv41_neulink_patch_meta {
 
 struct dsv41_aot_manifest {
     int                                                          schema_version         = 0;
-    int                                                          entry_count            = 0;
     int                                                          mapped_entries         = 0;
-    int                                                          optional_entries       = 0;
     int                                                          context_len            = 4096;
-    int                                                          slab                   = 256;
     int                                                          max_bucket_rows        = 32;
     bool                                                         dspark_v2              = false;
     bool                                                         has_mxfp8_lm_head      = false;
     bool                                                         has_batched_attn       = false;
     bool                                                         has_batched_attn_carry = false;
-    bool                                                         has_batched_mtp        = false;
-    bool                                                         has_batched_mtp8       = false;
     bool                                                         has_neulink_fused      = false;
     std::map<std::string, std::string>                           shared_roles;
-    std::map<std::string, std::string>                           optional_roles;
     std::vector<std::map<std::string, std::string>>              rank_roles;
     std::map<std::string, dsv41_neulink_patch_meta>              shared_neulink_meta;
     std::vector<std::map<std::string, dsv41_neulink_patch_meta>> rank_neulink_meta;
@@ -184,8 +165,6 @@ struct dsv41_batched_seq_item {
 };
 
 struct dsv41_batched_ratio_meta {
-    int                  cap_per_seq = 0;
-    int                  trash_row   = 0;
     int                  n_pairs     = 0;
     std::vector<int32_t> main_base;
     std::vector<int32_t> valid_lengths;
@@ -216,8 +195,20 @@ int  dsv41_kv_pool_capacity(int context_len, int max_bucket, int ratio);
 bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv41_aot_manifest & out);
 bool dsv41_load_aot_manifest_file(const std::string & path, int world, dsv41_aot_manifest & out);
 
+constexpr int DSV41_LM_TOPK_PER_RANK = 256;
+
+struct dsv41_row_topk {
+    bool     valid   = false;
+    int32_t  n_ranks = 0;
+    uint16_t val[4][DSV41_LM_TOPK_PER_RANK]{};
+    int32_t  idx[4][DSV41_LM_TOPK_PER_RANK]{};
+};
+
 void dsv41_write_output_logits_row(float * row_logits, int32_t vocab_size,
                                    int32_t best_id, float best_val, bool clear_background = true);
+void dsv41_write_output_logits_row_topk(float * row_logits, int32_t vocab_size,
+                                        const dsv41_row_topk & topk,
+                                        int32_t best_id, float best_val, bool clear_background = true);
 
 // Quantization & weight packing kernels (implemented in dsv41_quant.cpp).
 void dsv41_nvfp4_g16_to_mxfp4_g32(const uint8_t * packed_in, const uint8_t * scale_fp8, float scale2,
