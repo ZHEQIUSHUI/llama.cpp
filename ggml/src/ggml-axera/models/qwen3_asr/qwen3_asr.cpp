@@ -213,13 +213,16 @@ ggml_status qwen3_asr::compute(ggml_cgraph * g) {
         axera_timer   tm("audio mel (host)");
         const float * mel = (const float *) inp->data;
         auto *        x   = (ggml_bf16_t *) X->vir;
-        axera_host_pool().run(n * CH, [&](int64_t f) {
-            float row[128] = {};
-            for (int64_t h = 0; f < NF && h < MEL; ++h) {
+        axera_host_pool().run(NF, [&](int64_t f) {
+            float row[128];
+            for (int64_t h = 0; h < MEL; ++h) {
                 row[h] = mel[h * NF + f];
             }
             ggml_fp32_to_bf16_row(row, x + f * MEL, MEL);
         });
+        if (NF < n * CH) {
+            memset(x + NF * MEL, 0, (size_t) (n * CH - NF) * MEL * sizeof(ggml_bf16_t));
+        }
         X->flush(X->vir, k.in_bytes("mel"));
     }
     ggml_tensor * out = g->nodes[g->n_nodes - 1];

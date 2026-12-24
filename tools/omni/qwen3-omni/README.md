@@ -7,13 +7,15 @@ changes. Use the complete patch or the prepared source tree. The matching graph
 sources live in `ZHEQIUSHUI/ax-dsl-kernels` under `models/qwen3_omni_30b_a3b`.
 
 Use one text instruction, one recording, one still image or a combination of
-them in a single request. The default output is text. Pass `--speech` to
-produce the text answer and a 24 kHz mono WAV from the same generation.
-The Thinker has 4,096 positions including the answer. The launcher caps images
-at 384 merged positions. The Talker has a separate 2,048-row budget. See the
-[speech integration guide](speech/README.md) for the tighter input bound,
-weight export and both backends. Video and concurrent inference are out of scope.
-Text R1 names the original text-output benchmark only.
+them in a single request, or serve up to 16 concurrent multimodal slots via
+`llama-server`. The default output is text. Pass `--speech` to produce the text
+answer and a 24 kHz mono WAV from the same generation. The Thinker uses a
+128-page (32,768-position) unified BF16 KV pool (`CTX=4096..32768`,
+`NP=1..16` in server mode with lazy-loaded B=4/8/16 online-argmax decode
+kernels). The launcher caps images at 384 merged positions. The Talker has a
+separate 2,048-row budget. See the [speech integration guide](speech/README.md)
+for the tighter input bound, weight export and both backends. Video is out of
+scope. Text R1 names the original single-sequence text-output benchmark only.
 
 ## Components
 
@@ -23,10 +25,14 @@ Text R1 names the original text-output benchmark only.
   embeddings and multimodal positions. The exact JPEG path checks eligibility
   and retains the standard decoder for other inputs.
 - `src/llama-batch.*` and `src/llama-graph.cpp` carry mixed token and embedding
-  batches. `ggml/src/ggml-axera` binds the eight graphs and selects a Prefill
-  width after accounting for partial KV page replay. A final-position request
-  can use the smallest suitable single-output graph. Multi-output batches use
-  the wide profile.
+  batches. `ggml/src/ggml-axera` binds the 16 Thinker graphs (8 Prefill widths
+  `256..4096`, online-argmax `decode` B=1 and lazy-loaded `decode.batch4/8/16`,
+  audio encoder, and multi-resolution `vit_512/1024/1536`), manages unified
+  multi-slot KV pools (`--kv-unified`, `-np 1..16`), and enables zero-copy
+  greedy decoding (`argmax_state`) with automatic non-greedy fallback.
+- `tools/mtmd` includes Radix-5 Winograd + 8-thread NEON audio Mel acceleration
+  and parallel audio/image tokenization; `tools/server` supports fast block
+  base64 decoding and zero-copy `file://` media loading (`--media-path`).
 - `runner.cpp` implements `omni-text`, the persistent benchmark executable.
   Each request clears KV, runs a single packed batch, selects greedy tokens
   and records the input layout, KV positions and stage timings. Each `DONE`

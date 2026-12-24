@@ -27,6 +27,8 @@
 #include "omni-prefill.h"
 #include "omni-input.h"
 #include "../../core/seqstate.h"
+#include "../../core/unified_runs.h"
+#include "../../core/argmax_state.h"
 #include "../../core/quant.h"
 #include "../../ops/ops.h"
 #include "../../ops/llm.h"
@@ -176,16 +178,28 @@ class moe_gqa final : public model, public seq_model {
     std::vector<prefill_profile> profiles;
     bool last_only = false;
 
-    std::vector<call>      pre, pre_small, dec, bdec;
+    struct bdec_profile {
+        std::string       role;
+        int               rows;
+        std::vector<call> calls;
+    };
+    std::vector<bdec_profile> bdec_profiles;
+
+    std::vector<call>      pre, pre_small, dec;
     std::vector<axera_cmm> route_cmm;  // the kernels' top-k expert ids: 0 big, 1 small
 
-    // multi-slot concurrency (role decode.batch with -np > 1)
-    bool                 multi_slot = false;
-    int                  bdec_rows = 0;
-    int                  n_slots = 1;
-    int                  pages_per_slot = 0;
-    int                  kv_trash_page = 0;
-    std::vector<int64_t> slot_cell;
+    // multi-slot concurrency (roles decode.batch* with -np > 1)
+    bool                              multi_slot = false;
+    int                               bdec_rows = 0;
+    int                               n_slots = 1;
+    int                               pages_per_slot = 0;
+    int                               kv_trash_page = 0;
+    std::vector<int64_t>              slot_cell;
+    std::vector<int32_t>              slot_last_t;
+    std::vector<std::vector<int32_t>> slot_pos_t;
+    std::vector<int32_t>              unified_sids_buf;
+    std::vector<unified_slot_state>   unified_state_buf;
+    std::vector<unified_slot_run>     unified_runs_buf;
 
     std::vector<uint16_t>     xbuf;
     std::vector<ggml_bf16_t>  input_rows;
@@ -196,7 +210,8 @@ class moe_gqa final : public model, public seq_model {
     int                       last_seq_status = 0;
 
     // the output head computed by the last kernel call
-    int head_first = 0, head_n = 0;
+    int  head_first = 0, head_n = 0;
+    bool head_logits_valid = true;
     // a small batch replayed through decode collects its per-row logits here
     std::vector<float> small_logits;
     bool               small_head = false;
@@ -206,8 +221,42 @@ class moe_gqa final : public model, public seq_model {
                n == "cache_location" || n == "request_count" || n == "valid_kv_len" || n == "head_x" ||
                n == "head_rows" || n == "head_run" || n == "layer0_run" || n == "body_run" || n == "deepstack" ||
                n == "ds_run" || (!rope_table && (n == "cos" || n == "sin")) || n == "head_logits" ||
-               n == "head_ids" || n == "head_topk_v" || n == "head_topk_i" || n == "head_vmax" ||
-               n == "head_sumexp" || n == "valid_tokens" || starts_with(n, "dbg_");
+               n == "head_ids" || n == "head_top_vals" || n == "head_topk_v" || n == "head_topk_i" ||
+               n == "head_vmax" || n == "head_sumexp" || n == "valid_tokens" || starts_with(n, "dbg_");
+    }
+    void record_slot_cells(int slot, int64_t c0, int len, const int32_t * p4_r0) {
+        if (slot < 0 || slot >= n_slots || len <= 0) {
+            return;
+        }
+        auto & pts = slot_pos_t[(size_t) slot];
+        const size_t need_n = (size_t) (c0 + len);
+        if (pts.size() < need_n) {
+            pts.resize(need_n, 0);
+        }
+        for (int k = 0; k < len; ++k) {
+            pts[(size_t) (c0 + k)] = p4_r0[(size_t) k * 4];
+        }
+        slot_cell[(size_t) slot]   = c0 + len;
+        slot_last_t[(size_t) slot] = p4_r0[(size_t) (len - 1) * 4];
+    }
+    int64_t pos_to_cell(int slot, int32_t pos_t) const {
+        if (slot < 0 || slot >= n_slots || pos_t <= 0) {
+            return 0;
+        }
+        const auto & pts = slot_pos_t[(size_t) slot];
+        const int64_t lim = std::min<int64_t>(slot_cell[(size_t) slot], (int64_t) pts.size());
+        int64_t c = 0;
+        while (c < lim && pts[(size_t) c] < pos_t) {
+            ++c;
+        }
+        return c;
+    }
+    void reset_all_slots() {
+        slot_cell.assign((size_t) n_slots, 0);
+        slot_last_t.assign((size_t) n_slots, -1);
+        for (auto & v : slot_pos_t) {
+            v.clear();
+        }
     }
     void init(const std::map<std::string, ggml_tensor *> & t, const ggml_tensor * rope_node,
               const ggml_tensor * inp_pos);
@@ -217,8 +266,11 @@ class moe_gqa final : public model, public seq_model {
     void run_prefill_page(int64_t cell, int rows, const uint16_t * x, const int32_t * p4, int64_t batch_cell0,
                           bool need_head, int pbase = 0, const std::vector<int> * head_sel = nullptr,
                           bool small = false);
-    void run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p4, int pbase = 0);
-    void run_batch_decode(int n, const int * slots, const int64_t * slot_cells, const uint16_t * x, const int32_t * p4);
+    void run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p4, int pbase = 0,
+                        bool invalidate_logits = true);
+    void run_batch_decode(int n, const int * slots, const int64_t * slot_cells, const uint16_t * x, const int32_t * p4,
+                          bool invalidate_logits = true);
+    bdec_profile & select_bdec_profile(int n);
     ggml_status compute_multi_slot(ggml_cgraph * g, ggml_tensor * logits, const std::vector<ggml_bf16_t> & xb, int T,
                                    const ggml_tensor * k_idxs, const ggml_tensor * kqm);
     const int32_t * output_rows(ggml_cgraph * g, int n_out, int T);
@@ -273,12 +325,7 @@ static const io_desc * find_io(const std::vector<io_desc> & v, const std::string
 // and the number of output positions may shrink. Weight banks and KV remain identical.
 static int checked_prefill_width(const kernel_desc & full, const kernel_desc & compact, int heads) {
     const auto * x = find_io(compact.in, "x");
-    GGML_ASSERT(x && x->shape.size() == 2);
-    if (compact.role == "prefill_medium" || compact.role == "prefill_last") {
-        GGML_ASSERT(heads == 1 && x->shape[0] == (compact.role == "prefill_medium" ? 1536 : WP_MAX));
-    } else {
-        GGML_ASSERT(x->shape[0] == 1024 || x->shape[0] == PG);
-    }
+    GGML_ASSERT(x && x->shape.size() == 2 && x->shape[0] > 0 && x->shape[0] <= WP_MAX && x->shape[0] % PG == 0);
     const int width = (int) x->shape[0];
     auto check = [&](const std::vector<io_desc> & base, const std::vector<io_desc> & small) {
         GGML_ASSERT(base.size() == small.size());
@@ -314,13 +361,39 @@ void moe_gqa::init(const std::map<std::string, ggml_tensor *> & t, const ggml_te
     // Omni's single-head profiles share the full workspace. Other families use a separate small workspace.
     const bool is_omni = man.model == "qwen3_omni_moe";
     const kernel * pks = !is_omni && man.has("prefill_small") ? &man.get("prefill_small") : nullptr;
-    multi_slot = !is_omni && man.has("decode.batch") && axera_n_seq_max() > 1;
-    const kernel * bk = nullptr;
+    // Discover all decode.batch* bucket kernels (e.g. decode.batch4, decode.batch, decode.batch16)
+    // using descriptors first so lazy buckets larger than needed for -np never load into NPU memory.
+    struct bdec_cand {
+        std::string    role;
+        int            rows;
+        const kernel * k;
+    };
+    std::vector<bdec_cand> bdec_cands;
+    if (axera_n_seq_max() > 1) {
+        const int want_slots = (int) axera_n_seq_max();
+        std::vector<std::pair<int, std::string>> raw_cands;
+        for (const auto & [role, kd] : man.kernels) {
+            if (role != "decode.batch" && role.rfind("decode.batch", 0) != 0) {
+                continue;
+            }
+            const io_desc * bvl = find_io(kd.in, "valid_kv_len");
+            GGML_ASSERT(bvl && !bvl->shape.empty() && bvl->shape[0] > 1 && bvl->shape[0] <= 16);
+            raw_cands.push_back({ (int) bvl->shape[0], role });
+        }
+        std::sort(raw_cands.begin(), raw_cands.end());
+        for (const auto & [rows, role] : raw_cands) {
+            bdec_cands.push_back({ role, rows, &man.get(role) });
+            if (rows >= want_slots) {
+                break;  // smallest sufficient top bucket reached; skip loading wider unused buckets
+            }
+        }
+    }
+    multi_slot = !bdec_cands.empty() && axera_n_seq_max() > 1;
     if (multi_slot) {
-        bk = &man.get("decode.batch");
-        const io_desc * bvl = find_io(bk->desc->in, "valid_kv_len");
-        GGML_ASSERT(bvl && !bvl->shape.empty() && bvl->shape[0] > 1);
-        bdec_rows = (int) bvl->shape[0];
+        for (size_t i = 1; i < bdec_cands.size(); ++i) {
+            GGML_ASSERT(bdec_cands[i].rows > bdec_cands[i - 1].rows);
+        }
+        bdec_rows = bdec_cands.back().rows;
         n_slots   = (int) axera_n_seq_max();
         GGML_ASSERT(n_slots > 1 && n_slots <= bdec_rows && bdec_rows <= 16);
     }
@@ -447,8 +520,8 @@ void moe_gqa::init(const std::map<std::string, ggml_tensor *> & t, const ggml_te
     };
     size_t route_bytes = 0, hidden_b = (size_t) WP_MAX * H * sizeof(ggml_bf16_t);
     std::vector<const kernel_desc *> io_descs = { pk.desc, dk.desc };
-    if (bk) {
-        io_descs.push_back(bk->desc);
+    for (const auto & bc : bdec_cands) {
+        io_descs.push_back(bc.k->desc);
     }
     for (const auto * desc : io_descs) {
         for (const auto & d : desc->in) {
@@ -548,6 +621,10 @@ void moe_gqa::init(const std::map<std::string, ggml_tensor *> & t, const ggml_te
         kv_trash_page  = kv_pages - 1;
         cells          = (int64_t) pages_per_slot * PG;
         slot_cell.assign((size_t) n_slots, 0);
+        slot_last_t.assign((size_t) n_slots, -1);
+        slot_pos_t.assign((size_t) n_slots, {});
+        unified_state_buf.resize((size_t) n_slots);
+        unified_runs_buf.reserve((size_t) n_slots * 2);
     }
     GGML_ASSERT((int) kv_layer.size() == LAYERS);
 
@@ -568,22 +645,42 @@ void moe_gqa::init(const std::map<std::string, ggml_tensor *> & t, const ggml_te
     }
     profiles.clear();
     if (is_omni) {
-        for (const char * role : { "prefill_tiny", "prefill_small", "prefill_medium", "prefill_last" }) {
-            if (!man.has(role)) continue;
+        struct cand {
+            std::string role;
+            int         width;
+            int         heads;
+        };
+        std::vector<cand> cands;
+        for (const auto & [role, kd] : man.kernels) {
+            if (role.rfind("prefill_", 0) != 0) continue;
             GGML_ASSERT(!rope_table && kv_pools);
             const kernel & k = man.get(role);
             const auto * hr = find_io(k.desc->in, "head_rows");
             GGML_ASSERT(hr && hr->shape.size() == 1 && (hr->shape[0] == 1 || hr->shape[0] == head_rows_n));
             const int heads = (int) hr->shape[0];
             const int width = checked_prefill_width(*pk.desc, *k.desc, heads);
-            GGML_ASSERT(profiles.empty() || profiles.back().width < width);
-            profiles.push_back({width, heads, {}});
-            bind_calls(profiles.back().calls, k, true, io, route_big);
+            cands.push_back({ role, width, heads });
+        }
+        std::sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) {
+            return a.width != b.width ? a.width < b.width : a.heads < b.heads;
+        });
+        for (const auto & c : cands) {
+            GGML_ASSERT(profiles.empty() ||
+                        profiles.back().width < c.width ||
+                        (profiles.back().width == c.width && profiles.back().heads < c.heads));
+            profiles.push_back({ c.width, c.heads, {} });
+            bind_calls(profiles.back().calls, man.get(c.role), true, io, route_big);
+            GGML_LOG_INFO("%s: prefill profile %s: width=%d heads=%d\n",
+                          tag.c_str(), c.role.c_str(), c.width, c.heads);
         }
     }
     bind_calls(dec, dk, false, io, route_big);
-    if (bk) {
-        bind_calls(bdec, *bk, false, io, route_big);
+    bdec_profiles.clear();
+    for (const auto & bc : bdec_cands) {
+        bdec_profiles.push_back({ bc.role, bc.rows, {} });
+        bind_calls(bdec_profiles.back().calls, *bc.k, false, io, route_big);
+        GGML_LOG_INFO("%s: batch decode profile %s: rows=%d\n",
+                      tag.c_str(), bc.role.c_str(), bc.rows);
     }
 
     seq = std::make_unique<seqstate>(*this, seq_config_env(1));
@@ -593,10 +690,15 @@ void moe_gqa::init(const std::map<std::string, ggml_tensor *> & t, const ggml_te
         for (const auto & [n, b] : c) bytes += b->size;
     }
     if (multi_slot) {
+        std::string buckets;
+        for (const auto & bp : bdec_profiles) {
+            if (!buckets.empty()) buckets += '/';
+            buckets += std::to_string(bp.rows);
+        }
         GGML_LOG_INFO("%s: %d layers, %d groups, %d prefill calls, KV %d of %d pages (%d slots x %d pages), "
-                      "batch decode %d, banks %.2f GiB, cells/slot %lld\n",
+                      "batch decode [%s] (max %d), banks %.2f GiB, cells/slot %lld\n",
                       tag.c_str(), LAYERS, (int) groups.size(), pre_calls, kv_pages, NP, n_slots, pages_per_slot,
-                      bdec_rows, bytes / 1073741824.0, (long long) cells);
+                      buckets.c_str(), bdec_rows, bytes / 1073741824.0, (long long) cells);
     } else {
         GGML_LOG_INFO("%s: %d layers, %d groups, %d prefill calls, prefill rows %d/%d, KV %d of %d pages, "
                       "banks %.2f GiB, cells %lld\n",
@@ -1024,7 +1126,7 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
     GGML_ASSERT(want > 0 && want <= rows);
     int take = 0, hr0 = 0;
     axera_cmm & hx = bufs.at("head_x");
-    memset(hx->vir, 0, hx->size);
+    memset(hx->vir, 0, (size_t) heads * H * sizeof(uint16_t));
     int32_t * hrb = (int32_t *) bufs.at("head_rows")->vir;
     if (head_sel) {
         take = (int) head_sel->size();
@@ -1037,7 +1139,7 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
         hr0  = rows - take;
         for (int r = 0; r < heads; ++r) hrb[r] = r < take ? hr0 + r : hr0;
     }
-    bufs.at("head_rows")->flush();
+    bufs.at("head_rows")->flush(hrb, (size_t) heads * sizeof(*hrb));
 
     const double pack_ms = timing ? elapsed(begin) : 0;
     auto head_run = bufs.find("head_run"), layer0_run = bufs.find("layer0_run"), body_run = bufs.find("body_run");
@@ -1080,7 +1182,8 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
     head_first = (int) (cell + hr0 - batch_cell0);
     head_n     = take;
     small_head = false;
-    if (need_head && take > 0) {
+    head_logits_valid = need_head && take > 0;
+    if (head_logits_valid) {
         axera_cmm & hl = bufs.at("head_logits");
         hl->invalidate(hl->vir, (size_t) take * VOCAB * sizeof(float));
     }
@@ -1096,7 +1199,8 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
     }
 }
 
-void moe_gqa::run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p4, int pbase) {
+void moe_gqa::run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p4, int pbase,
+                             bool invalidate_logits) {
     active_io = &io;
     // the IO buffers are sized for a prefill page; a decode row writes a few bytes of each and cleans only those
     auto put = [&](const char * n, const void * v, size_t bytes) {
@@ -1140,26 +1244,41 @@ void moe_gqa::run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p
     }
     GGML_ASSERT(dec.size() == 1);
     dec[0].k->run(dec[0].in, dec[0].out, "decode");
-    axera_cmm & hl = io.at("head_logits");
-    hl->invalidate(hl->vir, VOCAB * sizeof(float));
+    head_logits_valid = invalidate_logits;
+    if (invalidate_logits) {
+        axera_cmm & hl = io.at("head_logits");
+        hl->invalidate(hl->vir, VOCAB * sizeof(float));
+    }
     head_first = 0;  // the decode batch is one row: its logits row is batch row 0
     head_n     = 1;
     small_head = false;
 }
 
+moe_gqa::bdec_profile & moe_gqa::select_bdec_profile(int n) {
+    GGML_ASSERT(!bdec_profiles.empty() && n > 0 && n <= bdec_rows);
+    for (auto & p : bdec_profiles) {
+        if (p.rows >= n) {
+            return p;
+        }
+    }
+    return bdec_profiles.back();
+}
+
 void moe_gqa::run_batch_decode(int n, const int * slots, const int64_t * slot_cells, const uint16_t * x,
-                               const int32_t * p4) {
-    GGML_ASSERT(n > 0 && n <= bdec_rows && bdec.size() == 1);
+                               const int32_t * p4, bool invalidate_logits) {
+    bdec_profile & prof = select_bdec_profile(n);
+    const int br = prof.rows;
+    GGML_ASSERT(n > 0 && n <= br && prof.calls.size() == 1);
     active_io = &io;
     axera_cmm & xi = io.at("x");
     uint16_t * xb = (uint16_t *) xi->vir;
     for (int r = 0; r < n; ++r) {
         memcpy(xb + (size_t) r * H, x + (size_t) r * IN, (size_t) H * sizeof(uint16_t));
     }
-    if (n < bdec_rows) {
-        memset(xb + (size_t) n * H, 0, (size_t) (bdec_rows - n) * H * sizeof(uint16_t));
+    if (n < br) {
+        memset(xb + (size_t) n * H, 0, (size_t) (br - n) * H * sizeof(uint16_t));
     }
-    xi->flush(xi->vir, (size_t) bdec_rows * H * sizeof(uint16_t));
+    xi->flush(xi->vir, (size_t) br * H * sizeof(uint16_t));
 
     if (!rope_table) {
         axera_cmm & ci = io.at("cos");
@@ -1169,12 +1288,12 @@ void moe_gqa::run_batch_decode(int n, const int * slots, const int64_t * slot_ce
         for (int r = 0; r < n; ++r) {
             mrope_cache(cs + (size_t) r * (HD / 2), sn + (size_t) r * (HD / 2), p4 + (size_t) r * 4, fam->rope_base);
         }
-        if (n < bdec_rows) {
-            memset(cs + (size_t) n * (HD / 2), 0, (size_t) (bdec_rows - n) * (HD / 2) * sizeof(float));
-            memset(sn + (size_t) n * (HD / 2), 0, (size_t) (bdec_rows - n) * (HD / 2) * sizeof(float));
+        if (n < br) {
+            memset(cs + (size_t) n * (HD / 2), 0, (size_t) (br - n) * (HD / 2) * sizeof(float));
+            memset(sn + (size_t) n * (HD / 2), 0, (size_t) (br - n) * (HD / 2) * sizeof(float));
         }
-        ci->flush(ci->vir, (size_t) bdec_rows * (HD / 2) * sizeof(float));
-        si->flush(si->vir, (size_t) bdec_rows * (HD / 2) * sizeof(float));
+        ci->flush(ci->vir, (size_t) br * (HD / 2) * sizeof(float));
+        si->flush(si->vir, (size_t) br * (HD / 2) * sizeof(float));
     }
 
     axera_cmm & req = io.at("request_count");
@@ -1191,7 +1310,7 @@ void moe_gqa::run_batch_decode(int n, const int * slots, const int64_t * slot_ce
     int32_t * cl  = (int32_t *) cloc->vir;
     int32_t cur = 0;
     ind[0] = 0;
-    for (int r = 0; r < bdec_rows; ++r) {
+    for (int r = 0; r < br; ++r) {
         if (r < n) {
             const int     pbase = slots[r] * pages_per_slot;
             const int64_t c     = slot_cells[r];
@@ -1211,19 +1330,22 @@ void moe_gqa::run_batch_decode(int n, const int * slots, const int64_t * slot_ce
             cl[2 * r + 1] = 0;
         }
     }
-    indc->flush(indc->vir, (size_t) (bdec_rows + 1) * sizeof(int32_t));
+    indc->flush(indc->vir, (size_t) (br + 1) * sizeof(int32_t));
     if (cur > 0) {
         idxc->flush(idxc->vir, (size_t) cur * sizeof(int32_t));
     }
-    vlnc->flush(vlnc->vir, (size_t) bdec_rows * sizeof(int32_t));
-    cloc->flush(cloc->vir, (size_t) bdec_rows * 2 * sizeof(int32_t));
+    vlnc->flush(vlnc->vir, (size_t) br * sizeof(int32_t));
+    cloc->flush(cloc->vir, (size_t) br * 2 * sizeof(int32_t));
 
-    bdec[0].k->run(bdec[0].in, bdec[0].out, "batch decode");
+    prof.calls[0].k->run(prof.calls[0].in, prof.calls[0].out, prof.role.c_str());
     for (int r = 0; r < n; ++r) {
-        slot_cell[(size_t) slots[r]] = slot_cells[r] + 1;
+        record_slot_cells(slots[r], slot_cells[r], 1, p4 + (size_t) r * 4);
     }
-    axera_cmm & hl = io.at("head_logits");
-    hl->invalidate(hl->vir, (size_t) n * VOCAB * sizeof(float));
+    head_logits_valid = invalidate_logits;
+    if (invalidate_logits) {
+        axera_cmm & hl = io.at("head_logits");
+        hl->invalidate(hl->vir, (size_t) n * VOCAB * sizeof(float));
+    }
 }
 
 bool moe_gqa::seq_run_pages(int64_t c0, int n, const uint16_t * x, const int32_t * p4, int batch0, seq_snap * snap) {
@@ -1269,7 +1391,8 @@ bool moe_gqa::seq_run_pages(int64_t c0, int n, const uint16_t * x, const int32_t
 
 bool moe_gqa::seq_run_decode(int64_t c, const uint16_t * x, const int32_t * p4, int batch_row) {
     GGML_ASSERT(batch_row == 0);
-    run_decode_row(c, x, p4);
+    const bool want_greedy = axera::argmax_wanted() && io.count("head_ids") && io.count("head_vmax");
+    run_decode_row(c, x, p4, 0, !want_greedy);
     return true;
 }
 
@@ -1315,11 +1438,41 @@ void moe_gqa::publish_logits(ggml_cgraph * g, ggml_tensor * logits, const int32_
         GGML_ABORT("%s: %d requested logits rows but the page head computed %d (keep -ub <= %d)\n", tag.c_str(),
                    n_out, head_n, head_rows_n);
     }
+    auto * dctx = ggml_backend_buffer_is_axera(logits->buffer)
+                      ? (ggml_backend_axera_buffer_context *) logits->buffer->context : nullptr;
+    // Zero-copy on-chip greedy fast path for single-token decode (skips 608 KB invalidate + memcpy + CPU argmax).
+    if (!small_head && n_out == 1 && head_n == 1 && active_io == &io &&
+        io.count("head_ids") && io.count("head_vmax") && axera::argmax_wanted()) {
+        const int row = rows ? rows[0] : 0;
+        if (row == head_first) {
+            axera_cmm & hi = io.at("head_ids");
+            axera_cmm & hv = io.at("head_vmax");
+            hi->invalidate(hi->vir, sizeof(int32_t));
+            hv->invalidate(hv->vir, sizeof(float));
+            const int32_t pid  = *(const int32_t *) hi->vir;
+            const float   pval = *(const float *) hv->vir;
+            if (pid >= 0 && pid < VOCAB && std::isfinite(pval) &&
+                axera::argmax_publish(&pid, &pval, 1, logits->data, (size_t) logits->nb[1])) {
+                float * o = (float *) logits->data;
+                o[pid] = pval;
+                if (dctx) {
+                    dctx->clean_p     = o;
+                    dctx->clean_n     = (size_t) VOCAB * sizeof(float);
+                    dctx->clean_epoch = axera_graph_epoch;
+                }
+                output_head::after(g, names);
+                return;
+            }
+        }
+    }
+    if (!small_head && !head_logits_valid) {
+        axera_cmm & hl = active_io->at("head_logits");
+        hl->invalidate(hl->vir, (size_t) head_n * VOCAB * sizeof(float));
+        head_logits_valid = true;
+    }
     const float * head_src = small_head ? small_logits.data() : (const float *) active_io->at("head_logits")->vir;
     // The scheduler may place result_output in the lazy host buffer instead of CMM; host memory needs no
     // cache maintenance, only a CMM output does.
-    auto * dctx = ggml_backend_buffer_is_axera(logits->buffer)
-                      ? (ggml_backend_axera_buffer_context *) logits->buffer->context : nullptr;
     for (int r = 0; r < n_out; ++r) {
         const int row = rows ? rows[r] : r;
         if (row < head_first || row >= head_first + head_n) {
@@ -1347,22 +1500,49 @@ ggml_status moe_gqa::compute_multi_slot(ggml_cgraph * g, ggml_tensor * logits, c
     const bool    unified        = total_kv_cells > 0 ? (kv_stride >= total_kv_cells) : (kv_stride > cells);
     const int32_t * sids         = axera_ubatch_seq_ids(T);
     auto slot_of = [&](int t) -> int { return sids ? (int) sids[t] : (int) kv.stream_of(t); };
-    auto cell_of = [&](int t) -> int64_t { return unified ? (int64_t) pbuf[(size_t) t * 4] : kv.cell_of(t); };
 
     struct slot_run {
         int     slot, r0, len;
         int64_t c0;
     };
     std::vector<slot_run> runs;
-    for (int i = 0; i < T; ) {
-        const int     sl = slot_of(i);
-        const int64_t ci = cell_of(i);
-        int           j  = i + 1;
-        while (j < T && slot_of(j) == sl && cell_of(j) == ci + (j - i)) {
-            ++j;
+    if (unified) {
+        const int32_t * sid_ptr = sids;
+        if (!sid_ptr) {
+            unified_sids_buf.resize((size_t) T);
+            for (int t = 0; t < T; ++t) {
+                unified_sids_buf[(size_t) t] = (int32_t) kv.stream_of(t);
+            }
+            sid_ptr = unified_sids_buf.data();
         }
-        runs.push_back({ sl, i, j - i, ci });
-        i = j;
+        for (int s = 0; s < n_slots; ++s) {
+            auto & st   = unified_state_buf[(size_t) s];
+            st.cell     = slot_cell[(size_t) s] > 0 ? slot_cell[(size_t) s] : -1;
+            st.last_t   = slot_last_t[(size_t) s];
+            st.ver_c0   = -1;
+            st.ver_n    = 0;
+            st.ver_pos0 = -1;
+        }
+        if (!build_unified_slot_runs(T, n_slots, sid_ptr, pbuf.data(), unified_state_buf, unified_runs_buf)) {
+            GGML_LOG_WARN("%s: unified multi-slot sequence discontinuity; replaying\n", tag.c_str());
+            last_seq_status = (int) SEQ_MISS;
+            return GGML_STATUS_FAILED;
+        }
+        runs.reserve(unified_runs_buf.size());
+        for (const auto & ur : unified_runs_buf) {
+            runs.push_back({ ur.slot, ur.r0, ur.len, ur.c0 });
+        }
+    } else {
+        for (int i = 0; i < T; ) {
+            const int     sl = slot_of(i);
+            const int64_t ci = kv.cell_of(i);
+            int           j  = i + 1;
+            while (j < T && slot_of(j) == sl && kv.cell_of(j) == ci + (j - i)) {
+                ++j;
+            }
+            runs.push_back({ sl, i, j - i, ci });
+            i = j;
+        }
     }
 
     std::vector<int64_t> sim_cell = slot_cell;
@@ -1406,27 +1586,130 @@ ggml_status moe_gqa::compute_multi_slot(ggml_cgraph * g, ggml_tensor * logits, c
     };
 
     const uint16_t * x_all = (const uint16_t *) xb.data();
+    bool greedy_published = false;
     if (all_decode) {
+        const bool greedy_batch = n_out > 0 && axera::argmax_wanted() && axera::argmax_batch_all_greedy();
         if (T == 1) {
             const int sl = runs[0].slot;
-            run_decode_row(runs[0].c0, x_all, pbuf.data(), sl * pages_per_slot);
-            slot_cell[(size_t) sl] = runs[0].c0 + 1;
-            copy_row_logits(0, (const float *) io.at("head_logits")->vir);
-        } else {
-            for (int r0 = 0; r0 < T; r0 += bdec_rows) {
-                const int n = std::min(bdec_rows, T - r0);
-                int       sl[16];
-                int64_t   cl[16];
-                for (int r = 0; r < n; ++r) {
-                    sl[r] = runs[(size_t) (r0 + r)].slot;
-                    cl[r] = runs[(size_t) (r0 + r)].c0;
+            const bool can_fast = greedy_batch && n_out == 1 && out_rows[0] == 0 &&
+                                  io.count("head_ids") && io.count("head_vmax");
+            run_decode_row(runs[0].c0, x_all, pbuf.data(), sl * pages_per_slot, !can_fast);
+            record_slot_cells(sl, runs[0].c0, 1, pbuf.data());
+            if (can_fast) {
+                axera_cmm & hi = io.at("head_ids");
+                axera_cmm & hv = io.at("head_vmax");
+                hi->invalidate(hi->vir, sizeof(int32_t));
+                hv->invalidate(hv->vir, sizeof(float));
+                const int32_t pid  = *(const int32_t *) hi->vir;
+                const float   pval = *(const float *) hv->vir;
+                if (pid >= 0 && pid < VOCAB && std::isfinite(pval) &&
+                    axera::argmax_publish(&pid, &pval, 1, logits->data, (size_t) logits->nb[1])) {
+                    ((float *) logits->data)[pid] = pval;
+                    greedy_published = true;
+                } else {
+                    axera_cmm & hl = io.at("head_logits");
+                    hl->invalidate(hl->vir, (size_t) VOCAB * sizeof(float));
+                    head_logits_valid = true;
+                    copy_row_logits(0, (const float *) hl->vir);
                 }
-                run_batch_decode(n, sl, cl, x_all + (size_t) r0 * IN, pbuf.data() + (size_t) r0 * 4);
-                const float * hl = (const float *) io.at("head_logits")->vir;
-                for (int oi = 0; oi < n_out; ++oi) {
-                    const int row = out_rows[(size_t) oi];
-                    if (row >= r0 && row < r0 + n) {
-                        write_logit_row(oi, hl + (size_t) (row - r0) * VOCAB);
+            } else {
+                copy_row_logits(0, (const float *) io.at("head_logits")->vir);
+            }
+        } else {
+            const bool can_fast = greedy_batch && T <= bdec_rows &&
+                                  io.count("head_ids") && io.count("head_top_vals");
+            if (T <= bdec_rows) {
+                int     sl[16];
+                int64_t cl[16];
+                for (int r = 0; r < T; ++r) {
+                    sl[r] = runs[(size_t) r].slot;
+                    cl[r] = runs[(size_t) r].c0;
+                }
+                run_batch_decode(T, sl, cl, x_all, pbuf.data(), !can_fast);
+                if (can_fast) {
+                    axera_cmm & hi = io.at("head_ids");
+                    axera_cmm & hv = io.at("head_top_vals");
+                    hi->invalidate(hi->vir, (size_t) T * sizeof(int32_t));
+                    hv->invalidate(hv->vir, (size_t) T * sizeof(float));
+                    const int32_t * raw_ids  = (const int32_t *) hi->vir;
+                    const float   * raw_vals = (const float *) hv->vir;
+                    std::vector<int32_t> pids((size_t) n_out);
+                    std::vector<float>   pvals((size_t) n_out);
+                    bool ok = true;
+                    for (int oi = 0; oi < n_out; ++oi) {
+                        const int row = out_rows[(size_t) oi];
+                        if (row < 0 || row >= T) { ok = false; break; }
+                        pids[(size_t) oi]  = raw_ids[row];
+                        pvals[(size_t) oi] = raw_vals[row];
+                        if (pids[(size_t) oi] < 0 || pids[(size_t) oi] >= VOCAB || !std::isfinite(pvals[(size_t) oi])) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok && axera::argmax_publish(pids.data(), pvals.data(), n_out, logits->data,
+                                                    (size_t) logits->nb[1])) {
+                        for (int oi = 0; oi < n_out; ++oi) {
+                            float * dst = (float *) ((char *) logits->data + (size_t) oi * logits->nb[1]);
+                            dst[pids[(size_t) oi]] = pvals[(size_t) oi];
+                        }
+                        greedy_published = true;
+                    } else {
+                        axera_cmm & hl = io.at("head_logits");
+                        hl->invalidate(hl->vir, (size_t) T * VOCAB * sizeof(float));
+                        head_logits_valid = true;
+                        const float * hlp = (const float *) hl->vir;
+                        for (int oi = 0; oi < n_out; ++oi) {
+                            write_logit_row(oi, hlp + (size_t) out_rows[(size_t) oi] * VOCAB);
+                        }
+                    }
+                } else {
+                    const float * hl = (const float *) io.at("head_logits")->vir;
+                    for (int oi = 0; oi < n_out; ++oi) {
+                        write_logit_row(oi, hl + (size_t) out_rows[(size_t) oi] * VOCAB);
+                    }
+                    // Even in mixed greedy + non-greedy batches, publish on-chip argmax so greedy slots skip CPU scan.
+                    if (n_out > 0 && axera::argmax_wanted() && io.count("head_ids") && io.count("head_top_vals")) {
+                        axera_cmm & hi = io.at("head_ids");
+                        axera_cmm & hv = io.at("head_top_vals");
+                        hi->invalidate(hi->vir, (size_t) T * sizeof(int32_t));
+                        hv->invalidate(hv->vir, (size_t) T * sizeof(float));
+                        const int32_t * raw_ids  = (const int32_t *) hi->vir;
+                        const float   * raw_vals = (const float *) hv->vir;
+                        std::vector<int32_t> pids((size_t) n_out);
+                        std::vector<float>   pvals((size_t) n_out);
+                        bool ok = true;
+                        for (int oi = 0; oi < n_out; ++oi) {
+                            const int row = out_rows[(size_t) oi];
+                            if (row < 0 || row >= T) { ok = false; break; }
+                            pids[(size_t) oi]  = raw_ids[row];
+                            pvals[(size_t) oi] = raw_vals[row];
+                            if (pids[(size_t) oi] < 0 || pids[(size_t) oi] >= VOCAB || !std::isfinite(pvals[(size_t) oi])) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            (void) axera::argmax_publish(pids.data(), pvals.data(), n_out, logits->data,
+                                                         (size_t) logits->nb[1]);
+                        }
+                    }
+                }
+            } else {
+                for (int r0 = 0; r0 < T; r0 += bdec_rows) {
+                    const int n = std::min(bdec_rows, T - r0);
+                    int       sl[16];
+                    int64_t   cl[16];
+                    for (int r = 0; r < n; ++r) {
+                        sl[r] = runs[(size_t) (r0 + r)].slot;
+                        cl[r] = runs[(size_t) (r0 + r)].c0;
+                    }
+                    run_batch_decode(n, sl, cl, x_all + (size_t) r0 * IN, pbuf.data() + (size_t) r0 * 4, true);
+                    const float * hl = (const float *) io.at("head_logits")->vir;
+                    for (int oi = 0; oi < n_out; ++oi) {
+                        const int row = out_rows[(size_t) oi];
+                        if (row >= r0 && row < r0 + n) {
+                            write_logit_row(oi, hl + (size_t) (row - r0) * VOCAB);
+                        }
                     }
                 }
             }
@@ -1437,7 +1720,7 @@ ggml_status moe_gqa::compute_multi_slot(ggml_cgraph * g, ggml_tensor * logits, c
             if (run.len == 1) {
                 run_decode_row(run.c0, x_all + (size_t) run.r0 * IN, pbuf.data() + (size_t) run.r0 * 4, pbase);
                 copy_row_logits(run.r0, (const float *) io.at("head_logits")->vir);
-                slot_cell[(size_t) run.slot] = run.c0 + 1;
+                record_slot_cells(run.slot, run.c0, 1, pbuf.data() + (size_t) run.r0 * 4);
                 continue;
             }
             int     off = 0;
@@ -1492,6 +1775,7 @@ ggml_status moe_gqa::compute_multi_slot(ggml_cgraph * g, ggml_tensor * logits, c
                         for (size_t k = out_cursor; k < end_o; ++k) {
                             head_sel.push_back(rem_outs[k].first - gr0);
                         }
+                        last_only = head_sel.size() <= 1;
                         run_prefill_page(c, chunk, x_all + (size_t) gr0 * IN, pbuf.data() + (size_t) gr0 * 4,
                                          c, !head_sel.empty(), pbase, &head_sel);
                         if (!head_sel.empty()) {
@@ -1506,18 +1790,20 @@ ggml_status moe_gqa::compute_multi_slot(ggml_cgraph * g, ggml_tensor * logits, c
                     }
                 }
             }
-            slot_cell[(size_t) run.slot] = run.c0 + run.len;
+            record_slot_cells(run.slot, run.c0, run.len, pbuf.data() + (size_t) run.r0 * 4);
         }
     }
 
     if (warmup_active()) {
-        slot_cell.assign((size_t) n_slots, 0);
+        reset_all_slots();
     }
     if (n_out > 0) {
         if (ggml_backend_buffer_is_axera(logits->buffer)) {
             auto * dctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
             const size_t total_b = (size_t) (n_out - 1) * logits->nb[1] + (size_t) VOCAB * sizeof(float);
-            dctx->flush(logits->data, total_b);
+            if (!greedy_published) {
+                dctx->flush(logits->data, total_b);
+            }
             dctx->clean_p     = logits->data;
             dctx->clean_n     = total_b;
             dctx->clean_epoch = axera_graph_epoch;
@@ -1645,8 +1931,9 @@ size_t moe_gqa::state_seq_size(int32_t seq_id, uint32_t flags) const {
     if (!inited || seq_id < 0 || seq_id >= n_slots || (flags & state_flags_partial_only)) {
         return 0;
     }
-    const size_t nkv = (size_t) ((slot_cell[(size_t) seq_id] + PG - 1) / PG);
-    return sizeof(multi_slot_state_hdr) + (size_t) LAYERS * nkv * kv_page_b;
+    const int64_t live = slot_cell[(size_t) seq_id];
+    const size_t  nkv  = (size_t) ((live + PG - 1) / PG);
+    return sizeof(multi_slot_state_hdr) + (size_t) LAYERS * nkv * kv_page_b + (size_t) live * sizeof(int32_t);
 }
 
 size_t moe_gqa::state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_t flags) {
@@ -1660,7 +1947,7 @@ size_t moe_gqa::state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_
     }
     const int64_t live    = slot_cell[(size_t) seq_id];
     const size_t  layer_b = (size_t) ((live + PG - 1) / PG) * kv_page_b;
-    multi_slot_state_hdr h = { "AXMGS1", 1, (uint32_t) LAYERS, (uint32_t) kv_page_b, live };
+    multi_slot_state_hdr h = { "AXMGS1", 2, (uint32_t) LAYERS, (uint32_t) kv_page_b, live };
     memcpy(dst, &h, sizeof(h));
     if (layer_b > 0) {
         const size_t slot_b = (size_t) seq_id * (size_t) pages_per_slot * kv_page_b;
@@ -1674,6 +1961,13 @@ size_t moe_gqa::state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_
         axera_host_pool().run(LAYERS, [&](int64_t l) {
             memcpy(kv_out + (size_t) l * layer_b, slot_ptr((int) l), layer_b);
         });
+    }
+    if (live > 0) {
+        int32_t * pos_out = (int32_t *) ((uint8_t *) dst + sizeof(h) + (size_t) LAYERS * layer_b);
+        const auto & pts = slot_pos_t[(size_t) seq_id];
+        for (int64_t k = 0; k < live; ++k) {
+            pos_out[k] = (size_t) k < pts.size() ? pts[(size_t) k] : (int32_t) k;
+        }
     }
     return total;
 }
@@ -1689,12 +1983,13 @@ size_t moe_gqa::state_seq_read(int32_t seq_id, const void * src, size_t size, ui
     }
     multi_slot_state_hdr h;
     memcpy(&h, src, sizeof(h));
-    if (memcmp(h.magic, "AXMGS1", 6) != 0 || h.version != 1 || h.n_layers != (uint32_t) LAYERS ||
+    if (memcmp(h.magic, "AXMGS1", 6) != 0 || (h.version != 1 && h.version != 2) || h.n_layers != (uint32_t) LAYERS ||
         h.kv_page_b != (uint32_t) kv_page_b || h.live_cells < 0 || h.live_cells > cells) {
         return 0;
     }
     const size_t layer_b = (size_t) ((h.live_cells + PG - 1) / PG) * kv_page_b;
-    const size_t total   = sizeof(h) + (size_t) LAYERS * layer_b;
+    const size_t pos_b   = h.version >= 2 ? (size_t) h.live_cells * sizeof(int32_t) : 0;
+    const size_t total   = sizeof(h) + (size_t) LAYERS * layer_b + pos_b;
     if (size < total) {
         return 0;
     }
@@ -1712,6 +2007,16 @@ size_t moe_gqa::state_seq_read(int32_t seq_id, const void * src, size_t size, ui
         }
     }
     slot_cell[(size_t) seq_id] = h.live_cells;
+    auto & pts = slot_pos_t[(size_t) seq_id];
+    pts.resize((size_t) h.live_cells);
+    if (h.version >= 2 && h.live_cells > 0) {
+        memcpy(pts.data(), (const uint8_t *) src + sizeof(h) + (size_t) LAYERS * layer_b, pos_b);
+    } else {
+        for (int64_t k = 0; k < h.live_cells; ++k) {
+            pts[(size_t) k] = (int32_t) k;
+        }
+    }
+    slot_last_t[(size_t) seq_id] = h.live_cells > 0 ? pts.back() : -1;
     return total;
 }
 
@@ -1720,13 +2025,24 @@ void moe_gqa::memory_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) {
     if (!inited || !multi_slot) {
         return;
     }
-    const int64_t lo = p0 < 0 ? 0 : (int64_t) p0;
+    auto trim_slot = [&](int s) {
+        if (p0 <= 0) {
+            slot_cell[(size_t) s]   = 0;
+            slot_last_t[(size_t) s] = -1;
+            slot_pos_t[(size_t) s].clear();
+            return;
+        }
+        const int64_t keep = pos_to_cell(s, p0);
+        slot_cell[(size_t) s] = keep;
+        slot_pos_t[(size_t) s].resize((size_t) keep);
+        slot_last_t[(size_t) s] = keep > 0 ? slot_pos_t[(size_t) s].back() : -1;
+    };
     if (seq_id < 0) {
-        for (int64_t & sc : slot_cell) {
-            sc = std::min(sc, lo);
+        for (int s = 0; s < n_slots; ++s) {
+            trim_slot(s);
         }
     } else if (seq_id < n_slots) {
-        slot_cell[(size_t) seq_id] = std::min(slot_cell[(size_t) seq_id], lo);
+        trim_slot(seq_id);
     }
 }
 
@@ -1736,7 +2052,7 @@ void moe_gqa::memory_seq_cp(int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, 
         return;
     }
     const int64_t n_cells = p0 > 0 ? 0 : (p1 < 0 ? slot_cell[(size_t) seq_id_src]
-                                                 : std::min<int64_t>(slot_cell[(size_t) seq_id_src], p1));
+                                                 : pos_to_cell(seq_id_src, p1));
     const size_t  layer_b = (size_t) ((n_cells + PG - 1) / PG) * kv_page_b;
     if (layer_b > 0) {
         const size_t src_b = (size_t) seq_id_src * (size_t) pages_per_slot * kv_page_b;
@@ -1755,6 +2071,13 @@ void moe_gqa::memory_seq_cp(int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, 
         }
     }
     slot_cell[(size_t) seq_id_dst] = n_cells;
+    auto & dst_pts = slot_pos_t[(size_t) seq_id_dst];
+    const auto & src_pts = slot_pos_t[(size_t) seq_id_src];
+    dst_pts.resize((size_t) n_cells);
+    for (int64_t k = 0; k < n_cells; ++k) {
+        dst_pts[(size_t) k] = (size_t) k < src_pts.size() ? src_pts[(size_t) k] : (int32_t) k;
+    }
+    slot_last_t[(size_t) seq_id_dst] = n_cells > 0 ? dst_pts.back() : -1;
 }
 
 }  // namespace

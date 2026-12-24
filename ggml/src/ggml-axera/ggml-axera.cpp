@@ -622,8 +622,8 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
         return 8u;
     }
     const axera::manifest * m = axera::kernels();
-    if (m && m->has("decode.batch")) {
-        const auto & ins = m->kernels.at("decode.batch").in;
+    if (m) {
+        uint32_t max_seqs = 1;
         // Qwen3.8-27B's slot-major state pool is [slots x 48 GDN layers] (Qwen3.6's is [slots x 30]): take the
         // model's own GDN layer count from its prefill kernel
         uint32_t gdn_layers = 30;
@@ -635,19 +635,34 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
                 }
             }
         }
-        for (const auto & d : ins) {
-            if (d.name == "b0_attn_state_in" && !d.shape.empty()) {
-                return (uint32_t) (d.shape[0] / gdn_layers);
+        for (const auto & [role, kd] : m->kernels) {
+            if (role != "decode.batch" && role.rfind("decode.batch", 0) != 0) {
+                continue;
+            }
+            const auto & ins = kd.in;
+            bool found_state = false;
+            for (const auto & d : ins) {
+                if (d.name == "b0_attn_state_in" && !d.shape.empty()) {
+                    max_seqs = std::max<uint32_t>(max_seqs, (uint32_t) (d.shape[0] / gdn_layers));
+                    found_state = true;
+                    break;
+                }
+            }
+            if (found_state) {
+                continue;
+            }
+            for (const auto & d : ins) {
+                if (d.name == "valid_kv_len" && !d.shape.empty() && d.shape[0] > 1) {
+                    max_seqs = std::max<uint32_t>(max_seqs, (uint32_t) d.shape[0]);
+                    break;
+                }
+                if (d.name == "indptr" && !d.shape.empty() && d.shape[0] > 2) {
+                    max_seqs = std::max<uint32_t>(max_seqs, (uint32_t) (d.shape[0] - 1));
+                    break;
+                }
             }
         }
-        for (const auto & d : ins) {
-            if (d.name == "valid_kv_len" && !d.shape.empty() && d.shape[0] > 1) {
-                return (uint32_t) d.shape[0];
-            }
-            if (d.name == "indptr" && !d.shape.empty() && d.shape[0] > 2) {
-                return (uint32_t) (d.shape[0] - 1);
-            }
-        }
+        return max_seqs;
     }
     return 1;
 }

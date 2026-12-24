@@ -280,30 +280,44 @@ static inline raw_buffer base64_decode(std::string_view encoded) {
         return t;
     }();
 
-    raw_buffer ret;
-    ret.reserve(encoded.size() / 4 * 3 + 3);
+    const size_t len = encoded.size();
+    raw_buffer ret((len / 4) * 3 + 3);
+    uint8_t * dst = ret.data();
+    const uint8_t * src = reinterpret_cast<const uint8_t *>(encoded.data());
+    size_t i = 0;
+    // Fast path: 4 valid base64 chars -> 3 bytes with zero vector growth checks
+    while (i + 4 <= len) {
+        const int8_t a = table[src[i + 0]];
+        const int8_t b = table[src[i + 1]];
+        const int8_t c = table[src[i + 2]];
+        const int8_t d = table[src[i + 3]];
+        if ((a | b | c | d) < 0) {
+            break;
+        }
+        const uint32_t acc = ((uint32_t) a << 18) | ((uint32_t) b << 12) | ((uint32_t) c << 6) | (uint32_t) d;
+        dst[0] = (uint8_t) (acc >> 16);
+        dst[1] = (uint8_t) (acc >> 8);
+        dst[2] = (uint8_t) acc;
+        dst += 3;
+        i += 4;
+    }
     uint32_t acc = 0;
     int      n   = 0;
-    for (unsigned char c : encoded) {
-        const int8_t v = table[c];
+    for (; i < len; ++i) {
+        const int8_t v = table[src[i]];
         if (v < 0) {
-            break; // '=' padding or the first invalid byte ends the payload, as before
+            break;
         }
         acc = (acc << 6) | (uint32_t) v;
-        if (++n == 4) {
-            ret.push_back((uint8_t) (acc >> 16));
-            ret.push_back((uint8_t) (acc >> 8));
-            ret.push_back((uint8_t) acc);
-            acc = 0;
-            n   = 0;
-        }
+        ++n;
     }
     if (n == 2) {
-        ret.push_back((uint8_t) (acc >> 4));
+        *dst++ = (uint8_t) (acc >> 4);
     } else if (n == 3) {
-        ret.push_back((uint8_t) (acc >> 10));
-        ret.push_back((uint8_t) (acc >> 2));
+        *dst++ = (uint8_t) (acc >> 10);
+        *dst++ = (uint8_t) (acc >> 2);
     }
+    ret.resize((size_t) (dst - ret.data()));
     return ret;
 }
 
@@ -1402,19 +1416,26 @@ void handle_media(
         if (media_path.empty()) {
             throw std::invalid_argument("file:// URLs are not allowed unless --media-path is specified");
         }
-        // load local image file
+        // load local media file
         std::string file_path = url.substr(7); // remove "file://"
-        raw_buffer data;
         if (!fs_validate_filename(file_path, true)) {
             throw std::invalid_argument("file path is not allowed: " + file_path);
         }
-        SRV_INF("loading image from local file '%s'\n", (media_path + file_path).c_str());
-        std::ifstream file(media_path + file_path, std::ios::binary);
+        SRV_INF("loading media from local file '%s'\n", (media_path + file_path).c_str());
+        std::ifstream file(media_path + file_path, std::ios::binary | std::ios::ate);
         if (!file) {
             throw std::invalid_argument("file does not exist or cannot be opened: " + file_path);
         }
-        data.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        out_files.push_back(data);
+        const std::streamoff size = file.tellg();
+        if (size < 0) {
+            throw std::runtime_error("failed to stat local file: " + file_path);
+        }
+        raw_buffer data((size_t) size);
+        file.seekg(0);
+        if (size > 0 && !file.read(reinterpret_cast<char *>(data.data()), size)) {
+            throw std::runtime_error("failed to read local file: " + file_path);
+        }
+        out_files.push_back(std::move(data));
 
     } else if (string_starts_with(url, "data:")) {
         // try to decode base64 image, video, or audio without copying the data URL twice

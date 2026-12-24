@@ -668,6 +668,10 @@ static bool is_lazy_role(const std::string & model_name, const std::string & rol
                role == "mixed.step.t128" || role == "vit" ||
                role.rfind("mtp.", 0) == 0 || role.rfind("dflash.", 0) == 0;
     }
+    if (model_name == "qwen3_omni_moe") {
+        // Multi-bucket batch decode kernels load only when -np > 1 needs them (saves startup & CMM on -np 1/4/8)
+        return role.rfind("decode.batch", 0) == 0;
+    }
     if (model_name == "qwen38_27b") {
         // multi-concurrency & DFlash2 kernels load only on demand (the -np 1 / MTP=1 path never runs them)
         return role == "decode.batch" || role == "mixed.step" || role == "mixed.step.t128" ||
