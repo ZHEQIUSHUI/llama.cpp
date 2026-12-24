@@ -5287,7 +5287,8 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, it->data_spec);
 
-                                        pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
+                                        // [P1-Fix] Checkpoint covers [0..pos_max]; next token is pos_max + 1 (preserves even alignment for ratio=2 KV).
+                                        pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max + 1));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB, took %.1f ms)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024, (ggml_time_us() - t_restore_us) / 1000.0);
                                     }
@@ -5661,9 +5662,10 @@ private:
                         if (!is_user_start && !near_prompt_end && !aligned_mid_ckpt) {
                             do_checkpoint = false;
                         }
-                        if (mid_prompt_ckpt_en && (n_tokens_start <= 0 || (n_tokens_start & 1) != 0)) {
-                            do_checkpoint = false;
-                        }
+                    }
+                    // [P1-Fix] Guard applies to BOTH single-batch and multi-batch prompts: never checkpoint at odd n_tokens_start (e.g. 1).
+                    if (mid_prompt_ckpt_en && (n_tokens_start <= 0 || (n_tokens_start & 1) != 0)) {
+                        do_checkpoint = false;
                     }
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);

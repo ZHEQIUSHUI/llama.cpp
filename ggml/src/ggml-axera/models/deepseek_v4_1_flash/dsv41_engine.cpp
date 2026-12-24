@@ -64,11 +64,14 @@ bool dsv41_rank_engine::init_runtime_only(const dsv41_engine_config & cfg) {
     weights_.resize(cfg_.world);
     mtp_bufs_.assign(cfg_.world, {});
     mtp_plans_.assign(cfg_.world, {});
+    mtp_t7_bufs_.assign(cfg_.world, {});
+    mtp_t7_plans_.assign(cfg_.world, {});
     mtp_bat_bufs_.assign(cfg_.world, {});
     mtp_bat_plans_.assign(cfg_.world, {});
     mtp_bat8_bufs_.assign(cfg_.world, {});
     mtp_bat8_plans_.assign(cfg_.world, {});
     mtp_logits_host_.assign(cfg_.world, {});
+    mtp_t7_logits_host_.assign(cfg_.world, {});
     mtp_bat_logits_host_.assign(cfg_.world, {});
     mtp_bat8_logits_host_.assign(cfg_.world, {});
     for (int sl = 0; sl < DSV41_MAX_SLOTS; ++sl) {
@@ -289,6 +292,7 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
         t.sp4_c2c_r3_to_r0        = find_kernel(r, "sp4_c2c_r3_to_r0_t280");
         t.sp4_c2c_r3_to_all       = find_kernel(r, "sp4_c2c_r3_to_all_t280");
         t.dspark_mtp_3l_super_t5  = find_kernel(r, "mtp_3l_super_t5");
+        t.dspark_mtp_3l_super_t7  = find_kernel(r, "mtp_3l_super_t7");
         t.dspark_mtp_3l_super_t20 = find_kernel(r, "mtp_3l_super_t20");
         t.dspark_mtp_3l_super_t40 = find_kernel(r, "mtp_3l_super_t40");
         t.lm_head_fused           = find_kernel(r, "lm_head_fused");
@@ -438,6 +442,9 @@ void dsv41_rank_engine::release() {
     free_mtp_buf_vec(mtp_bat_bufs_);
     mtp_bat_plans_.clear();
     mtp_bat_logits_host_.clear();
+    free_mtp_buf_vec(mtp_t7_bufs_);
+    mtp_t7_plans_.clear();
+    mtp_t7_logits_host_.clear();
     free_mtp_buf_vec(mtp_bufs_);
     mtp_plans_.clear();
     mtp_logits_host_.clear();
@@ -2025,9 +2032,11 @@ bool dsv41_rank_engine::dump_slot_kv_chunk(int slot_id, int swa_rows, const int 
     dsv41_collect_slot_kv_spans(kv_all_[0], kp0, sl, swa_rows, src_rows, spans);
 
     rt_.bind_thread(0);
+    rt_.sync(0);
     uint8_t *    out_p   = static_cast<uint8_t *>(dst);
     const size_t req_end = byte_off + nbytes;
     size_t       cur_off = 0;
+    std::vector<uint8_t> bounce;
     for (const auto & sp : spans) {
         const size_t sp_end = cur_off + sp.nbytes;
         if (sp_end > byte_off && cur_off < req_end) {
@@ -2039,7 +2048,10 @@ bool dsv41_rank_engine::dump_slot_kv_chunk(int slot_id, int swa_rows, const int 
                 if (rt_.kind() == mc_backend_kind::HOST_SIM) {
                     std::memcpy(out_p + (lo - byte_off), src_p, len);
                 } else {
-                    if (!rt_.memcpy_d2h(0, out_p + (lo - byte_off), src_p, len, false)) return false;
+                    // Bounce D2H through private heap memory (never DMA directly into MAP_SHARED /dev/shm).
+                    if (bounce.size() < len) bounce.resize(len);
+                    if (!rt_.memcpy_d2h(0, bounce.data(), src_p, len, false)) return false;
+                    std::memcpy(out_p + (lo - byte_off), bounce.data(), len);
                 }
             } else {
                 std::memset(out_p + (lo - byte_off), 0, len);
@@ -2089,7 +2101,8 @@ bool dsv41_rank_engine::load_slot_kv_chunk(int slot_id, int swa_rows, const int 
                         std::memcpy(dst_p, src_p, len);
                         return true;
                     }
-                    return rt_.memcpy_h2d(r, dst_p, src_p, len, false);
+                    std::vector<uint8_t> h2d_bounce(src_p, src_p + len);
+                    return rt_.memcpy_h2d(r, dst_p, h2d_bounce.data(), len, false);
                 };
                 if (!write_one(sp.ptr) || !write_one(sp.mirror_ptr)) {
                     ok.store(false, std::memory_order_relaxed);

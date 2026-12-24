@@ -117,14 +117,23 @@ inline void dsv41_dot4_f32(const float * x0, const float * x1, const float * x2,
 }  // namespace
 
 // Unified 3L MTP Super-Graph builder for max_seqs in {1 (T=5), 4 (T=20), 8 (T=40)}.
+static bool dsv41_mtp_1pass_t7_enabled() {
+    static const bool on = []() {
+        const char * v = std::getenv("GGML_AXERA_DSV41_MTP_1PASS_T7");
+        return v && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                                   max_seqs,
                                                     std::vector<dsv41_mtp_rank_buffers> & bufs_vec,
                                                     std::vector<dsv41_mtp_exec_plan> &    plans_vec,
-                                                    std::vector<std::vector<uint16_t>> &  logits_host_vec) {
+                                                    std::vector<std::vector<uint16_t>> &  logits_host_vec,
+                                                    int                                   rps_override) {
     if (!ready_ || !mtp_aux_.loaded || (max_seqs != 1 && max_seqs != 4 && max_seqs != 8)) return false;
     if (!rt_.shmem_active() || shard_world() <= 1 || !rt_.shmem_attn_partial() || !rt_.shmem_moe_partial()) return false;
 
-    const int    rps        = DSV41_DSPARK_BLOCK_SIZE;
+    const int    rps        = (rps_override > 0) ? rps_override : DSV41_DSPARK_BLOCK_SIZE;
     const int    rows       = max_seqs * rps;
     const size_t h_bytes    = (size_t) cfg_.hidden * sizeof(uint16_t);
     const size_t res_bytes  = (size_t) rows * DSV41_HC_STREAMS * h_bytes;
@@ -141,7 +150,9 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
         const auto & rw     = weights_[(size_t) r];
         const auto & rk     = resolved_[(size_t) r];
         const mc_kernel_handle * ksuper =
-            (rows == 5) ? rk.dspark_mtp_3l_super_t5 : (rows == 20 ? rk.dspark_mtp_3l_super_t20 : rk.dspark_mtp_3l_super_t40);
+            (rows == 5)  ? rk.dspark_mtp_3l_super_t5  :
+            (rows == 7)  ? rk.dspark_mtp_3l_super_t7  :
+            (rows == 20) ? rk.dspark_mtp_3l_super_t20 : rk.dspark_mtp_3l_super_t40;
         if (!ksuper || !rw.mtp_loaded || rw.mtp_super_banks.empty() || !using_mxfp8_lm_head(r)) return false;
 
         bool has_top256 = false;
@@ -207,7 +218,7 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
             if (!mb.allocated) return false;
         }
 
-        void * p_vm = (max_seqs == 1) ? mb.valid_mask.ptr : slab_ptr_off(mb.input_slab.ptr, il.valid_mask);
+        void * p_vm = slab_ptr_off(mb.input_slab.ptr, il.valid_mask);
         std::map<std::string, mc_io_tensor> in_sg = {
             { "residual",       { slab_ptr_off(mb.input_slab.ptr, il.residual), res_bytes } },
             { "incoming_pre",   { mb.init_pre.ptr, pre_bytes } },
@@ -265,7 +276,11 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
 }
 
 bool dsv41_rank_engine::build_mtp_exec_plan() {
-    return build_mtp_batched_plan_impl(1, mtp_bufs_, mtp_plans_, mtp_logits_host_);
+    return build_mtp_batched_plan_impl(1, mtp_bufs_, mtp_plans_, mtp_logits_host_, DSV41_DSPARK_BLOCK_SIZE);
+}
+
+bool dsv41_rank_engine::build_mtp_t7_exec_plan() {
+    return build_mtp_batched_plan_impl(1, mtp_t7_bufs_, mtp_t7_plans_, mtp_t7_logits_host_, 7);
 }
 
 bool dsv41_rank_engine::build_mtp_batched_exec_plan() {
@@ -279,6 +294,10 @@ bool dsv41_rank_engine::build_mtp_batched8_exec_plan() {
 bool dsv41_rank_engine::dspark_mtp_ready() const {
     if (mp_active()) return mp_->caps().dspark_mtp_ready != 0;
     return ready_ && mtp_aux_.loaded && !mtp_plans_.empty() && mtp_plans_[0].ready;
+}
+
+bool dsv41_rank_engine::dspark_mtp_t7_ready() const {
+    return ready_ && mtp_aux_.loaded && !mtp_t7_plans_.empty() && mtp_t7_plans_[0].ready;
 }
 
 bool dsv41_rank_engine::dspark_mtp_batched_ready() const {
@@ -794,19 +813,38 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
     float   local_lb[DSV41_MAX_SLOTS][4]{};
     float (*lb_ptr)[4]  = shm_lb_row ? reinterpret_cast<float (*)[4]>(shm_lb_row) : local_lb;
     int32_t drafts_buf[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS]{};
+    // [Win #2] Native 1-Pass T=7 MTP Super-Graph when enabled and K > 5 (cuts 2-pass 5+2 from ~11ms -> ~4.5ms).
+    if (dsv41_mtp_1pass_t7_enabled() && n_max > DSV41_DSPARK_BLOCK_SIZE && dspark_mtp_t7_ready()) {
+        const int t7_lim = std::min(n_max, 7);
+        int32_t   n_out  = 0;
+        bool      early  = false;
+        if (!propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anchor_token, &anchor_pos, &t7_lim,
+                                                  comm, sched, lb_ptr,
+                                                  reinterpret_cast<vocab_shard_top1 (*)[4]>(shm_best_row),
+                                                  barrier, drafts_buf, &n_out, &early, /*use_t7_solo=*/true)) {
+            return 0;
+        }
+        if (shard_rank(0) == 0 && n_out > 0) {
+            std::memcpy(out_drafts, drafts_buf[0], (size_t) n_out * sizeof(int32_t));
+        }
+        return n_out;
+    }
+
     const int pass1_lim = std::min(n_max, DSV41_DSPARK_BLOCK_SIZE);
     int32_t   n_out     = 0;
+    bool      early_p1  = false;
     // Both shm_lb_row and shm_best_row are shared across MP ranks for cross-rank top-1 + confidence reduction.
     if (!propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anchor_token, &anchor_pos, &pass1_lim,
                                               comm, sched, lb_ptr,
                                               reinterpret_cast<vocab_shard_top1 (*)[4]>(shm_best_row),
-                                              barrier, drafts_buf, &n_out)) {
+                                              barrier, drafts_buf, &n_out, &early_p1, /*use_t7_solo=*/false)) {
         return 0;
     }
     if (shard_rank(0) == 0 && n_out > 0) {
         std::memcpy(out_drafts, drafts_buf[0], (size_t) n_out * sizeof(int32_t));
     }
-    if (n_max > DSV41_DSPARK_BLOCK_SIZE && n_out == pass1_lim) {
+    // [Win #1a] Skip Pass 2 whenever Pass 1 triggered low-confidence tail (including di==3 or di==4).
+    if (n_max > DSV41_DSPARK_BLOCK_SIZE && n_out == pass1_lim && !early_p1) {
         // 2-pass 3L MTP (K=7 -> T=8): entered only when Pass 1 stayed high-confidence across all 5 steps.
         if (shard_rank(0) == 0) shm_best_row[0].id = drafts_buf[0][pass1_lim - 1];
         if (barrier) barrier();
@@ -842,21 +880,24 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
                                                              vocab_shard_top1                shm_best[DSV41_MAX_SLOTS][4],
                                                              const std::function<void()> &   barrier,
                                                              int32_t                         out_drafts[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS],
-                                                             int32_t *                       out_n_drafts) {
+                                                             int32_t *                       out_n_drafts,
+                                                             bool *                          out_early_stopped,
+                                                             bool                            use_t7_solo) {
     (void) comm;
     (void) sched;
-    (void) shm_lb;
+    if (out_early_stopped) *out_early_stopped = false;
     if (n_batch <= 0 || !idx.loaded()) return false;
 
-    const bool use1     = (n_batch == 1 && dspark_mtp_ready());
-    const bool use8     = (!use1 && n_batch > DSV41_DSPARK_MTP_BATCH_SEQS && dspark_mtp_batched8_ready());
-    const int  max_seqs = use1 ? 1 : (use8 ? DSV41_DSPARK_MTP_BATCH8_SEQS : DSV41_DSPARK_MTP_BATCH_SEQS);
-    auto &     bufs_vec        = use1 ? mtp_bufs_        : (use8 ? mtp_bat8_bufs_        : mtp_bat_bufs_);
-    auto &     plans_vec       = use1 ? mtp_plans_       : (use8 ? mtp_bat8_plans_       : mtp_bat_plans_);
-    auto &     logits_host_vec = use1 ? mtp_logits_host_ : (use8 ? mtp_bat8_logits_host_ : mtp_bat_logits_host_);
+    const bool use_t7   = (use_t7_solo && n_batch == 1 && dspark_mtp_t7_ready());
+    const bool use1     = (!use_t7 && n_batch == 1 && dspark_mtp_ready());
+    const bool use8     = (!use_t7 && !use1 && n_batch > DSV41_DSPARK_MTP_BATCH_SEQS && dspark_mtp_batched8_ready());
+    const int  max_seqs = (use_t7 || use1) ? 1 : (use8 ? DSV41_DSPARK_MTP_BATCH8_SEQS : DSV41_DSPARK_MTP_BATCH_SEQS);
+    auto &     bufs_vec        = use_t7 ? mtp_t7_bufs_        : (use1 ? mtp_bufs_        : (use8 ? mtp_bat8_bufs_        : mtp_bat_bufs_));
+    auto &     plans_vec       = use_t7 ? mtp_t7_plans_       : (use1 ? mtp_plans_       : (use8 ? mtp_bat8_plans_       : mtp_bat_plans_));
+    auto &     logits_host_vec = use_t7 ? mtp_t7_logits_host_ : (use1 ? mtp_logits_host_ : (use8 ? mtp_bat8_logits_host_ : mtp_bat_logits_host_));
     if (n_batch > max_seqs || plans_vec.empty() || !plans_vec[0].ready) return false;
 
-    const int rps      = DSV41_DSPARK_BLOCK_SIZE;
+    const int rps      = use_t7 ? 7 : DSV41_DSPARK_BLOCK_SIZE;
     const int rows_tot = max_seqs * rps;
     const int gr       = shard_rank(0);
     const int sh_w     = shard_world();
@@ -876,7 +917,7 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
     int max_p = 16;
     for (int bi = 0; bi < n_batch; ++bi) {
         slots[(size_t) bi]       = std::clamp(slot_ids[bi], 0, DSV41_MAX_SLOTS - 1);
-        block_sizes[(size_t) bi] = std::clamp(n_max_per_seq[bi], 1, DSV41_DSPARK_BLOCK_SIZE);
+        block_sizes[(size_t) bi] = std::clamp(n_max_per_seq[bi], 1, rps);
         anch_ids[(size_t) bi]    = std::max(0, anchor_tokens[bi]);
         max_p = std::max(max_p, std::max(0, anchor_pos[bi]) + rps + 16);
     }
@@ -979,6 +1020,7 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
         max_bsz = std::max(max_bsz, block_sizes[(size_t) bi]);
         prev_t[(size_t) bi] = std::clamp(anchor_tokens[bi], 0, std::max(0, mtp_aux_.vocab_size - 1));
     }
+    bool low_conf_tail = false;
     for (int di = 0; di < max_bsz; ++di) {
         for (int bi = 0; bi < n_batch; ++bi) {
             if (di >= block_sizes[(size_t) bi]) continue;
@@ -1005,20 +1047,30 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
             if (gr == 0) out_drafts[bi][di] = best.id;
             prev_t[(size_t) bi] = std::clamp(best.id, 0, std::max(0, mtp_aux_.vocab_size - 1));
             emitted[(size_t) bi] = di + 1;
-            // [P2b] Confidence Early-Exit: after >= 3 tokens (T=4 minimum), if global top-1 prob across
-            // all 4x256=1024 candidates drops below conf_exit, stop drafting symmetrically on all ranks
-            // so we drop into a cheaper Verify bucket (T=4/T=6) and skip Pass 2 MTP.
-            if (conf_exit > 0.0f && di >= 2) {
+            // [Win #1a / P2b] Verify-bucket-aligned Confidence Early-Exit:
+            //   - di==2 (3 tokens -> T=4): stop immediately on low conf to drop into T=4 & skip Pass 2.
+            //   - di==3 (4 tokens -> still T=6!): keep free 5th slot; mark low_conf_tail and emit token 5.
+            //   - di==4 (5 tokens -> T=6): if low_conf_tail or p1 < conf_exit, stop at 5 (T=6) & skip Pass 2.
+            if (conf_exit > 0.0f && di >= 2 && di <= 4) {
                 float denom = 0.0f;
                 for (int r = 0; r < sh_w; ++r) {
                     const float d = shm_best[bi][r].val - best.val;
                     if (d > -20.0f) denom += shm_lb[bi][r] * std::exp(d);
                 }
                 const float p1 = (denom > 0.0f) ? (1.0f / denom) : 1.0f;
-                if (p1 < conf_exit) early_stop = true;
+                if (di == 2 && p1 < conf_exit) {
+                    early_stop = true;
+                } else if (di == 3 && p1 < conf_exit) {
+                    low_conf_tail = true;
+                } else if (di == 4 && (low_conf_tail || p1 < conf_exit)) {
+                    early_stop = true;
+                }
             }
         }
-        if (early_stop) break;
+        if (early_stop) {
+            if (out_early_stopped) *out_early_stopped = true;
+            break;
+        }
         if (di + 1 < max_bsz) barrier();
     }
     for (int bi = 0; bi < n_batch; ++bi) out_n_drafts[bi] = emitted[(size_t) bi];

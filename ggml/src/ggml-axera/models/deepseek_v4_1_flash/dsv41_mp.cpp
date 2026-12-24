@@ -380,7 +380,7 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
     shm_->arg_b0 = in_graph_comm ? 1u : 0u;
     shm_->arg_b1 = run_tails ? 1u : 0u;
     shm_->arg_b2 = use_carry_pool ? 1u : 0u;
-    shm_->arg_b3 = (want_top1 && run_tails) ? 1u : 0u;
+    shm_->arg_b3 = ((want_top1 && run_tails) ? 1u : 0u) | ((want_top1 && run_tails && out_topk != nullptr) ? 2u : 0u);
     shm_->arg_b4 = (run_dspark_tail && run_tails) ? 1u : 0u;
     shm_->arg_b5 = emb_bf16 ? 1u : 0u;
 
@@ -647,7 +647,8 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
             case dsv41_mp_cmd::RUN_BATCHED_MEGA: {
                 const int  bank = shm->arg_i0, b_rows = shm->arg_i1, b_idx = shm->arg_i2, ctx_len = shm->arg_i3;
                 const bool in_g = shm->arg_b0 != 0, tails = shm->arg_b1 != 0, carry = shm->arg_b2 != 0;
-                const bool want_t1 = shm->arg_b3 != 0, want_st = shm->arg_b4 != 0, has_emb = shm->arg_b5 != 0;
+                const bool want_t1 = (shm->arg_b3 & 1u) != 0, want_tk = (shm->arg_b3 & 2u) != 0;
+                const bool want_st = shm->arg_b4 != 0, has_emb = shm->arg_b5 != 0;
                 std::vector<dsv41_batched_seq_item> its(shm->items, shm->items + shm->n_items);
                 const int start_g   = shm->arg_i4 & 0xFF;
                 const int slice_off = (shm->arg_i4 >> 8) & 0xFFF;
@@ -665,7 +666,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                     if (ok) {
                         const int n = std::min<int>((int) t1.size(), DSV41_MP_MAX_TOP1_ROWS);
                         for (int i = 0; i < n; ++i) shm->top1[rank][i] = t1[(size_t) i];
-                        if (b_rows <= DSV41_MP_MAX_TOP1_ROWS && eng.lm_head_has_topk(0, b_rows) &&
+                        if (want_tk && b_rows <= DSV41_MP_MAX_TOP1_ROWS && eng.lm_head_has_topk(0, b_rows) &&
                             eng.read_lm_head_topk_local(0, bank, b_rows, &shm->topk_val[rank][0][0], &shm->topk_idx[rank][0][0])) {
                             shm->topk_valid[rank] = 1u;
                         } else {

@@ -1350,11 +1350,12 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         if (mtp_ok) {
             for (int r = 0; r < world; ++r) weights_[(size_t) r].mtp_loaded = true;
             build_mtp_exec_plan();
+            const bool t7_ok  = build_mtp_t7_exec_plan();
             const bool bat_ok = build_mtp_batched_exec_plan(), bat8_ok = build_mtp_batched8_exec_plan();
             if (verbose) {
                 const double mtp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_mtp0).count();
-                std::fprintf(stderr, "[dsv41] DSpark 3L MTP + Markov (rank=%d, B4=%d, B8=%d) ready in %.1fs\n",
-                             mtp_aux_.markov_rank, bat_ok ? 1 : 0, bat8_ok ? 1 : 0, mtp_s);
+                std::fprintf(stderr, "[dsv41] DSpark 3L MTP + Markov (rank=%d, T7=%d, B4=%d, B8=%d) ready in %.1fs\n",
+                             mtp_aux_.markov_rank, t7_ok ? 1 : 0, bat_ok ? 1 : 0, bat8_ok ? 1 : 0, mtp_s);
                 std::fflush(stderr);
             }
         }

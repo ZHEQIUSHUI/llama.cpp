@@ -457,7 +457,7 @@ struct dsv41_flash_model final : model {
             engine.load_checkpoint_weights(ckpt_index, /*force_in_sim=*/false);
         }
 
-        static constexpr int kBatBuckets[] = { 0, 1, 2, 3, DSV41_BUCKET_IDX_T1, DSV41_BUCKET_IDX_T6 };
+        static constexpr int kBatBuckets[] = { 0, 1, 2, 3, DSV41_BUCKET_IDX_T1, DSV41_BUCKET_IDX_T4, DSV41_BUCKET_IDX_T6 };
         for (int bi : kBatBuckets) {
             if (engine.batched_attn_carry_ready(bi)) {
                 engine.build_batched_exec_plan(bi, enable_dspark, /*use_carry_pool=*/true);
@@ -688,11 +688,19 @@ struct dsv41_flash_model final : model {
             }
         }
 
+        const bool skip_topk_d2h = []() {
+            static const bool en = []() {
+                const char * v = std::getenv("GGML_AXERA_DSV41_FAST_GREEDY_LOGITS");
+                return !v || std::atoi(v) != 0;
+            }();
+            return en;
+        }() && argmax_wanted() && (axera_n_seq_max() <= 1 || argmax_batch_all_greedy());
         std::vector<vocab_shard_top1> mega_top1;
         if (!engine.run_batched_mega_mp(DSV41_SHARED_BANK, staged_emb ? step_emb_scratch.data() : nullptr,
                                         bucket_rows, b_items, bucket_idx, context_len,
                                         in_graph_comm, run_tails, /*use_carry_pool=*/true,
-                                        need_logits && run_tails, s_descs, mega_top1, want_dspark, &mega_topk_scratch)) {
+                                        need_logits && run_tails, s_descs, mega_top1, want_dspark,
+                                        skip_topk_d2h ? nullptr : &mega_topk_scratch)) {
             std::fprintf(stderr, "[dsv41] ERROR: run_batched_mega_mp failed (n_seq=%zu, T=%d, bi=%d, tails=%d)\n",
                          b_items.size(), bucket_rows, bucket_idx, run_tails ? 1 : 0);
             std::fflush(stderr);

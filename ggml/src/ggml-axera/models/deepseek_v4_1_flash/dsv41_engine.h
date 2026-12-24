@@ -344,6 +344,7 @@ class dsv41_rank_engine {
                                multichip_scheduler * sched = nullptr);
 
     bool dspark_mtp_ready() const;
+    bool dspark_mtp_t7_ready() const;
     bool dspark_mtp_batched_ready() const;
     bool dspark_mtp_batched8_ready() const;
     void reset_dspark_window_kv(int slot_id, int pos_from = 0);
@@ -420,7 +421,9 @@ class dsv41_rank_engine {
                                               vocab_shard_top1                shm_best[DSV41_MAX_SLOTS][4],
                                               const std::function<void()> &   barrier,
                                               int32_t                         out_drafts[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS],
-                                              int32_t *                       out_n_drafts);
+                                              int32_t *                       out_n_drafts,
+                                              bool *                          out_early_stopped = nullptr,
+                                              bool                            use_t7_solo       = false);
 
     mc_device_runtime &       runtime() { return rt_; }
     const mc_device_runtime & runtime() const { return rt_; }
@@ -473,6 +476,7 @@ class dsv41_rank_engine {
         const mc_kernel_handle *                                                          sp4_c2c_r3_to_r0         = nullptr;
         const mc_kernel_handle *                                                          sp4_c2c_r3_to_all        = nullptr;
         const mc_kernel_handle *                                                          dspark_mtp_3l_super_t5   = nullptr;
+        const mc_kernel_handle *                                                          dspark_mtp_3l_super_t7   = nullptr;
         const mc_kernel_handle *                                                          dspark_mtp_3l_super_t20  = nullptr;
         const mc_kernel_handle *                                                          dspark_mtp_3l_super_t40  = nullptr;
         const mc_kernel_handle *                                                          lm_head_fused            = nullptr;
@@ -533,12 +537,14 @@ class dsv41_rank_engine {
     void ensure_buffers_for_bank(int bank, int rows);
     void ensure_rope_tables(int need_pos);
     bool build_mtp_exec_plan();
+    bool build_mtp_t7_exec_plan();
     bool build_mtp_batched_exec_plan();
     bool build_mtp_batched8_exec_plan();
     bool build_mtp_batched_plan_impl(int                                   max_seqs,
                                      std::vector<dsv41_mtp_rank_buffers> & bufs_vec,
                                      std::vector<dsv41_mtp_exec_plan> &    plans_vec,
-                                     std::vector<std::vector<uint16_t>> &  logits_host_vec);
+                                     std::vector<std::vector<uint16_t>> &  logits_host_vec,
+                                     int                                   rps_override = DSV41_DSPARK_BLOCK_SIZE);
 
     struct dsv41_slot_carry_state {
         int  base_pos      = -1;
@@ -556,6 +562,8 @@ class dsv41_rank_engine {
     std::vector<std::array<dsv41_bucket_exec_plan, DSV41_NUM_BUCKETS>> batched_plans_;
     std::vector<dsv41_mtp_rank_buffers>                                mtp_bufs_;
     std::vector<dsv41_mtp_exec_plan>                                   mtp_plans_;
+    std::vector<dsv41_mtp_rank_buffers>                                mtp_t7_bufs_;
+    std::vector<dsv41_mtp_exec_plan>                                   mtp_t7_plans_;
     std::vector<dsv41_mtp_rank_buffers>                                mtp_bat_bufs_;
     std::vector<dsv41_mtp_exec_plan>                                   mtp_bat_plans_;
     std::vector<dsv41_mtp_rank_buffers>                                mtp_bat8_bufs_;
@@ -572,6 +580,7 @@ class dsv41_rank_engine {
     std::vector<uint16_t>                                              mtp_anch_emb_buf_;
     std::vector<float>                                                 mtp_commit_f32_;
     std::vector<std::vector<uint16_t>>                                 mtp_logits_host_;
+    std::vector<std::vector<uint16_t>>                                 mtp_t7_logits_host_;
     std::vector<std::vector<uint16_t>>                                 mtp_bat_logits_host_;
     std::vector<std::vector<uint16_t>>                                 mtp_bat8_logits_host_;
     std::vector<uint16_t>                                              mtp_top256_val_host_;
