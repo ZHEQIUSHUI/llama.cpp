@@ -5322,6 +5322,17 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        // [P1] Keep cached resume position even-aligned for ratio=2 KV engines (avoids odd start_pos=1 on BOS-only match).
+                        {
+                            static const bool mid_ckpt_align = []() {
+                                const char * e = std::getenv("LLAMA_MID_PROMPT_CHECKPOINT");
+                                return !(e && e[0] && std::atoi(e) == 0);
+                            }();
+                            if (n_swa > 0 && mid_ckpt_align && (n_past & 1) != 0) {
+                                n_past--;
+                            }
+                        }
+
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -5412,9 +5423,14 @@ private:
                     // costs 27 ms/token instead of one page, and every longer prompt pays a fixed ~7 s for its last
                     // ~256 tokens. A pure append still reuses the live state at the prompt tip; a rewritten prefix
                     // replays the prompt in one batch. LLAMA_SERVER_CKPT_AXERA=1 restores checkpoints for debugging.
+                    static const bool mid_prompt_ckpt_en = [] {
+                        const char * e = getenv("LLAMA_MID_PROMPT_CHECKPOINT");
+                        return !(e && e[0] && atoi(e) == 0);
+                    }();
                     static const bool ckpt_axera = [] {
                         const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
-                        return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") != nullptr;
+                        if (e) return atoi(e) != 0;
+                        return !mid_prompt_ckpt_en && (ggml_backend_reg_by_name("AXERA") != nullptr);
                     }();
                     if (ckpt_axera) {
                         do_checkpoint = false;
@@ -5586,7 +5602,8 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // [P1] When mid-prompt checkpointing is active on SWA models, avoid unaligned pos=1/32/33 splits.
+                        if (do_checkpoint && !(n_swa > 0 && mid_prompt_ckpt_en) && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -5651,11 +5668,11 @@ private:
                         // [P1] Allow periodic mid-prompt SWA checkpoints (every checkpoint_min_step tokens,
                         // ~4.3 MiB partial-only SWA ring state on DSV4.1) so single-turn RAG/THVV prompts
                         // sharing a long prefix can hit RAM prompt_cache without resetting n_past=0.
-                        static const bool mid_prompt_ckpt = []() {
-                            const char * e = std::getenv("LLAMA_MID_PROMPT_CHECKPOINT");
-                            return !(e && e[0] && std::atoi(e) == 0);
-                        }();
-                        if (!is_user_start && !near_prompt_end && !(n_swa > 0 && mid_prompt_ckpt)) {
+                        const bool aligned_mid_ckpt = (n_swa > 0 && mid_prompt_ckpt_en && n_tokens_start > 0 && (n_tokens_start & 1) == 0);
+                        if (!is_user_start && !near_prompt_end && !aligned_mid_ckpt) {
+                            do_checkpoint = false;
+                        }
+                        if (n_swa > 0 && mid_prompt_ckpt_en && (n_tokens_start <= 0 || (n_tokens_start & 1) != 0)) {
                             do_checkpoint = false;
                         }
                     }
