@@ -15,6 +15,12 @@ bool dsv41_rank_engine::sp4_prefill_2048_ready() const {
     return true;
 }
 
+bool dsv41_rank_engine::sp4_prefill_1024_ready() const {
+    if (!sp4_prefill_2048_ready()) return false;
+    const auto & rk = resolved_[0];
+    return rk.moe_macro_1024_sp4 != nullptr && rk.neulink_add_even_1024 != nullptr;
+}
+
 bool dsv41_rank_engine::macro_prefill_2048_ready() const {
     if (mp_active()) return mp_->caps().macro_prefill_2048_ready != 0;
     if (!ready_ || (int) resolved_.size() < cfg_.world) return false;
@@ -618,6 +624,7 @@ bool dsv41_rank_engine::ensure_sp4_2048_resources() {
     const size_t     swas_b     = kv_all_[0].layers[0].swa_scale.bytes;
     if ((int) sp4_2048_bufs_.size() < cfg_.world) sp4_2048_bufs_.resize((size_t) cfg_.world);
     if ((int) sp4_2048_plans_.size() < cfg_.world) sp4_2048_plans_.resize((size_t) cfg_.world);
+    if ((int) sp4_1024_plans_.size() < cfg_.world) sp4_1024_plans_.resize((size_t) cfg_.world);
     std::vector<uint8_t> zeros_512(512u * h_b, 0u);
     for (int r = 0; r < cfg_.world; ++r) {
         auto & sb = sp4_2048_bufs_[(size_t) r];
@@ -665,8 +672,21 @@ bool dsv41_rank_engine::ensure_sp4_2048_resources() {
 }
 
 bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
+    return build_sp4_exec_plan_impl(2048, sp4_2048_plans_);
+}
+
+bool dsv41_rank_engine::build_sp4_1024_exec_plan() {
+    if (!sp4_prefill_1024_ready()) return false;
+    return build_sp4_exec_plan_impl(1024, sp4_1024_plans_);
+}
+
+bool dsv41_rank_engine::build_sp4_exec_plan_impl(int macro_rows, std::vector<sp4_2048_rank_plan> & plans) {
     if (!ensure_sp4_2048_resources()) return false;
-    constexpr size_t kChunk = 256u, kLocal = 512u, kMacro = 2048u;
+    if (macro_rows != 2048 && macro_rows != 1024) return false;
+    constexpr size_t kChunk = 256u;
+    const size_t kMacro   = (size_t) macro_rows;
+    const size_t kLocal   = kMacro / 4u;
+    const int    n_ci     = (int) (kLocal / kChunk);
     const size_t h_b      = (size_t) cfg_.hidden * sizeof(uint16_t);
     const size_t c_full_b = kChunk * h_b, c_res_b = DSV41_HC_STREAMS * c_full_b;
     const size_t c_pre_b  = kChunk * DSV41_HC_STREAMS * sizeof(float);
@@ -677,7 +697,7 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
     auto offp = [](void * p, size_t off) -> void * { return static_cast<uint8_t *>(p) + off; };
 
     const int    gr   = shard_rank(0);
-    auto &       plan = sp4_2048_plans_[0];
+    auto &       plan = plans[0];
     auto &       mb   = macro_2048_bufs_[0];
     auto &       sb   = sp4_2048_bufs_[0];
     auto &       ka_p = kv_all_[0];
@@ -703,8 +723,8 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
         void *       post_out= pp_odd ? mb.mhc_post_a.ptr   : mb.mhc_post_b.ptr;
         void *       comb_out= pp_odd ? mb.mhc_comb_a.ptr   : mb.mhc_comb_b.ptr;
 
-        for (int ci = 0; ci < 2; ++ci) {
-            const int    gc = 2 * gr + ci;
+        for (int ci = 0; ci < n_ci; ++ci) {
+            const int    gc = n_ci * gr + ci;
             const auto & mr = mb.meta_chunks[(size_t) gc][(size_t) std::clamp(lspec.ratio, 0, 2)];
             std::map<std::string, mc_io_tensor> in_base = {
                 { "residual",       { offp(res_in,            (size_t) ci * c_res_b),  c_res_b  } },
@@ -744,7 +764,7 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
             }
 
             // 1. sp4_kv_append (writes into swa_scratch + source main/index; dummy mHC outputs)
-            if (is_src || (ci == 1 && gr < 3)) {
+            if (is_src || (ci == (n_ci - 1) && gr < 3)) {
                 auto in_kv = in_base;
                 in_kv["swa"]       = { sb.swa_scratch.ptr,       sb.swa_scratch.bytes };
                 in_kv["swa_scale"] = { sb.swa_scale_scratch.ptr, sb.swa_scale_scratch.bytes };
@@ -842,18 +862,23 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
             { "post",         { mb.mhc_post_a.ptr, kLocal * DSV41_HC_STREAMS * sizeof(float) } },
             { "comb",         { mb.mhc_comb_a.ptr, kLocal * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float) } },
         };
-        if (!dsv41_bind_named_io(*rk.sp4_mhc_ffn_prep_512, in_fp, out_fp, ls.ffn_prep, 0)) return false;
+        if (!ls.fused_ffn) {
+            if (!dsv41_bind_named_io(*rk.sp4_mhc_ffn_prep_512, in_fp, out_fp, ls.ffn_prep, 0)) return false;
+        }
 
-        // 4. Hardware NeuLink AllGather of mid_x (512->2048)
-        if (!bind_neulink_add_call(0, rk.neulink_add_even_2048, mb.attn_full.ptr, m_full_b, ls.mid_x_ag)) return false;
+        // 4. Hardware NeuLink AllGather of mid_x (kLocal -> kMacro)
+        const mc_kernel_handle * k_ag_sp4 = (kMacro == 1024u) ? rk.neulink_add_even_1024 : rk.neulink_add_even_2048;
+        if (!k_ag_sp4 || !bind_neulink_add_call(0, k_ag_sp4, mb.attn_full.ptr, m_full_b, ls.mid_x_ag)) return false;
 
-        // 5. SP4 T=2048 MoE + fused NeuLink ReduceScatter (odd parity): Pure EP4 or Pure TP4.
+        // 5. SP4 T=2048 or T=1024 MoE + fused NeuLink ReduceScatter (odd parity)
         std::map<std::string, mc_io_tensor> in_m = {
             { "tmp_x", { mb.attn_full.ptr, m_full_b } },
             { "valid", { mb.valid_mask.ptr, kMacro  } },
         };
-        const bool use_sp4_tp4 = (moe_tp4_primary_ && rk.moe_macro_2048_sp4_tp4 != nullptr);
-        const mc_kernel_handle * k_moe_sp4 = use_sp4_tp4 ? rk.moe_macro_2048_sp4_tp4 : rk.moe_macro_2048_sp4;
+        const bool use_sp4_tp4 = (kMacro == 2048u && moe_tp4_primary_ && rk.moe_macro_2048_sp4_tp4 != nullptr);
+        const mc_kernel_handle * k_moe_sp4 = (kMacro == 1024u) ? rk.moe_macro_1024_sp4
+                                           : (use_sp4_tp4 ? rk.moe_macro_2048_sp4_tp4 : rk.moe_macro_2048_sp4);
+        if (!k_moe_sp4) return false;
         if (rw) {
             for (const auto & [wn, wb] : rw->moe[l]) if (wb.ptr) in_m[wn] = { wb.ptr, wb.bytes };
         }
@@ -877,10 +902,11 @@ bool dsv41_rank_engine::build_sp4_2048_exec_plan() {
     if (rk.sp4_c2c_r3_to_all) {
         bind_neulink_add_call(0, rk.sp4_c2c_r3_to_all, mb.attn_full.ptr, 280u * h_b, plan.c2c_r3_to_all);
     }
-    if (rk.sp4_emb_bcast4_512) {
+    const mc_kernel_handle * k_eb = (kMacro == 1024u) ? rk.sp4_emb_bcast4_256 : rk.sp4_emb_bcast4_512;
+    if (k_eb) {
         const std::map<std::string, mc_io_tensor> in_eb  = { { "emb_in",       { mb.tmp_x.ptr,    kLocal * h_b } } };
         const std::map<std::string, mc_io_tensor> out_eb = { { "residual_out", { mb.residual.ptr, kLocal * DSV41_HC_STREAMS * h_b } } };
-        dsv41_bind_named_io(*rk.sp4_emb_bcast4_512, in_eb, out_eb, plan.emb_bcast4, 0);
+        dsv41_bind_named_io(*k_eb, in_eb, out_eb, plan.emb_bcast4, 0);
     }
     plan.ready = true;
     if (gr == 0) {
@@ -903,10 +929,20 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
                                                              const std::function<void()> & barrier,
                                                              int                           sp4_flags) {
     if (!sp4_prefill_2048_ready() || !shm_emb_2048) return false;
-    if (sp4_2048_plans_.empty() || !sp4_2048_plans_[0].ready) {
-        if (!build_sp4_2048_exec_plan()) return false;
+    const bool use_t1024 = ((sp4_flags & (1 << 28)) != 0) && sp4_prefill_1024_ready();
+    if (use_t1024) {
+        if (sp4_1024_plans_.empty() || !sp4_1024_plans_[0].ready) {
+            if (!build_sp4_1024_exec_plan()) return false;
+        }
+    } else {
+        if (sp4_2048_plans_.empty() || !sp4_2048_plans_[0].ready) {
+            if (!build_sp4_2048_exec_plan()) return false;
+        }
     }
-    constexpr int kChunk = 256, kLocal = 512, kMacro = 2048;
+    constexpr int kChunk   = 256;
+    const int     kMacro   = use_t1024 ? 1024 : 2048;
+    const int     kLocal   = kMacro / 4;
+    const int     n_ci     = kLocal / kChunk;
     const int     gr       = shard_rank(0);
     const int     sl       = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
     const int     kv_max_b = (!kv_all_.empty() && kv_all_[0].max_bucket > 0) ? kv_all_[0].max_bucket : 256;
@@ -914,7 +950,7 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
     const size_t  h_b      = h * sizeof(uint16_t);
     auto &        mb       = macro_2048_bufs_[0];
     auto &        sb       = sp4_2048_bufs_[0];
-    const auto &  plan     = sp4_2048_plans_[0];
+    const auto &  plan     = use_t1024 ? sp4_1024_plans_[0] : sp4_2048_plans_[0];
     auto &        ka_p     = kv_all_[0];
     auto *        shm_u8   = reinterpret_cast<uint8_t *>(shm_emb_2048);
 
@@ -956,11 +992,12 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
     const int  last_gr      = std::clamp((n_valid - 1) / kLocal, 0, 3);
     const bool step1_async  = use_c2c_kv && cfg_.async_stream;
 
-    if (n_valid != sp4_last_valid_mask_) {
+    const int vm_tag = (kMacro << 16) | n_valid;
+    if (vm_tag != sp4_last_valid_mask_) {
         std::vector<uint8_t> vm((size_t) kMacro, 0u);
         std::fill(vm.begin(), vm.begin() + n_valid, 1u);
         rt_.memcpy_h2d(0, mb.valid_mask.ptr, vm.data(), vm.size(), /*async=*/false);
-        sp4_last_valid_mask_ = n_valid;
+        sp4_last_valid_mask_ = vm_tag;
     }
 
     if (use_emb_bcast4) {
@@ -979,16 +1016,16 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
     rt_.memcpy_d2d(0, mb.mhc_comb_a.ptr, sb.init_mhc_comb.ptr, sb.init_mhc_comb.bytes, step1_async);
 
     int c_valid[2] = {
-        std::clamp(n_valid - (2 * gr + 0) * kChunk, 0, kChunk),
-        std::clamp(n_valid - (2 * gr + 1) * kChunk, 0, kChunk),
+        std::clamp(n_valid - (n_ci * gr + 0) * kChunk, 0, kChunk),
+        (n_ci > 1) ? std::clamp(n_valid - (n_ci * gr + 1) * kChunk, 0, kChunk) : 0,
     };
     const size_t kSlotB  = mb.meta_slot_bytes;
     thread_local std::vector<uint8_t> tl_meta_slab_host;
     if (tl_meta_slab_host.size() != 6u * kSlotB) tl_meta_slab_host.assign(6u * kSlotB, 0u);
-    const size_t my_slab_off = (size_t) (2 * gr) * 3u * kSlotB;
+    const size_t my_slab_off = (size_t) (n_ci * gr) * 3u * kSlotB;
     uint8_t *    dev_slab0   = static_cast<uint8_t *>(mb.meta_slab.ptr) + my_slab_off;
-    for (int ci = 0; ci < 2; ++ci) {
-        const int gc = 2 * gr + ci;
+    for (int ci = 0; ci < n_ci; ++ci) {
+        const int gc = n_ci * gr + ci;
         const std::vector<dsv41_batched_seq_item> it = { { sl, start_pos + gc * kChunk, c_valid[ci], 0 } };
         const auto meta = dsv41_build_batched_attn_meta(it, kChunk, context_len, kv_max_b, true, ka_p.total_slots);
         for (int ratio = 0; ratio <= 2; ++ratio) {
@@ -1025,7 +1062,7 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
             }
         }
     }
-    rt_.memcpy_h2d(0, dev_slab0, tl_meta_slab_host.data(), 6u * kSlotB, step1_async);
+    rt_.memcpy_h2d(0, dev_slab0, tl_meta_slab_host.data(), (size_t) (n_ci * 3) * kSlotB, step1_async);
     const bool will_use_c2c_last_all =
         use_c2c_kv && sp4_is_last && (last_gr == 3) && ced_enc_only && (plan.c2c_r3_to_all.handle != nullptr);
     // Wait until all 4 ranks finish reading shm_emb_2048 ONLY if shm_u8 will be reused as Host scratch!
@@ -1070,7 +1107,7 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
             const bool a_d2d = cfg_.async_stream;
             if (is_src) {
                 if (c_valid[0] > 0 && !run_k(ls.kv_append[0])) return false;
-                if (c_valid[1] > 0 && !run_k(ls.kv_append[1])) return false;
+                if (n_ci > 1 && c_valid[1] > 0 && !run_k(ls.kv_append[1])) return false;
                 const int    cap_seq  = dsv41_kv_pool_capacity(context_len, kv_max_b, lspec.ratio);
                 const int    nr_full  = kLocal / lspec.ratio;
                 const size_t m_b = (size_t) nr_full * 256u, ms_b = (size_t) nr_full * 32u;
@@ -1111,13 +1148,13 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
                 if (ced_l20) break;
             } else {
                 const bool use_half_shift =
-                    ((start_pos % 256) == 0) && (n_valid >= 1536) && (plan.c2c_shift_32.handle != nullptr);
+                    !use_t1024 && ((start_pos % 256) == 0) && (n_valid >= 1536) && (plan.c2c_shift_32.handle != nullptr);
                 const size_t sh_stride = use_half_shift ? (8u * h_b) : kShiftHalfB;
                 const size_t sh_row0   = swa_slot_off + (use_half_shift ? 128u : 0u);
                 const size_t sh_kv_b   = use_half_shift ? (128u * 512u) : halo_kv_b;
                 const size_t sh_sc_b   = use_half_shift ? (128u * 16u)  : halo_sc_b;
                 if (gr < last_gr) {
-                    if (!run_k(ls.kv_append[1])) return false;
+                    if (!run_k(ls.kv_append[n_ci - 1])) return false;
                     uint8_t * tx = sym_u8 + (size_t) gr * sh_stride;
                     rt_.memcpy_d2d(0, tx,           static_cast<uint8_t *>(sb.swa_scratch.ptr)       + sh_row0 * 512u, sh_kv_b, a_d2d);
                     rt_.memcpy_d2d(0, tx + sh_kv_b, static_cast<uint8_t *>(sb.swa_scale_scratch.ptr) + sh_row0 * 16u,  sh_sc_b, a_d2d);
@@ -1187,7 +1224,8 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
         }
 
         // 2b/2c. 2x256 Replicated Attn + mid_x AllGather + EP4/TP4 MoE
-        if (!run_k(ls.attn_rep[0]) || !run_k(ls.attn_rep[1])) return false;
+        if (!run_k(ls.attn_rep[0])) return false;
+        if (n_ci > 1 && !run_k(ls.attn_rep[1])) return false;
         if (!ls.fused_ffn && !run_k(ls.ffn_prep)) return false;
         if (!use_c2c_kv) {
             if (cfg_.async_stream && !rt_.sync(0)) return false;
@@ -1286,15 +1324,15 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
     }
     // 4. Wave-10 CED Decoder-Only Tail: stage last K rows of L19 output (L20 input) across all 4 ranks via SHM.
     if (sp4_is_last && ced_enc_only && dec_tail_req > 0) {
-        if (!stage_sp4_ced_dec_tail(gr, n_valid, dec_tail_req, shm_u8, barrier)) return false;
+        if (!stage_sp4_ced_dec_tail(gr, n_valid, dec_tail_req, shm_u8, barrier, kLocal)) return false;
     }
     slot_carry_state_[(size_t) sl] = { start_pos + n_valid - 1, 1, -1, true };
     return true;
 }
 
 bool dsv41_rank_engine::stage_sp4_ced_dec_tail(int gr, int n_valid, int dec_tail_req,
-                                               uint8_t * shm_u8, const std::function<void()> & barrier) {
-    constexpr int kLocal  = 512;
+                                               uint8_t * shm_u8, const std::function<void()> & barrier,
+                                               int kLocal) {
     const size_t  h       = (size_t) cfg_.hidden;
     const size_t  h_b     = h * sizeof(uint16_t);
     const auto &  mb      = macro_2048_bufs_[0];

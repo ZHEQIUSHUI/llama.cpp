@@ -178,7 +178,7 @@ struct dsv41_flash_model final : model {
 
     static constexpr int  kSpinIters      = 4096;
     static constexpr bool kAsyncOverlap   = true;
-    static constexpr int  kSp4PartialMin  = 512;
+    static constexpr int  kSp4PartialMin  = 96;
     static constexpr int  kCedDecTailRows = 8;
 
     bool enable_ngram      = true;
@@ -753,7 +753,7 @@ struct dsv41_flash_model final : model {
         const int  tail_mod      = n_tok % 2048;
         const bool can_dec_tail  = dec_tail_on && ((start_pos & 1) == 0) &&
                                    (n_tok >= std::max(kSp4PartialMin, kCedDecTailRows)) &&
-                                   (tail_mod == 0 || tail_mod >= std::max(256, kCedDecTailRows));
+                                   (tail_mod == 0 || tail_mod >= std::max(kSp4PartialMin, kCedDecTailRows));
         const int  reserve_tail  = can_dec_tail ? 0 : (need_logits ? 1 : 0);
         int        consumed      = 0;
 
@@ -768,7 +768,7 @@ struct dsv41_flash_model final : model {
             const bool       even_after   = (((start_pos + consumed + 2048) & 1) == 0);
             const bool       next_full    = even_after && (rem_after >= 2048 + reserve_tail);
             const bool       next_partial = allow_partial && even_after && !next_full &&
-                                            (can_dec_tail ? (rem_after >= std::max(256, kCedDecTailRows)) : (rem_after >= kSp4PartialMin + reserve_tail));
+                                            (can_dec_tail ? (rem_after >= std::max(kSp4PartialMin, kCedDecTailRows)) : (rem_after >= kSp4PartialMin + reserve_tail));
             const bool       is_first_c   = (consumed == 0);
             const bool       is_last_c    = !(next_full || next_partial);
             const bool       ced_enc_only = can_dec_tail ||
@@ -800,12 +800,17 @@ struct dsv41_flash_model final : model {
                                        int * out_dec_tail_rows) {
         // Final partial SP4 chunk: consumes ALL remaining tokens (even or odd!) in 20L CED when dec_tail active.
         const int rem = n_tok - consumed - reserve_tail;
-        if (can_dec_tail && rem >= std::max(256, kCedDecTailRows) && rem < 2048) {
+        if (can_dec_tail && rem >= std::max(kSp4PartialMin, kCedDecTailRows) && rem < 2048) {
             const uint16_t * emb_ptr = use_pipe_chunks
                 ? acquire_pipe_chunk(pipe_ci)
                 : (host_emb_scratch.data() + (size_t) (emb_offset + consumed) * DSV41_HIDDEN);
             if (!emb_ptr) return -1;
-            const int sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | ((rem & 0xFFF) << 8) | ((kCedDecTailRows & 0xFF) << 20);
+            static const bool sp4_t1024_en = []() {
+                const char * v = std::getenv("GGML_AXERA_DSV41_SP4_T1024");
+                return !v || std::atoi(v) != 0;
+            }();
+            const int t1024_bit = (sp4_t1024_en && rem <= 1024) ? (1 << 28) : 0;
+            const int sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | ((rem & 0xFFF) << 8) | ((kCedDecTailRows & 0xFF) << 20) | t1024_bit;
             if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
                                                               context_len, *comm, *sched, in_graph_comm,
                                                               /*ced_enc_only=*/true, sp4_flags)) {

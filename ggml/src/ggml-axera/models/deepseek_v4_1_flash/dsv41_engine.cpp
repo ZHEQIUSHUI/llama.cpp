@@ -139,7 +139,7 @@ bool dsv41_rank_engine::load_all_kernels() {
                 std::ostringstream toss;
                 toss << tf.rdbuf();
                 const int exp_sites = (role.rfind("sp4_c2c_", 0) == 0) ? 0 : 36;
-                const int exp_both  = (role == "moe_sp4_t2048") ? 0 : 56;
+                const int exp_both  = (role == "moe_sp4_t2048" || role == "moe_sp4_t1024") ? 0 : 56;
                 const bool patch_ok = is_both_slot
                     ? patch_neulink_axmodel_blob(blob, toss.str(), shard_rank(r),
                                                  rt_.shmem_patch_addrs(false), exp_both, &rt_.shmem_patch_addrs(true))
@@ -268,9 +268,11 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
         }
         t.moe_macro_2048          = find_kernel(r, "moe_t2048");
         t.moe_macro_2048_sp4      = find_kernel(r, "moe_sp4_t2048");
+        t.moe_macro_1024_sp4      = find_kernel(r, "moe_sp4_t1024");
         t.moe_macro_2048_sp4_tp4  = find_kernel(r, "moe_sp4_tp4_t2048");
         t.sp4_mhc_ffn_prep_512    = find_kernel(r, "sp4_mhc_ffn_prep_t512");
         t.sp4_emb_bcast4_512      = find_kernel(r, "sp4_emb_bcast4_t512");
+        t.sp4_emb_bcast4_256      = find_kernel(r, "sp4_emb_bcast4_t256");
         t.sp4_kv_append_swa       = find_kernel(r, "sp4_kv_append_swa_t256");
         t.sp4_kv_append_full      = find_kernel(r, "sp4_kv_append_full_t256");
         t.sp4_kv_append_publish   = find_kernel(r, "sp4_kv_append_publish_t256");
@@ -285,6 +287,7 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
             }
         }
         t.neulink_add_even_2048   = find_kernel(r, "neulink_add_even_t2048");
+        t.neulink_add_even_1024   = find_kernel(r, "neulink_add_even_t1024");
         t.neulink_add_odd_2048    = find_kernel(r, "neulink_add_odd_t2048");
         t.sp4_c2c_shift           = find_kernel(r, "sp4_c2c_shift_t56");
         t.sp4_c2c_shift_32        = find_kernel(r, "sp4_c2c_shift_t32");
@@ -399,6 +402,7 @@ void dsv41_rank_engine::release() {
         sb.allocated = false;
     }
     sp4_2048_bufs_.clear();
+    sp4_1024_plans_.clear();
     sp4_2048_plans_.clear();
     for (int r = (int) macro_2048_bufs_.size() - 1; r >= 0; --r) {
         auto & mb = macro_2048_bufs_[(size_t) r];

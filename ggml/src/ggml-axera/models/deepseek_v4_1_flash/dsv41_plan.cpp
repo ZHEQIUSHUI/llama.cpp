@@ -354,6 +354,17 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                             ++out.mapped_entries;
                         }
                     }
+                } else if (rows == 1024) {
+                    int rank = -1;
+                    if (parse_rank_suffix(k_val, "moe_prefill_sp4_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["moe_sp4_t1024"] = filename;
+                        record_nl_meta(rank, "moe_sp4_t1024", "odd");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "neulink_add_even_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["neulink_add_even_t1024"] = filename;
+                        record_nl_meta(rank, "neulink_add_even_t1024", "even");
+                        ++out.mapped_entries;
+                    }
                 } else if (rows == 5 || rows == 7 || rows == 20 || rows == 40) {
                     const std::string tsfx = "_t" + std::to_string(rows);
                     int rank = -1;

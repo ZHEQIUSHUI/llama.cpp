@@ -431,6 +431,7 @@ class dsv41_rank_engine {
     bool macro_prefill_2048_ready() const;
     bool ced_macro_prefill_2048_ready() const;
     bool sp4_prefill_2048_ready() const;
+    bool sp4_prefill_1024_ready() const;
     bool run_macro_prefill_2048_all_ranks_slot(int                   slot_id,
                                                int                   start_pos,
                                                const uint16_t *      emb_2048_bf16,
@@ -456,9 +457,11 @@ class dsv41_rank_engine {
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           moe_bucket{};
         const mc_kernel_handle *                                                          moe_macro_2048 = nullptr;
         const mc_kernel_handle *                                                          moe_macro_2048_sp4 = nullptr;
+        const mc_kernel_handle *                                                          moe_macro_1024_sp4 = nullptr;
         const mc_kernel_handle *                                                          moe_macro_2048_sp4_tp4 = nullptr;
         const mc_kernel_handle *                                                          sp4_mhc_ffn_prep_512 = nullptr;
         const mc_kernel_handle *                                                          sp4_emb_bcast4_512 = nullptr;
+        const mc_kernel_handle *                                                          sp4_emb_bcast4_256 = nullptr;
         const mc_kernel_handle *                                                          sp4_kv_append_swa = nullptr;
         const mc_kernel_handle *                                                          sp4_kv_append_full = nullptr;
         const mc_kernel_handle *                                                          sp4_kv_append_publish = nullptr;
@@ -469,6 +472,7 @@ class dsv41_rank_engine {
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           neulink_add_even_bucket{};
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           neulink_add_odd_bucket{};
         const mc_kernel_handle *                                                          neulink_add_even_2048    = nullptr;
+        const mc_kernel_handle *                                                          neulink_add_even_1024    = nullptr;
         const mc_kernel_handle *                                                          neulink_add_odd_2048     = nullptr;
         const mc_kernel_handle *                                                          sp4_c2c_shift            = nullptr;
         const mc_kernel_handle *                                                          sp4_c2c_shift_32         = nullptr;
@@ -668,11 +672,15 @@ class dsv41_rank_engine {
         dsv41_kernel_call                             emb_bcast4{};
     };
     bool                              ensure_sp4_2048_resources();
+    bool                              build_sp4_exec_plan_impl(int macro_rows, std::vector<sp4_2048_rank_plan> & plans);
     bool                              build_sp4_2048_exec_plan();
+    bool                              build_sp4_1024_exec_plan();
     bool                              stage_sp4_ced_dec_tail(int gr, int n_valid, int dec_tail_req,
-                                                             uint8_t * shm_u8, const std::function<void()> & barrier);
+                                                             uint8_t * shm_u8, const std::function<void()> & barrier,
+                                                             int kLocal = 512);
     std::vector<sp4_2048_rank_buffers> sp4_2048_bufs_;
     std::vector<sp4_2048_rank_plan>    sp4_2048_plans_;
+    std::vector<sp4_2048_rank_plan>    sp4_1024_plans_;
 
     uint16_t *                           ensure_ar_host_ptr(int rank, size_t elems);
     uint16_t *                           ar_host_ptr(int rank);
