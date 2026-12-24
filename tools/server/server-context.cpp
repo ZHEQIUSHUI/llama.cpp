@@ -1039,10 +1039,20 @@ struct server_slot {
             // code/math/table/translate (>= 3.6) completely untouched.
             static const bool dflash_ctx_adaptive = getenv("LLAMA_DFLASH_CTX_ADAPTIVE") == nullptr ||
                 atoi(getenv("LLAMA_DFLASH_CTX_ADAPTIVE")) != 0;
-            float default_close_tau = 2.05f;
+            const auto * mdl_tgt = ctx_tgt ? llama_get_model(ctx_tgt) : nullptr;
+            const bool is_dense_27b = mdl_tgt && llama_model_n_embd(mdl_tgt) >= 5120 && llama_model_n_layer(mdl_tgt) >= 64;
+            float default_close_tau = is_dense_27b ? 1.12f : 2.05f;
             if (dflash_ctx_adaptive) {
                 const int n_ctx_cur = prompt.n_tokens();
-                if (n_ctx_cur >= 98304) {
+                if (is_dense_27b) {
+                    if (n_ctx_cur >= 98304) {
+                        default_close_tau = 1.05f;
+                    } else if (n_ctx_cur >= 49152) {
+                        default_close_tau = 1.08f;
+                    } else if (n_ctx_cur >= 16384) {
+                        default_close_tau = 1.10f;
+                    }
+                } else if (n_ctx_cur >= 98304) {
                     default_close_tau = 1.30f;
                 } else if (n_ctx_cur >= 49152) {
                     default_close_tau = 1.50f;
@@ -5544,6 +5554,13 @@ private:
                         const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE_STEP");
                         return e ? std::max<int64_t>(0, atoll(e)) : (int64_t) 512;
                     }();
+                    // Do not split tiny (<256-token) prompts at N-1 just to anchor a recurrent checkpoint:
+                    // on large hybrid models (e.g. 27B, 150+ MiB GDN state), splitting adds an extra forward
+                    // pass + checkpoint copy that exceeds recomputing the short prompt from scratch.
+                    static const int64_t ckpt_tail_one_min = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE_MIN");
+                        return e ? std::max<int64_t>(2, atoll(e)) : (int64_t) 256;
+                    }();
                     bool broke_for_tail_one = false;
 
                     // add prompt tokens for processing in the current batch
@@ -5648,7 +5665,7 @@ private:
                                 break;
                             }
                         }
-                        if (do_checkpoint && ckpt_tail_one && slot.task->n_tokens() >= 2 &&
+                        if (do_checkpoint && ckpt_tail_one && slot.task->n_tokens() >= ckpt_tail_one_min &&
                                 slot.prompt.n_tokens() + 1 == slot.task->n_tokens() &&
                                 input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL) {
                             const int64_t last_ckpt = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back().n_tokens;
@@ -5929,19 +5946,27 @@ private:
         }();
         const bool set_argmax_hint = has_output && ax_am && ax_am->set_batch_all_greedy;
         if (set_argmax_hint) {
-            bool all_greedy = true;
+            bool     all_greedy  = true;
+            uint64_t greedy_mask = 0;
+            int      out_idx     = 0;
             for (int i = off; i < off + batch.view.size(); ++i) {
                 const auto & bt = batch.tokens[i];
                 if (!bt.output) {
                     continue;
                 }
-                if (bt.id_slot < 0 || (size_t) bt.id_slot >= slots.size() ||
-                    !common_sampler_is_npu_argmax_pure(slots[bt.id_slot].smpl.get())) {
+                const bool row_greedy = bt.id_slot >= 0 && (size_t) bt.id_slot < slots.size() &&
+                                        common_sampler_is_npu_argmax_pure(slots[bt.id_slot].smpl.get());
+                if (!row_greedy) {
                     all_greedy = false;
-                    break;
+                } else if (out_idx < 64) {
+                    greedy_mask |= (1ULL << (unsigned) out_idx);
                 }
+                ++out_idx;
             }
             ax_am->set_batch_all_greedy(all_greedy ? 1 : 0);
+            if (ax_am->set_batch_greedy_mask) {
+                ax_am->set_batch_greedy_mask(out_idx <= 64 ? greedy_mask : 0ULL, out_idx <= 64 ? out_idx : 0);
+            }
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
@@ -5955,6 +5980,9 @@ private:
         });
         if (set_argmax_hint) {
             ax_am->set_batch_all_greedy(0);
+            if (ax_am->set_batch_greedy_mask) {
+                ax_am->set_batch_greedy_mask(0ULL, 0);
+            }
         }
         if (skip_nontail_taps) {
             ax_df->set_skip_prefill_taps(0);
@@ -6450,9 +6478,14 @@ private:
                 }
                 if (active_df.size() >= 2 && all_ready) {
                     const double mean_tau = sum_win_tau / (double) active_df.size();
-                    const double def_thr  = active_df.size() >= 5 ? 1.70
-                                          : active_df.size() <= 2 ? 2.00
-                                                                  : 2.05;
+                    const bool is_dense_27b = model_tgt && llama_model_n_embd(model_tgt) >= 5120 && llama_model_n_layer(model_tgt) >= 64;
+                    const double def_thr  = is_dense_27b
+                                          ? (active_df.size() >= 5 ? 1.75
+                                           : active_df.size() <= 2 ? 1.20
+                                                                   : 1.38)
+                                          : (active_df.size() >= 5 ? 1.70
+                                           : active_df.size() <= 2 ? 2.00
+                                                                   : 2.05);
                     const double grp_thr  = getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")
                         ? atof(getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")) : def_thr;
                     if (mean_tau < grp_thr) {

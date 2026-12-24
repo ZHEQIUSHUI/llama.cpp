@@ -51,6 +51,8 @@ static argmax_chain_direct_fn g_chain_direct_fn = nullptr;
 static void *                 g_chain_direct_user = nullptr;
 static int                    g_chain_max = 0;
 static std::atomic<bool>      g_batch_all_greedy{ false };
+static std::atomic<uint64_t>  g_batch_greedy_mask{ 0 };
+static std::atomic<int>       g_batch_greedy_n{ 0 };
 
 }  // namespace
 
@@ -140,6 +142,19 @@ void argmax_set_batch_all_greedy(bool all_greedy) {
 
 bool argmax_batch_all_greedy() {
     return g_batch_all_greedy.load(std::memory_order_acquire);
+}
+
+void argmax_set_batch_greedy_mask(uint64_t mask, int n_rows) {
+    g_batch_greedy_mask.store(mask, std::memory_order_relaxed);
+    g_batch_greedy_n.store(n_rows, std::memory_order_release);
+}
+
+bool argmax_row_is_greedy(int row, int total_rows) {
+    const int n = g_batch_greedy_n.load(std::memory_order_acquire);
+    if (n <= 0 || n != total_rows || row < 0 || row >= 64 || row >= n) {
+        return false;
+    }
+    return ((g_batch_greedy_mask.load(std::memory_order_relaxed) >> (unsigned) row) & 1ULL) != 0;
 }
 
 void argmax_set_ubatch_mode(bool publish_ok, bool direct_alias_ok) {

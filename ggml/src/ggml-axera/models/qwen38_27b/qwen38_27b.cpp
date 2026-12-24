@@ -48,16 +48,50 @@ constexpr int PG = 256;           // cells per page = prefill rows per call = th
 constexpr int KH = 16, VH = 48;   // key / value heads of a delta-net layer
 constexpr int REP = VH / KH;
 
+static constexpr char     Q27_SLOT_MAGIC[8]         = "AX27SL1";
+static constexpr size_t   Q27_SLOT_MAGIC_LEN        = 7;
+static constexpr uint32_t Q27_SLOT_VERSION          = 1;
+static constexpr uint32_t Q27_SLOT_FLAG_PARTIAL     = 1u << 0;
+static constexpr uint32_t Q27_SLOT_FLAG_HAS_VER     = 1u << 1;
+static constexpr uint32_t Q27_SLOT_FLAG_SNAP_CONTIG = 1u << 2;
+static constexpr uint32_t Q27_SLOT_FLAG_VER_PACKED  = 1u << 3;
+
+struct q27_slot_state_header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint32_t n_attn;
+    uint32_t kv_page_b;
+    uint32_t nkv_pages;
+    int32_t  ver_n;
+    int64_t  slot_cell;
+    int32_t  slot_last_t;
+    int32_t  ver_t0;
+    int64_t  ver_c0;
+    int32_t  ver_stride;
+    int32_t  reserved;
+    uint64_t st_bytes[4];
+    uint64_t delta_bytes[3];
+    uint64_t snap_bytes[3];
+    uint64_t kv_n;
+};
+
 using call = npu_call;
 
 class qwen38_27b final : public model, public seq_model, gdn_state {
   public:
     explicit qwen38_27b(const manifest & m) : man(m), prm(m) {}
-    ~qwen38_27b() override { dflash_bridge_register_target(false); }
+    ~qwen38_27b() override {
+        KVC.clear();
+        dflash_bridge_register_target(false);
+    }
     ggml_status compute(ggml_cgraph * g) override;
     size_t       state_size(uint32_t flags) const override;
     size_t       state_write(void * dst, size_t size, uint32_t flags) override;
     size_t       state_read(const void * src, size_t size, uint32_t flags) override;
+    size_t       state_seq_size(int32_t seq_id, uint32_t flags) const override;
+    size_t       state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_t flags) override;
+    size_t       state_seq_read(int32_t seq_id, const void * src, size_t size, uint32_t flags) override;
     kv_state_format state_format() const;
     cmm_kv_pools    state_pools() const;
     int          last_state_status() const override { return last_seq_status; }
@@ -103,11 +137,35 @@ class qwen38_27b final : public model, public seq_model, gdn_state {
     struct ver_group_t {
         npu_call             c;
         int                  S = 0;
+        int                  slot_rows = 0;
         bool                 is_1blk = false;
+        bool                 is_dyn = false;
+        bool                 is_packed = false;
+        bool                 has_fused_fc = false;
+        int                  packed_max_slots = 0;
         bool                 snap_contig = false;
         bool                 in_kernel_conv = false;
         axera_cmm            X, OUT, PIDS, SLOTS, NPREV, INDPTR, VLEN, LOC, BLK;
+        axera_cmm            KV_STRIDE, ACTIVE_SLOTS, D_PREV_BANK, D_NEW_BANK, SNAP_BANK;
+        axera_cmm            TAPS_ALL, DO_FC, CTX_RAW_OUT;
         const axera_cmm *    out = nullptr;
+        int                  in_d[4][3] = {};
+        int                  in_p[4][3] = {};
+        int                  in_s[4][3] = {};
+        int                  in_taps[4] = { -1, -1, -1, -1 };
+        size_t               b_d[4][3]  = {};
+        size_t               b_p[4][3]  = {};
+        size_t               b_s[4][3]  = {};
+        size_t               b_taps[4]  = {};
+        int                  in_kv_1blk = -1;
+        size_t               b_kv_1blk  = 0;
+        int                  in_fc_w    = -1;
+        int                  in_fc_s    = -1;
+        int                  in_fc_z    = -1;
+        size_t               b_fc_w     = 0;
+        size_t               b_fc_s     = 0;
+        size_t               b_fc_z     = 0;
+        bool                 fc_banks_bound = false;
     };
     struct slot_ver_t {
         axera_cmm            delta[2][3];
@@ -116,8 +174,20 @@ class qwen38_27b final : public model, public seq_model, gdn_state {
         int                  dset = 0;
         int64_t              ver_c0 = -1;
         int                  ver_n = 0;
+        int                  ver_stride = 0;
         int32_t              ver_t0 = -1;
         bool                 snap_contig = false;
+        bool                 ver_packed = false;
+    };
+    struct ver_cmm_slice {
+        const axera_cmm *    buf    = nullptr;
+        size_t               offset = 0;
+        size_t               bytes  = 0;
+    };
+    struct ver_cmm_mut_slice {
+        axera_cmm *          buf    = nullptr;
+        size_t               offset = 0;
+        size_t               bytes  = 0;
     };
     // one request of a mixed-step page: its slot, its first cell, its first batch row, its row count
     struct mstep_req {
@@ -131,11 +201,14 @@ class qwen38_27b final : public model, public seq_model, gdn_state {
         int     slot, r0, len;
         int64_t c0;
     };
+    axera_cmm               KV_ALL;         // contiguous [na * kv_alloc] slab (KVC[0..na-1] are views into it)
     npu_call                bdec;           // role decode.batch
-    axera_cmm               BX, BOUT, BPOS, BREQ, BSLOTS, BINDPTR, BINDICES, BVLEN, BCLOC, BBLK;
+    axera_cmm               BX, BOUT, BPOS, BREQ, BSLOTS, BINDPTR, BINDICES, BVLEN, BCLOC, BBLK, BKV_STRIDE;
     std::vector<mstep_t>    msteps;         // mixed.step.t128, then mixed.step
     mstep_t                 mstep_dflash;   // mixed.step.t128.dflash (optional DFlash tap variant)
-    ver_group_t             ver1, ver2, ver4;
+    ver_group_t             ver1, ver2, ver4, ver8;
+    axera_cmm               PACKED8_DELTA_U, PACKED8_DELTA_K, PACKED8_DELTA_G;
+    axera_cmm               PACKED8_SNAP[3];
     npu_call                app;            // role gdn.apply
     axera_cmm               VTAP_SLOT, VNPREV, V2STAGE;
     axera_cmm               SLOT_ST[4];     // slot-major state / q / k / v pools (zeroed at init)
@@ -147,7 +220,7 @@ class qwen38_27b final : public model, public seq_model, gdn_state {
     std::vector<int>                  slot_need_buf;  // pre-allocated [bdec_max_slots] scratch (no hot-path alloc)
     std::vector<uint8_t>              slot_reset_buf; // pre-allocated [bdec_max_slots] scratch (no hot-path alloc)
     int                               kv_pool_pages = 0, kv_alloc_pages = 0, kv_scratch_page = 0;
-    int                               bdec_rows = 0, bdec_max_slots = 0, bdec_is_1blk = 0;
+    int                               bdec_rows = 0, bdec_max_slots = 0, bdec_is_1blk = 0, bdec_is_dyn = 0;
     int                               df_ver_rows = 0;
     bool                              df_ver_ready = false;
     bool                              dflash_active = false;
@@ -158,6 +231,15 @@ class qwen38_27b final : public model, public seq_model, gdn_state {
     std::vector<float>                fast_pf_h;
     int                               ng = 0, na = 0;  // delta-net layers / attention layers (of all L)
 
+    int          packed_max_slots_8() const;
+    bool         slot_active_ver_slices(int slot, ver_cmm_slice dl[3], ver_cmm_slice sn[3]) const;
+    bool         slot_state_validate_header(const q27_slot_state_header & h, bool partial, size_t size_bytes,
+                                            size_t & need_bytes) const;
+    bool         slot_state_prepare_ver(int slot, const q27_slot_state_header & h, ver_cmm_mut_slice dl[3],
+                                        ver_cmm_mut_slice sn[3]);
+    size_t       slot_state_size(int slot, uint32_t flags) const;
+    size_t       slot_state_write(int slot, void * dst, size_t size, uint32_t flags);
+    size_t       slot_state_read(int slot, const void * src, size_t size, uint32_t flags);
     void         bind_prefill_slot(int slot);
     void         init_multislot();
     void         init_dflash_target();
@@ -271,6 +353,16 @@ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml
     }
     const int npool = split_kv || pna == 1 ? na : ncall;  // one pool per attention layer, or one per prefill call
     alloc_pools(npool, split_kv ? 1 : pna, ng);  // (a split pool is one block's)
+    if (split_kv && npool == na && kv_alloc > 0) {
+        // Pack all na per-block KV pools into one contiguous CMM slab so single-launch dyn kernels
+        // (`verify_*_dyn`, `decode.batch`) address `kv_all` with `kv_layer_stride = kv_alloc_pages` at zero extra CMM.
+        KVC.clear();
+        KV_ALL = axera_cmm_alloc((size_t) na * kv_alloc);
+        KVC.resize((size_t) na);
+        for (int bi = 0; bi < na; ++bi) {
+            KVC[(size_t) bi] = axera_cmm_view(KV_ALL.get(), (size_t) bi * kv_alloc, kv_alloc);
+        }
+    }
     for (const auto & d : dk.desc->out) {  // the decode kernels' cache IO matches the prefill's (kv<j>, kvs<j>)
         if (d.name.rfind("kvs", 0) == 0) {
             GGML_ASSERT(kvs_b && d.bytes == kvs_b);
@@ -468,8 +560,383 @@ cmm_kv_pools qwen38_27b::state_pools() const {
     return p;
 }
 
+int qwen38_27b::packed_max_slots_8() const {
+    if (ver8.is_packed) {
+        return ver8.packed_max_slots;
+    }
+    if (ver4.is_packed) {
+        return ver4.packed_max_slots;
+    }
+    if (ver2.is_packed) {
+        return ver2.packed_max_slots;
+    }
+    return 0;
+}
+
+bool qwen38_27b::slot_active_ver_slices(int slot, ver_cmm_slice dl[3], ver_cmm_slice sn[3]) const {
+    const auto & sv = slot_ver[(size_t) slot];
+    if (sv.ver_c0 < 0 || sv.ver_n <= 0) {
+        return false;
+    }
+    if (sv.ver_packed) {
+        const int pmax = packed_max_slots_8();
+        if (pmax <= 0 || slot < 0 || slot >= pmax) {
+            return false;
+        }
+        const axera_cmm * pd[3] = { &PACKED8_DELTA_U, &PACKED8_DELTA_K, &PACKED8_DELTA_G };
+        const size_t      nb    = (size_t) (2 * pmax);
+        const size_t      ns    = (size_t) pmax;
+        const size_t      bi    = (size_t) (2 * slot + sv.dset);
+        for (int k = 0; k < 3; ++k) {
+            if (!(*pd[k]) || !PACKED8_SNAP[k]) {
+                return false;
+            }
+            const size_t db = (*pd[k])->size / nb;
+            const size_t sb = PACKED8_SNAP[k]->size / ns;
+            dl[k] = { pd[k], bi * db, db };
+            sn[k] = { &PACKED8_SNAP[k], (size_t) slot * sb, sb };
+        }
+        return true;
+    }
+    for (int k = 0; k < 3; ++k) {
+        if (!sv.delta[sv.dset][k] || !sv.snap[k]) {
+            return false;
+        }
+        dl[k] = { &sv.delta[sv.dset][k], 0, sv.delta[sv.dset][k]->size };
+        sn[k] = { &sv.snap[k], 0, sv.snap[k]->size };
+    }
+    return true;
+}
+
+bool qwen38_27b::slot_state_validate_header(const q27_slot_state_header & h, bool partial, size_t size_bytes,
+                                            size_t & need_bytes) const {
+    const bool   h_partial = (h.flags & Q27_SLOT_FLAG_PARTIAL) != 0;
+    const bool   h_has_ver = (h.flags & Q27_SLOT_FLAG_HAS_VER) != 0;
+    const size_t kv_pg_b   = kv_b / (size_t) NBLK;
+    const bool   kv_ok     = partial ? (h.nkv_pages == 0 && h.kv_n == 0)
+                                     : (h.kv_n == (uint64_t) na * (uint64_t) h.nkv_pages * (uint64_t) kv_pg_b);
+    if (memcmp(h.magic, Q27_SLOT_MAGIC, Q27_SLOT_MAGIC_LEN) != 0 || h.version != Q27_SLOT_VERSION ||
+        h_partial != partial || h.n_attn != (uint32_t) na || h.kv_page_b != (uint32_t) kv_pg_b ||
+        h.slot_cell < 0 || h.slot_cell > kv_cells || !kv_ok) {
+        return false;
+    }
+    need_bytes = sizeof(h) + (size_t) h.kv_n;
+    for (int k = 0; k < 4; ++k) {
+        const size_t expect_b = (size_t) ng * part(k);
+        if (h.st_bytes[k] != expect_b) {
+            return false;
+        }
+        need_bytes += expect_b;
+    }
+    if (h_has_ver) {
+        if (h.ver_n <= 0 || h.ver_c0 < 0 || h.ver_c0 + h.ver_n > kv_cells) {
+            return false;
+        }
+        for (int k = 0; k < 3; ++k) {
+            need_bytes += (size_t) h.delta_bytes[k] + (size_t) h.snap_bytes[k];
+        }
+    }
+    return size_bytes >= need_bytes;
+}
+
+bool qwen38_27b::slot_state_prepare_ver(int slot, const q27_slot_state_header & h, ver_cmm_mut_slice dl[3],
+                                        ver_cmm_mut_slice sn[3]) {
+    auto &     sv         = slot_ver[(size_t) slot];
+    const bool ver_packed = (h.flags & Q27_SLOT_FLAG_VER_PACKED) != 0;
+    if (ver_packed) {
+        const int pmax = packed_max_slots_8();
+        if (pmax <= 0 || slot < 0 || slot >= pmax) {
+            return false;
+        }
+        axera_cmm *  pd[3] = { &PACKED8_DELTA_U, &PACKED8_DELTA_K, &PACKED8_DELTA_G };
+        const size_t nb    = (size_t) (2 * pmax);
+        const size_t ns    = (size_t) pmax;
+        const size_t bi    = (size_t) (2 * slot);  // restore into dset = 0
+        for (int k = 0; k < 3; ++k) {
+            if (!(*pd[k]) || !PACKED8_SNAP[k]) {
+                return false;
+            }
+            const size_t db = (*pd[k])->size / nb;
+            const size_t sb = PACKED8_SNAP[k]->size / ns;
+            dl[k] = { pd[k], bi * db, db };
+            sn[k] = { &PACKED8_SNAP[k], (size_t) slot * sb, sb };
+        }
+    } else {
+        if (!ver1.c.k) {
+            return false;
+        }
+        ensure_slot_ver(slot);
+        for (int k = 0; k < 3; ++k) {
+            dl[k] = { &sv.delta[0][k], 0, sv.delta[0][k] ? sv.delta[0][k]->size : 0 };
+            sn[k] = { &sv.snap[k], 0, sv.snap[k] ? sv.snap[k]->size : 0 };
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        const bool ok_delta = dl[k].buf && *dl[k].buf && dl[k].bytes == (size_t) h.delta_bytes[k];
+        const bool ok_snap  = sn[k].buf && *sn[k].buf && sn[k].bytes == (size_t) h.snap_bytes[k];
+        if (!ok_delta || !ok_snap) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t qwen38_27b::slot_state_size(int slot, uint32_t flags) const {
+    if (slot < 0 || slot >= (int) slot_cell.size() || slot_cell[(size_t) slot] < 0 || !SLOT_ST[0]) {
+        return 0;
+    }
+    const bool    partial = (flags & state_flags_partial_only) != 0;
+    const auto &  sv      = slot_ver[(size_t) slot];
+    ver_cmm_slice dl[3], sn[3];
+    const bool    has_ver = slot_active_ver_slices(slot, dl, sn);
+    if (sv.ver_c0 >= 0 && sv.ver_n > 0 && !has_ver) {
+        return 0;
+    }
+    size_t total = sizeof(q27_slot_state_header);
+    for (int k = 0; k < 4; ++k) {
+        total += (size_t) ng * part(k);
+    }
+    if (has_ver) {
+        for (int k = 0; k < 3; ++k) {
+            total += dl[k].bytes + sn[k].bytes;
+        }
+    }
+    if (!partial) {
+        const int64_t end_cell = has_ver ? std::max<int64_t>(slot_cell[(size_t) slot], sv.ver_c0 + sv.ver_n)
+                                         : slot_cell[(size_t) slot];
+        const size_t  nkv      = std::min<size_t>(slot_pages[(size_t) slot].size(), (size_t) ((end_cell + PG - 1) / PG));
+        total += (size_t) na * nkv * (kv_b / (size_t) NBLK);
+    }
+    return total;
+}
+
+size_t qwen38_27b::slot_state_write(int slot, void * dst, size_t /*size*/, uint32_t flags) {
+    const bool    partial  = (flags & state_flags_partial_only) != 0;
+    const auto &  sv       = slot_ver[(size_t) slot];
+    ver_cmm_slice dl[3], sn[3];
+    const bool    has_ver  = slot_active_ver_slices(slot, dl, sn);
+    const int64_t end_cell = has_ver ? std::max<int64_t>(slot_cell[(size_t) slot], sv.ver_c0 + sv.ver_n)
+                                     : slot_cell[(size_t) slot];
+    const size_t  used_pg  = (size_t) ((end_cell + PG - 1) / PG);
+    const uint32_t nkv     = partial ? 0u : (uint32_t) std::min<size_t>(slot_pages[(size_t) slot].size(), used_pg);
+    const size_t  kv_pg_b  = kv_b / (size_t) NBLK;
+
+    q27_slot_state_header h{};
+    memcpy(h.magic, Q27_SLOT_MAGIC, sizeof(h.magic));
+    h.version     = Q27_SLOT_VERSION;
+    h.flags       = (partial ? Q27_SLOT_FLAG_PARTIAL : 0u) | (has_ver ? Q27_SLOT_FLAG_HAS_VER : 0u) |
+                    (sv.snap_contig ? Q27_SLOT_FLAG_SNAP_CONTIG : 0u) |
+                    (has_ver && sv.ver_packed ? Q27_SLOT_FLAG_VER_PACKED : 0u);
+    h.n_attn      = (uint32_t) na;
+    h.kv_page_b   = (uint32_t) kv_pg_b;
+    h.nkv_pages   = nkv;
+    h.ver_n       = has_ver ? sv.ver_n : 0;
+    h.slot_cell   = slot_cell[(size_t) slot];
+    h.slot_last_t = slot_last_t[(size_t) slot];
+    h.ver_t0      = has_ver ? sv.ver_t0 : -1;
+    h.ver_c0      = has_ver ? sv.ver_c0 : -1;
+    h.ver_stride  = has_ver ? sv.ver_stride : 0;
+    for (int k = 0; k < 4; ++k) {
+        h.st_bytes[k] = (uint64_t) ng * (uint64_t) part(k);
+    }
+    if (has_ver) {
+        for (int k = 0; k < 3; ++k) {
+            h.delta_bytes[k] = dl[k].bytes;
+            h.snap_bytes[k]  = sn[k].bytes;
+        }
+    }
+    h.kv_n = (uint64_t) na * (uint64_t) nkv * (uint64_t) kv_pg_b;
+
+    char * p = (char *) dst;
+    auto write_cmm_par = [&](const axera_cmm & c, size_t off, size_t n_bytes, int n_chunks) {
+        char * src_base = (char *) c->vir + off;
+        char * dst_base = p;
+        if (n_chunks > 1 && n_bytes >= (size_t) n_chunks * 4096 && n_bytes % (size_t) n_chunks == 0) {
+            const size_t chunk_b = n_bytes / (size_t) n_chunks;
+            axera_host_pool().run(n_chunks, [&](int64_t idx) {
+                char * sp_i = src_base + (size_t) idx * chunk_b;
+                c->invalidate(sp_i, chunk_b);
+                memcpy(dst_base + (size_t) idx * chunk_b, sp_i, chunk_b);
+            });
+        } else {
+            c->invalidate(src_base, n_bytes);
+            memcpy(dst_base, src_base, n_bytes);
+        }
+        p += n_bytes;
+    };
+    memcpy(p, &h, sizeof(h));
+    p += sizeof(h);
+    for (int k = 0; k < 4; ++k) {
+        write_cmm_par(SLOT_ST[k], (size_t) slot * (size_t) h.st_bytes[k], (size_t) h.st_bytes[k], k == 0 ? ng : 1);
+    }
+    if (has_ver) {
+        for (int k = 0; k < 3; ++k) {
+            write_cmm_par(*dl[k].buf, dl[k].offset, dl[k].bytes, ng);
+        }
+        for (int k = 0; k < 3; ++k) {
+            write_cmm_par(*sn[k].buf, sn[k].offset, sn[k].bytes, ng);
+        }
+    }
+    const auto & sp = slot_pages[(size_t) slot];
+    if (nkv > 0) {
+        const size_t layer_kv_b = (size_t) nkv * kv_pg_b;
+        char *       kv_dst_0   = p;
+        axera_host_pool().run(na, [&](int64_t j) {
+            const axera_cmm & c = KVC[(size_t) j];
+            char *            d = kv_dst_0 + (size_t) j * layer_kv_b;
+            for (uint32_t pg = 0; pg < nkv; ++pg) {
+                const size_t phys = (size_t) sp[pg];
+                char *       src  = (char *) c->vir + phys * kv_pg_b;
+                c->invalidate(src, kv_pg_b);
+                memcpy(d + (size_t) pg * kv_pg_b, src, kv_pg_b);
+            }
+        });
+        p += (size_t) na * layer_kv_b;
+    }
+    return (size_t) (p - (char *) dst);
+}
+
+size_t qwen38_27b::slot_state_read(int slot, const void * src, size_t size_bytes, uint32_t flags) {
+    if (slot < 0 || slot >= (int) slot_cell.size() || !SLOT_ST[0]) {
+        return 0;
+    }
+    const bool partial = (flags & state_flags_partial_only) != 0;
+    q27_slot_state_header h{};
+    memcpy(&h, src, sizeof(h));
+    size_t need_bytes = 0;
+    if (!slot_state_validate_header(h, partial, size_bytes, need_bytes)) {
+        return 0;
+    }
+    const bool        h_has_ver = (h.flags & Q27_SLOT_FLAG_HAS_VER) != 0;
+    ver_cmm_mut_slice dl[3], sn[3];
+    if (h_has_ver && !slot_state_prepare_ver(slot, h, dl, sn)) {
+        return 0;
+    }
+    const int64_t end_cell   = h_has_ver ? std::max<int64_t>(h.slot_cell, h.ver_c0 + h.ver_n) : h.slot_cell;
+    const int     need_pages = std::max<int>((int) h.nkv_pages, (int) ((end_cell + PG - 1) / PG));
+    auto &        sp         = slot_pages[(size_t) slot];
+    if (partial) {
+        if ((int) sp.size() < need_pages) {
+            return 0;
+        }
+        while ((int) sp.size() > need_pages) {
+            const int32_t phys = sp.back();
+            sp.pop_back();
+            if (phys >= 0 && phys < (int32_t) page_owner.size() && page_owner[(size_t) phys] == (int8_t) slot) {
+                page_owner[(size_t) phys] = -1;
+            }
+        }
+    } else {
+        slot_free_pages(slot);
+        if (need_pages > 0 && !slot_ensure_pages(slot, need_pages)) {
+            return 0;
+        }
+    }
+
+    const char * p = (const char *) src + sizeof(h);
+    auto read_cmm_par = [&](axera_cmm & c, size_t off, size_t n_bytes, int n_chunks) {
+        char *       dst_base = (char *) c->vir + off;
+        const char * src_base = p;
+        if (n_chunks > 1 && n_bytes >= (size_t) n_chunks * 4096 && n_bytes % (size_t) n_chunks == 0) {
+            const size_t chunk_b = n_bytes / (size_t) n_chunks;
+            axera_host_pool().run(n_chunks, [&](int64_t idx) {
+                char * dp_i = dst_base + (size_t) idx * chunk_b;
+                memcpy(dp_i, src_base + (size_t) idx * chunk_b, chunk_b);
+                c->flush(dp_i, chunk_b);
+            });
+        } else {
+            memcpy(dst_base, src_base, n_bytes);
+            c->flush(dst_base, n_bytes);
+        }
+        p += n_bytes;
+    };
+    for (int k = 0; k < 4; ++k) {
+        read_cmm_par(SLOT_ST[k], (size_t) slot * (size_t) h.st_bytes[k], (size_t) h.st_bytes[k], k == 0 ? ng : 1);
+    }
+    auto & sv = slot_ver[(size_t) slot];
+    if (h_has_ver) {
+        for (int k = 0; k < 3; ++k) {
+            read_cmm_par(*dl[k].buf, dl[k].offset, dl[k].bytes, ng);
+        }
+        for (int k = 0; k < 3; ++k) {
+            read_cmm_par(*sn[k].buf, sn[k].offset, sn[k].bytes, ng);
+        }
+        sv.dset        = 0;
+        sv.ver_c0      = h.ver_c0;
+        sv.ver_n       = h.ver_n;
+        sv.ver_stride  = h.ver_stride;
+        sv.ver_t0      = h.ver_t0;
+        sv.snap_contig = (h.flags & Q27_SLOT_FLAG_SNAP_CONTIG) != 0;
+        sv.ver_packed  = (h.flags & Q27_SLOT_FLAG_VER_PACKED) != 0;
+    } else {
+        sv.ver_c0      = -1;
+        sv.ver_n       = 0;
+        sv.ver_stride  = 0;
+        sv.ver_t0      = -1;
+        sv.snap_contig = false;
+        sv.ver_packed  = false;
+    }
+    const size_t kv_pg_b = kv_b / (size_t) NBLK;
+    if (!partial && h.nkv_pages > 0) {
+        const size_t layer_kv_b = (size_t) h.nkv_pages * kv_pg_b;
+        const char * kv_src_0   = p;
+        axera_host_pool().run(na, [&](int64_t j) {
+            axera_cmm &  c = KVC[(size_t) j];
+            const char * s = kv_src_0 + (size_t) j * layer_kv_b;
+            for (uint32_t pg = 0; pg < h.nkv_pages; ++pg) {
+                const size_t phys = (size_t) sp[pg];
+                char *       d    = (char *) c->vir + phys * kv_pg_b;
+                memcpy(d, s + (size_t) pg * kv_pg_b, kv_pg_b);
+                c->flush(d, kv_pg_b);
+            }
+        });
+        p += (size_t) na * layer_kv_b;
+    }
+    slot_cell[(size_t) slot]   = h.slot_cell;
+    slot_last_t[(size_t) slot] = h.slot_last_t;
+    dflash_bridge_seq_rm(partial ? (int32_t) h.slot_cell : 0, slot);
+    return need_bytes;
+}
+
+size_t qwen38_27b::state_seq_size(int32_t seq_id, uint32_t flags) const {
+    if (SLOT_ST[0]) {
+        const int slot = seq_id < 0 ? 0 : (int) seq_id;
+        return slot_state_size(slot, flags);
+    }
+    return state_size(flags);
+}
+
+size_t qwen38_27b::state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_t flags) {
+    if (SLOT_ST[0]) {
+        axera_timer  tw("state write");
+        const int    slot  = seq_id < 0 ? 0 : (int) seq_id;
+        const size_t total = slot_state_size(slot, flags);
+        if (!total || size < total) {
+            return 0;
+        }
+        return slot_state_write(slot, dst, size, flags);
+    }
+    return state_write(dst, size, flags);
+}
+
+size_t qwen38_27b::state_seq_read(int32_t seq_id, const void * src, size_t size, uint32_t flags) {
+    if (SLOT_ST[0]) {
+        axera_timer tr("state read");
+        if (size >= sizeof(q27_slot_state_header) &&
+            memcmp(src, Q27_SLOT_MAGIC, Q27_SLOT_MAGIC_LEN) == 0) {
+            const int slot = seq_id < 0 ? 0 : (int) seq_id;
+            return slot_state_read(slot, src, size, flags);
+        }
+        return 0;
+    }
+    return state_read(src, size, flags);
+}
+
 size_t qwen38_27b::state_size(uint32_t flags) const {
     mtp.wait();  // an asynchronous MTP catch-up extends the MTP cache: size and bytes must agree
+    if (SLOT_ST[0]) {
+        return slot_state_size(0, flags);
+    }
     if (KVC.empty() || !ST || !seq) {
         return 0;
     }
@@ -479,6 +946,10 @@ size_t qwen38_27b::state_size(uint32_t flags) const {
 size_t qwen38_27b::state_write(void * dst, size_t size, uint32_t flags) {
     axera_timer tw("state write");
     mtp.wait();  // an asynchronous MTP catch-up extends the MTP cache
+    if (SLOT_ST[0]) {
+        const size_t total = slot_state_size(0, flags);
+        return (!total || size < total) ? 0 : slot_state_write(0, dst, size, flags);
+    }
     if (KVC.empty() || !ST || !seq) {
         return 0;
     }
@@ -489,6 +960,13 @@ size_t qwen38_27b::state_write(void * dst, size_t size, uint32_t flags) {
 size_t qwen38_27b::state_read(const void * src, size_t size, uint32_t flags) {
     axera_timer tr("state read");
     mtp.wait();
+    if (SLOT_ST[0]) {
+        if (size >= sizeof(q27_slot_state_header) &&
+            memcmp(src, Q27_SLOT_MAGIC, Q27_SLOT_MAGIC_LEN) == 0) {
+            return slot_state_read(0, src, size, flags);
+        }
+        return 0;
+    }
     if (KVC.empty() || !ST || !seq) {
         return 0;
     }
@@ -650,7 +1128,7 @@ std::shared_ptr<model> make_qwen38_27b(const manifest & m) {
 AX_ENGINE_IO_BUFFER_T qwen38_27b::kv_io(int block, size_t bytes) const {
     const axera_cmm & c = KVC[(size_t) block];
     GGML_ASSERT(c && c->size >= kv_alloc);
-    return axera_io(c.get(), c->vir, (uint32_t) bytes);
+    return axera_io(c.get(), c->vir, bytes);
 }
 
 // the optional roles' pools and calls (decode.batch, mixed.step.t128 / mixed.step): the slot-major state pools
@@ -665,6 +1143,7 @@ void qwen38_27b::init_multislot() {
     // When active_slots > 1, reserve 1 extra scratch slot so padded verify lanes (n_active < S) never alias a live slot.
     bdec_max_slots = std::min(kernel_slots, active_slots > 1 ? active_slots + 1 : 1);
     bdec_is_1blk   = bk.find_input("block_index") >= 0;
+    bdec_is_dyn    = bk.find_input("kv_all") >= 0;
     GGML_ASSERT(bdec_rows == 8 && bdec_max_slots > 0);
     for (int k = 0; k < 4; ++k) {  // slot-major state / q / k / v pools, zeroed (sized to active -np slots)
         const size_t bytes = (size_t) bdec_max_slots * (size_t) ng * part(k);
@@ -687,9 +1166,16 @@ void qwen38_27b::init_multislot() {
     BINDICES = axera_cmm_alloc(bk.in_bytes("indices"));
     BVLEN    = axera_cmm_alloc(bk.in_bytes("valid_kv_len"));
     BCLOC    = axera_cmm_alloc(bk.in_bytes("cache_location"));
-    BBLK     = axera_cmm_alloc(bk.in_bytes("block_index"));
+    if (bdec_is_1blk) {
+        BBLK = axera_cmm_alloc(bk.in_bytes("block_index"));
+    }
+    if (bdec_is_dyn) {
+        BKV_STRIDE = axera_cmm_alloc(bk.in_bytes("kv_layer_stride"));
+        *(int32_t *) BKV_STRIDE->vir = kv_alloc_pages;
+        BKV_STRIDE->flush();
+    }
     bdec.k   = &bk;
-    // b0_attn_*_state_in -> SLOT_ST[k]; paged_kv_cache (rebound per block) -> KVC[0]; the rest -> the prefill's banks
+    // b0_attn_*_state_in -> SLOT_ST[k]; kv_all -> KV_ALL (dyn-64L) or paged_kv_cache -> KVC[0] (1blk)
     auto state_kind = [](const std::string & n) -> int {
         const size_t p = n.find("_attn_");
         if (p == std::string::npos || n.compare(n.size() - 3, 3, "_in") != 0) {
@@ -703,15 +1189,16 @@ void qwen38_27b::init_multislot() {
         const int           st = state_kind(n);
         if (st >= 0) {
             bdec.in.push_back(axera_io(SLOT_ST[st], d.bytes));
+        } else if (n == "kv_all") {
+            GGML_ASSERT(KV_ALL != nullptr && "decode.batch dyn requires contiguous KV_ALL");
+            bdec.in.push_back(axera_io(KV_ALL.get(), KV_ALL->vir, d.bytes));
         } else if (n == "paged_kv_cache") {
             bdec.in.push_back(kv_io(0, d.bytes));  // rebound per block below
         } else {
-            // x holds the input rows and is overwritten (an output too); output is the layer bodies' ping-pong
-            // workspace [B, H], declared as an input of the kernel
             const axera_cmm * b = n == "x" ? &BX : n == "output" ? &BOUT : n == "position_ids" ? &BPOS :
                                   n == "request_count" ? &BREQ : n == "mamba_slots" ? &BSLOTS : n == "indptr" ? &BINDPTR :
                                   n == "indices" ? &BINDICES : n == "valid_kv_len" ? &BVLEN : n == "cache_location" ? &BCLOC :
-                                  n == "block_index" ? &BBLK : nullptr;
+                                  n == "block_index" ? &BBLK : n == "kv_layer_stride" ? &BKV_STRIDE : nullptr;
             if (!b) {
                 auto it = banks.find(n);  // a weight bank of the prefill kernel
                 if (it == banks.end()) {
@@ -732,11 +1219,11 @@ void qwen38_27b::init_multislot() {
     page_owner.assign((size_t) kv_pool_pages, -1);
     slot_need_buf.assign((size_t) bdec_max_slots, 0);
     slot_reset_buf.assign((size_t) bdec_max_slots, 0);
-    // Default to 128-row mixed.step.t128: the 256-row mixed.step kernel currently corrupts outputs on >128-token
-    // prompts (both text and image), whereas t128 chunks arbitrarily long prompts cleanly.
+    // At NP=1 with DFlash2 active, mixed.step.t128.dflash serves both tap and non-tap ragged steps (skip duplicate load).
+    const bool skip_plain_msteps = active_slots == 1 && dflash_active && man.has("mixed.step.t128.dflash");
     const int max_mstep_rows = env_int("GGML_AXERA_MIXED_MAX_ROWS", 128);
     for (const char * role : { "mixed.step.t128", "mixed.step" }) {
-        if (!man.has(role)) {
+        if (skip_plain_msteps || !man.has(role)) {
             continue;
         }
         const kernel & mk = man.get(role);
@@ -880,7 +1367,7 @@ void qwen38_27b::init_dflash_target() {
         GGML_LOG_INFO("axera qwen38_27b: DFlash mixed.step.t128.dflash rows=%d cap=%d enabled\n", ms.rows, ms.cap);
     }
 
-    // 2. Multi-slot 1blk DFlash verify kernels (1x8, 2x8, 4x8)
+    // 2. Multi-slot DFlash verify kernels (1x8, 2x8, 4x8, 8x8 — dyn-64L + fused-FC + packed or legacy 1blk)
     auto init_ver_group = [&](ver_group_t & vg, const char * role, int S) {
         if (!man.has(role)) {
             return;
@@ -892,10 +1379,14 @@ void qwen38_27b::init_dflash_target() {
         }
         GGML_ASSERT(rows_per_slot == df_ver_rows);
         vg.S              = S;
+        vg.slot_rows      = rows_per_slot;
         vg.is_1blk        = vk.find_input("block_index") >= 0;
-        vg.snap_contig    = vk.in_bytes("cqsnap0") == (size_t) ng * (size_t) (df_ver_rows + 2) * (cq_b / 3);
+        vg.is_dyn         = vk.find_input("kv_all") >= 0;
+        vg.is_packed      = vk.find_input("delta_u_all") >= 0;
+        vg.has_fused_fc   = vk.find_output("ctx_raw_out") >= 0 && vk.find_input("do_fc") >= 0;
+        vg.snap_contig    = vg.is_packed ? true : (vk.in_bytes("cqsnap0") == (size_t) ng * (size_t) (df_ver_rows + 2) * (cq_b / 3));
         const char * ikc  = std::getenv("GGML_AXERA_IN_KERNEL_CONV");
-        vg.in_kernel_conv = (!ikc || std::atoi(ikc) != 0) && vg.is_1blk;
+        vg.in_kernel_conv = (!ikc || std::atoi(ikc) != 0) && (vg.is_1blk || vg.is_dyn || vg.is_packed);
         vg.X              = axera_cmm_alloc(vk.in_bytes("x"));
         vg.OUT            = axera_cmm_alloc(vk.out_bytes("output"));
         vg.PIDS           = axera_cmm_alloc(vk.in_bytes("position_ids"));
@@ -907,11 +1398,45 @@ void qwen38_27b::init_dflash_target() {
         if (vg.is_1blk) {
             vg.BLK = axera_cmm_alloc(vk.in_bytes("block_index"));
         }
+        if (vg.is_dyn) {
+            vg.KV_STRIDE = axera_cmm_alloc(vk.in_bytes("kv_layer_stride"));
+            *(int32_t *) vg.KV_STRIDE->vir = kv_alloc_pages;
+            vg.KV_STRIDE->flush();
+        }
+        if (vk.find_input("dflash_taps") >= 0) {
+            vg.TAPS_ALL = axera_cmm_alloc(vk.in_bytes("dflash_taps"));
+        }
+        if (vg.has_fused_fc) {
+            vg.DO_FC       = axera_cmm_alloc(vk.in_bytes("do_fc"));
+            vg.CTX_RAW_OUT = axera_cmm_alloc(vk.out_bytes("ctx_raw_out"));
+        }
+        if (vg.is_packed) {
+            vg.ACTIVE_SLOTS     = axera_cmm_alloc(vk.in_bytes("active_slots"));
+            vg.D_PREV_BANK      = axera_cmm_alloc(vk.in_bytes("d_prev_bank"));
+            vg.D_NEW_BANK       = axera_cmm_alloc(vk.in_bytes("d_new_bank"));
+            vg.SNAP_BANK        = axera_cmm_alloc(vk.in_bytes("snap_bank"));
+            const auto & sh_sn  = vk.desc->in[vk.input("cqsnap_all")].shape;
+            vg.packed_max_slots = !sh_sn.empty() ? (int) sh_sn[0] : S;
+            if (!PACKED8_DELTA_U) {
+                PACKED8_DELTA_U = axera_cmm_alloc(vk.in_bytes("delta_u_all"));
+                PACKED8_DELTA_K = axera_cmm_alloc(vk.in_bytes("delta_k_all"));
+                PACKED8_DELTA_G = axera_cmm_alloc(vk.in_bytes("delta_g_all"));
+                PACKED8_SNAP[0] = axera_cmm_alloc(vk.in_bytes("cqsnap_all"));
+                PACKED8_SNAP[1] = axera_cmm_alloc(vk.in_bytes("cksnap_all"));
+                PACKED8_SNAP[2] = axera_cmm_alloc(vk.in_bytes("cvsnap_all"));
+                for (axera_cmm * c : { &PACKED8_DELTA_U, &PACKED8_DELTA_K, &PACKED8_DELTA_G,
+                                       &PACKED8_SNAP[0], &PACKED8_SNAP[1], &PACKED8_SNAP[2] }) {
+                    zero_cmm(*c);
+                }
+            }
+        }
         if (!VTAP_SLOT && vk.find_input("dflash_tap_slot") >= 0) {
             VTAP_SLOT = axera_cmm_alloc(vk.in_bytes("dflash_tap_slot"));
             zero_cmm(VTAP_SLOT);
         }
-        for (axera_cmm * c : { &vg.X, &vg.OUT, &vg.PIDS, &vg.SLOTS, &vg.NPREV, &vg.INDPTR, &vg.VLEN, &vg.LOC, &vg.BLK }) {
+        for (axera_cmm * c : { &vg.X, &vg.OUT, &vg.PIDS, &vg.SLOTS, &vg.NPREV, &vg.INDPTR, &vg.VLEN, &vg.LOC,
+                               &vg.BLK, &vg.ACTIVE_SLOTS, &vg.D_PREV_BANK, &vg.D_NEW_BANK, &vg.SNAP_BANK,
+                               &vg.TAPS_ALL, &vg.DO_FC, &vg.CTX_RAW_OUT }) {
             zero_cmm(*c);
         }
         vg.c   = {};
@@ -924,19 +1449,48 @@ void qwen38_27b::init_dflash_target() {
             return p == "pu" || p == "pk" || p == "pg" || p == "du" || p == "dk" || p == "dg" ||
                    p == "cqsnap" || p == "cksnap" || p == "cvsnap" || p == "dflash_taps";
         };
+        const axera_cmm & fc_dummy = banks.begin()->second;
         for (const auto & d : vk.desc->in) {
             const std::string & n  = d.name;
             const int           st = state_kind(n);
             if (st >= 0) {
                 vg.c.in.push_back(axera_io(SLOT_ST[st], d.bytes));
+            } else if (n == "kv_all") {
+                GGML_ASSERT(KV_ALL != nullptr && "verify_dflash_dyn requires contiguous KV_ALL");
+                vg.c.in.push_back(axera_io(KV_ALL.get(), KV_ALL->vir, d.bytes));
             } else if (n == "paged_kv_cache") {
                 vg.c.in.push_back(kv_io(0, d.bytes));
+            } else if (n == "fc_w") {
+                vg.in_fc_w = (int) vg.c.in.size();
+                vg.b_fc_w  = d.bytes;
+                vg.c.in.push_back(axera_io(fc_dummy.get(), fc_dummy->vir, d.bytes));
+            } else if (n == "fc_scale") {
+                vg.in_fc_s = (int) vg.c.in.size();
+                vg.b_fc_s  = d.bytes;
+                vg.c.in.push_back(axera_io(fc_dummy.get(), fc_dummy->vir, d.bytes));
+            } else if (n == "fc_scale2") {
+                vg.in_fc_z = (int) vg.c.in.size();
+                vg.b_fc_z  = d.bytes;
+                vg.c.in.push_back(axera_io(fc_dummy.get(), fc_dummy->vir, d.bytes));
             } else {
                 const axera_cmm * b = n == "x" ? &vg.X : n == "output" ? &vg.OUT : n == "position_ids" ? &vg.PIDS :
                                       n == "mamba_slots" ? &vg.SLOTS : n == "nprev" ? &vg.NPREV :
                                       n == "indptr" ? &vg.INDPTR : n == "indices" ? &BINDICES :
                                       n == "valid_kv_len" ? &vg.VLEN : n == "cache_location" ? &vg.LOC :
-                                      n == "dflash_tap_slot" ? &VTAP_SLOT : n == "block_index" ? &vg.BLK : nullptr;
+                                      n == "dflash_tap_slot" ? &VTAP_SLOT : n == "block_index" ? &vg.BLK :
+                                      n == "kv_layer_stride" ? &vg.KV_STRIDE :
+                                      n == "active_slots" ? &vg.ACTIVE_SLOTS :
+                                      n == "d_prev_bank" ? &vg.D_PREV_BANK :
+                                      n == "d_new_bank" ? &vg.D_NEW_BANK :
+                                      n == "snap_bank" ? &vg.SNAP_BANK :
+                                      n == "delta_u_all" ? &PACKED8_DELTA_U :
+                                      n == "delta_k_all" ? &PACKED8_DELTA_K :
+                                      n == "delta_g_all" ? &PACKED8_DELTA_G :
+                                      n == "cqsnap_all" ? &PACKED8_SNAP[0] :
+                                      n == "cksnap_all" ? &PACKED8_SNAP[1] :
+                                      n == "cvsnap_all" ? &PACKED8_SNAP[2] :
+                                      n == "dflash_taps" ? &vg.TAPS_ALL :
+                                      n == "do_fc" ? &vg.DO_FC : nullptr;
                 if (b) {
                     vg.c.in.push_back(axera_io(*b, d.bytes));
                 } else if (is_slot_dyn(n)) {
@@ -952,13 +1506,50 @@ void qwen38_27b::init_dflash_target() {
         }
         vg.out = &vg.OUT;
         for (const auto & d : vk.desc->out) {
-            const axera_cmm * b = d.name == "x" ? &vg.X : &vg.OUT;
-            vg.c.out.push_back(axera_io(*b, d.bytes));
-            vg.out = b;
+            if (d.name == "ctx_raw_out") {
+                vg.c.out.push_back(axera_io(vg.CTX_RAW_OUT, d.bytes));
+            } else {
+                const axera_cmm * b = d.name == "x" ? &vg.X : &vg.OUT;
+                vg.c.out.push_back(axera_io(*b, d.bytes));
+                vg.out = b;
+            }
         }
-        GGML_LOG_INFO("axera qwen38_27b: DFlash verify %dx%d enabled%s%s%s\n",
+        if (!vg.is_packed) {
+            static const char * DN_INIT[4][3] = {
+                { "du0", "dk0", "dg0" }, { "du1", "dk1", "dg1" },
+                { "du2", "dk2", "dg2" }, { "du3", "dk3", "dg3" },
+            };
+            static const char * PN_INIT[4][3] = {
+                { "pu0", "pk0", "pg0" }, { "pu1", "pk1", "pg1" },
+                { "pu2", "pk2", "pg2" }, { "pu3", "pk3", "pg3" },
+            };
+            static const char * SN_INIT[4][3] = {
+                { "cqsnap0", "cksnap0", "cvsnap0" }, { "cqsnap1", "cksnap1", "cvsnap1" },
+                { "cqsnap2", "cksnap2", "cvsnap2" }, { "cqsnap3", "cksnap3", "cvsnap3" },
+            };
+            static const char * TN_INIT[4] = { "dflash_taps0", "dflash_taps1", "dflash_taps2", "dflash_taps3" };
+            for (int s = 0; s < S; ++s) {
+                for (int k = 0; k < 3; ++k) {
+                    vg.in_d[s][k] = vk.input(DN_INIT[s][k]);
+                    vg.in_p[s][k] = vk.input(PN_INIT[s][k]);
+                    vg.in_s[s][k] = vk.input(SN_INIT[s][k]);
+                    vg.b_d[s][k]  = vk.in_bytes(DN_INIT[s][k]);
+                    vg.b_p[s][k]  = vk.in_bytes(PN_INIT[s][k]);
+                    vg.b_s[s][k]  = vk.in_bytes(SN_INIT[s][k]);
+                }
+                vg.in_taps[s] = vk.find_input(TN_INIT[s]);
+                vg.b_taps[s]  = vg.in_taps[s] >= 0 ? vk.in_bytes(TN_INIT[s]) : 0;
+            }
+        }
+        if (vg.is_1blk) {
+            vg.in_kv_1blk = vk.input("paged_kv_cache");
+            vg.b_kv_1blk  = vk.in_bytes("paged_kv_cache");
+        }
+        GGML_LOG_INFO("axera qwen38_27b: DFlash verify %dx%d enabled%s%s%s%s%s\n",
                       S, df_ver_rows,
-                      vg.is_1blk ? " (1blk)" : "",
+                      vg.is_dyn ? " (dyn-64L)" : (vg.is_1blk ? " (1blk)" : ""),
+                      vg.has_fused_fc ? " (fused-fc)" : "",
+                      vg.is_packed ? " (packed-t8)" : "",
                       vg.in_kernel_conv ? " (in-kernel conv)" : "",
                       vg.snap_contig ? " (contig conv snap)" : "");
     };
@@ -967,8 +1558,11 @@ void qwen38_27b::init_dflash_target() {
     if (max_s >= 2) {
         init_ver_group(ver2, "decode.verify.dflash2", 2);
     }
-    if (max_s >= 4) {
+    if (max_s >= 3) {
         init_ver_group(ver4, "decode.verify.dflash4", 4);
+    }
+    if (max_s >= 5) {
+        init_ver_group(ver8, "decode.verify.dflash8", 8);
     }
 
     // 3. gdn.apply kernel for committing verify deltas when transitioning to non-verify
@@ -1032,10 +1626,15 @@ void qwen38_27b::ensure_slot_ver(int slot) {
 void qwen38_27b::prepare_ver_tap_slots(int & tap_slots_total, int & embed_slot) {
     tap_slots_total = 0;
     embed_slot      = -1;
-    if (!ver1.c.k || !VTAP_SLOT || ver1.c.k->find_input("dflash_taps0") < 0) {
+    if (!ver1.c.k || !VTAP_SLOT) {
         return;
     }
-    const int max_taps = (int) (ver1.c.k->in_bytes("dflash_taps0") / ((size_t) df_ver_rows * H * sizeof(ggml_bf16_t))) - 1;
+    const char * tap_name = ver1.c.k->find_input("dflash_taps0") >= 0 ? "dflash_taps0" :
+                            ver1.c.k->find_input("dflash_taps")  >= 0 ? "dflash_taps"  : nullptr;
+    if (!tap_name) {
+        return;
+    }
+    const int max_taps = (int) (ver1.c.k->in_bytes(tap_name) / ((size_t) df_ver_rows * H * sizeof(ggml_bf16_t))) - 1;
     tap_slots_total    = max_taps + 1;
     auto * ts          = (int32_t *) VTAP_SLOT->vir;
     for (int il = 0; il < L; ++il) {
@@ -1056,22 +1655,25 @@ void qwen38_27b::prepare_ver_tap_slots(int & tap_slots_total, int & embed_slot) 
 
 void qwen38_27b::slot_restore_conv(int slot, int acc) {
     axera_timer tconv("slot restore conv");
-    auto &      sv = slot_ver[(size_t) slot];
+    auto &      sv    = slot_ver[(size_t) slot];
+    const bool  use8p = sv.ver_packed && (bool) PACKED8_SNAP[0];
+    auto *      sn    = use8p ? PACKED8_SNAP : sv.snap;
     axera_host_pool().run(3, [&](int64_t k) {
         const size_t bytes = (size_t) ng * part((int) k + 1);
         char *       dst   = (char *) SLOT_ST[k + 1]->vir + (size_t) slot * bytes;
         const size_t lb    = part((int) k + 1);
         if (sv.snap_contig) {
-            const size_t row_b = lb / 3;
+            const size_t row_b    = lb / 3;
+            const size_t slot_off = use8p ? ((size_t) slot * (size_t) ng * (size_t) (df_ver_rows + 2) * row_b) : 0;
             for (int l = 0; l < ng; ++l) {
-                char * src = (char *) sv.snap[k]->vir + ((size_t) l * (df_ver_rows + 2) + (acc - 1)) * row_b;
-                sv.snap[k]->invalidate(src, lb);
+                char * src = (char *) sn[k]->vir + slot_off + ((size_t) l * (df_ver_rows + 2) + (acc - 1)) * row_b;
+                sn[k]->invalidate(src, lb);
                 memcpy(dst + (size_t) l * lb, src, lb);
             }
         } else {
             for (int l = 0; l < ng; ++l) {
-                char * src = (char *) sv.snap[k]->vir + ((size_t) l * df_ver_rows + (acc - 1)) * lb;
-                sv.snap[k]->invalidate(src, lb);
+                char * src = (char *) sn[k]->vir + ((size_t) l * df_ver_rows + (acc - 1)) * lb;
+                sn[k]->invalidate(src, lb);
                 memcpy(dst + (size_t) l * lb, src, lb);
             }
         }
@@ -1084,32 +1686,47 @@ void qwen38_27b::slot_commit_verify(int slot, int64_t target_cell) {
     if (sv.ver_c0 < 0) {
         return;
     }
-    const int acc = (int) (target_cell - sv.ver_c0);
+    const int  acc   = (int) (target_cell - sv.ver_c0);
+    const bool use8p = sv.ver_packed && (bool) PACKED8_DELTA_U;
     if (acc < 1 || acc > sv.ver_n || app.k == nullptr) {
         GGML_LOG_ERROR("axera qwen38_27b: invalid verify commit slot=%d target=%lld ver_c0=%lld ver_n=%d\n",
                        slot, (long long) target_cell, (long long) sv.ver_c0, sv.ver_n);
-        sv.ver_c0 = -1;
-        sv.ver_n  = 0;
-        sv.ver_t0 = -1;
+        sv.ver_c0     = -1;
+        sv.ver_n      = 0;
+        sv.ver_stride = 0;
+        sv.ver_t0     = -1;
+        sv.ver_packed = false;
         return;
     }
     const size_t st0_b = (size_t) ng * st_b;
     char *       st0_p = (char *) SLOT_ST[0]->vir + (size_t) slot * st0_b;
     app.in[app.k->input("state_in")]    = axera_io(SLOT_ST[0].get(), st0_p, st0_b);
     app.out[app.k->output("state_out")] = axera_io(SLOT_ST[0].get(), st0_p, st0_b);
-    app.in[app.k->input("pu")]          = axera_io(sv.delta[sv.dset][0], app.k->in_bytes("pu"));
-    app.in[app.k->input("pk")]          = axera_io(sv.delta[sv.dset][1], app.k->in_bytes("pk"));
-    app.in[app.k->input("pg")]          = axera_io(sv.delta[sv.dset][2], app.k->in_bytes("pg"));
-    *(int32_t *) VNPREV->vir            = acc;
+    if (use8p) {
+        const size_t bank_idx = (size_t) (2 * slot + sv.dset);
+        const size_t pu_b     = app.k->in_bytes("pu");
+        const size_t pk_b     = app.k->in_bytes("pk");
+        const size_t pg_b     = app.k->in_bytes("pg");
+        app.in[app.k->input("pu")] = axera_io(PACKED8_DELTA_U.get(), (char *) PACKED8_DELTA_U->vir + bank_idx * pu_b, pu_b);
+        app.in[app.k->input("pk")] = axera_io(PACKED8_DELTA_K.get(), (char *) PACKED8_DELTA_K->vir + bank_idx * pk_b, pk_b);
+        app.in[app.k->input("pg")] = axera_io(PACKED8_DELTA_G.get(), (char *) PACKED8_DELTA_G->vir + bank_idx * pg_b, pg_b);
+    } else {
+        app.in[app.k->input("pu")] = axera_io(sv.delta[sv.dset][0], app.k->in_bytes("pu"));
+        app.in[app.k->input("pk")] = axera_io(sv.delta[sv.dset][1], app.k->in_bytes("pk"));
+        app.in[app.k->input("pg")] = axera_io(sv.delta[sv.dset][2], app.k->in_bytes("pg"));
+    }
+    *(int32_t *) VNPREV->vir = acc;
     VNPREV->flush();
     {
         axera_timer ta("slot gdn apply");
         app.k->run(app.in, app.out, "slot gdn apply");
     }
     slot_restore_conv(slot, acc);
-    sv.ver_c0               = -1;
-    sv.ver_n                = 0;
-    sv.ver_t0               = -1;
+    sv.ver_c0                = -1;
+    sv.ver_n                 = 0;
+    sv.ver_stride            = 0;
+    sv.ver_t0                = -1;
+    sv.ver_packed            = false;
     slot_cell[(size_t) slot] = target_cell;
 }
 
@@ -1235,33 +1852,22 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
                                        const int * ns, const float * const * xfs, size_t xf_nb1,
                                        const int32_t * const * p4s, float * const * h_outs, bool write_h,
                                        ggml_bf16_t * bf16_dst) {
-    static const char * DN[4][3] = {
-        { "du0", "dk0", "dg0" }, { "du1", "dk1", "dg1" },
-        { "du2", "dk2", "dg2" }, { "du3", "dk3", "dg3" },
-    };
-    static const char * PN[4][3] = {
-        { "pu0", "pk0", "pg0" }, { "pu1", "pk1", "pg1" },
-        { "pu2", "pk2", "pg2" }, { "pu3", "pk3", "pg3" },
-    };
-    static const char * SN[4][3] = {
-        { "cqsnap0", "cksnap0", "cvsnap0" }, { "cqsnap1", "cksnap1", "cvsnap1" },
-        { "cqsnap2", "cksnap2", "cvsnap2" }, { "cqsnap3", "cksnap3", "cvsnap3" },
-    };
-    static const char * TN[4] = { "dflash_taps0", "dflash_taps1", "dflash_taps2", "dflash_taps3" };
-
     const int S    = vg.S;
-    const int rows = df_ver_rows;
+    const int rows = vg.slot_rows > 0 ? vg.slot_rows : df_ver_rows;
     const int tot  = S * rows;
     const int axes = (int) (vg.c.k->in_bytes("position_ids") / ((size_t) tot * sizeof(int32_t)));
 
-    auto * vx   = (ggml_bf16_t *) vg.X->vir;
-    auto * pid  = (int32_t *) vg.PIDS->vir;
-    auto * loc  = (int32_t *) vg.LOC->vir;
-    auto * msl  = (int32_t *) vg.SLOTS->vir;
-    auto * npv  = (int32_t *) vg.NPREV->vir;
-    auto * ip   = (int32_t *) vg.INDPTR->vir;
-    auto * idx  = (int32_t *) BINDICES->vir;
-    auto * vlen = (int32_t *) vg.VLEN->vir;
+    auto * vx    = (ggml_bf16_t *) vg.X->vir;
+    auto * pid   = (int32_t *) vg.PIDS->vir;
+    auto * loc   = (int32_t *) vg.LOC->vir;
+    auto * msl   = (int32_t *) vg.SLOTS->vir;
+    auto * npv   = (int32_t *) vg.NPREV->vir;
+    auto * ip    = (int32_t *) vg.INDPTR->vir;
+    auto * idx   = (int32_t *) BINDICES->vir;
+    auto * vlen  = (int32_t *) vg.VLEN->vir;
+    auto * dprev = vg.is_packed ? (int32_t *) vg.D_PREV_BANK->vir : nullptr;
+    auto * dnew  = vg.is_packed ? (int32_t *) vg.D_NEW_BANK->vir : nullptr;
+    auto * sbank = vg.is_packed ? (int32_t *) vg.SNAP_BANK->vir : nullptr;
 
     int page_cursor = 0;
     ip[0]           = 0;
@@ -1269,8 +1875,13 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
         const int     slot = slots[s];
         const int64_t c0   = c0s[s];
         const int     n    = ns[s];
-        ensure_slot_ver(slot);
-        auto &    sv   = slot_ver[(size_t) slot];
+        if (!vg.is_packed) {
+            ensure_slot_ver(slot);
+        }
+        auto & sv = slot_ver[(size_t) slot];
+        if (sv.ver_c0 >= 0 && (sv.ver_packed != vg.is_packed || (sv.ver_stride > 0 && sv.ver_stride != rows))) {
+            slot_commit_verify(slot, c0);
+        }
         int       npre = 0;
         const int pset = sv.dset;
         if (sv.ver_c0 >= 0) {
@@ -1296,8 +1907,6 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
         for (int r = 0; r < n; ++r) {
             ggml_fp32_to_bf16_row((const float *) ((const char *) xfs[s] + (size_t) r * xf_nb1), vx_s + (size_t) r * H, H);
         }
-        // Duplicate the last live token row into padded slots and route their KV writes to distinct offsets
-        // in kv_scratch_page so live cell (c0 + n - 1) is never overwritten.
         for (int r = n; r < rows; ++r) {
             memcpy(vx_s + (size_t) r * H, vx_s + (size_t) (n - 1) * H, (size_t) H * sizeof(ggml_bf16_t));
         }
@@ -1318,13 +1927,20 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
             }
         }
 
-        for (int k = 0; k < 3; ++k) {
-            vg.c.in[vg.c.k->input(DN[s][k])] = axera_io(sv.delta[sv.dset][k], vg.c.k->in_bytes(DN[s][k]));
-            vg.c.in[vg.c.k->input(PN[s][k])] = axera_io(sv.delta[pset][k], vg.c.k->in_bytes(PN[s][k]));
-            vg.c.in[vg.c.k->input(SN[s][k])] = axera_io(sv.snap[k], vg.c.k->in_bytes(SN[s][k]));
-        }
-        if (sv.vtaps && vg.c.k->find_input(TN[s]) >= 0) {
-            vg.c.in[vg.c.k->input(TN[s])] = axera_io(sv.vtaps, vg.c.k->in_bytes(TN[s]));
+        if (vg.is_packed) {
+            GGML_ASSERT(slot < vg.packed_max_slots);
+            dprev[s] = 2 * slot + pset;
+            dnew[s]  = 2 * slot + sv.dset;
+            sbank[s] = slot;
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                vg.c.in[vg.in_d[s][k]] = axera_io(sv.delta[sv.dset][k], vg.b_d[s][k]);
+                vg.c.in[vg.in_p[s][k]] = axera_io(sv.delta[pset][k], vg.b_p[s][k]);
+                vg.c.in[vg.in_s[s][k]] = axera_io(sv.snap[k], vg.b_s[s][k]);
+            }
+            if (sv.vtaps && vg.in_taps[s] >= 0) {
+                vg.c.in[vg.in_taps[s]] = axera_io(sv.vtaps, vg.b_taps[s]);
+            }
         }
     }
     if (n_active < S) {
@@ -1335,7 +1951,9 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
                 break;
             }
         }
-        ensure_slot_ver(pad_slot);
+        if (!vg.is_packed) {
+            ensure_slot_ver(pad_slot);
+        }
         auto & psv = slot_ver[(size_t) pad_slot];
         for (int s = n_active; s < S; ++s) {
             msl[s]    = pad_slot;
@@ -1351,36 +1969,79 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
                 loc[2 * gr]     = kv_scratch_page;
                 loc[2 * gr + 1] = gr % PG;
             }
-            for (int k = 0; k < 3; ++k) {
-                vg.c.in[vg.c.k->input(DN[s][k])] = axera_io(psv.delta[0][k], vg.c.k->in_bytes(DN[s][k]));
-                vg.c.in[vg.c.k->input(PN[s][k])] = axera_io(psv.delta[0][k], vg.c.k->in_bytes(PN[s][k]));
-                vg.c.in[vg.c.k->input(SN[s][k])] = axera_io(psv.snap[k], vg.c.k->in_bytes(SN[s][k]));
-            }
-            if (psv.vtaps && vg.c.k->find_input(TN[s]) >= 0) {
-                vg.c.in[vg.c.k->input(TN[s])] = axera_io(psv.vtaps, vg.c.k->in_bytes(TN[s]));
+            if (vg.is_packed) {
+                dprev[s] = 0;
+                dnew[s]  = 0;
+                sbank[s] = 0;
+            } else {
+                for (int k = 0; k < 3; ++k) {
+                    vg.c.in[vg.in_d[s][k]] = axera_io(psv.delta[0][k], vg.b_d[s][k]);
+                    vg.c.in[vg.in_p[s][k]] = axera_io(psv.delta[0][k], vg.b_p[s][k]);
+                    vg.c.in[vg.in_s[s][k]] = axera_io(psv.snap[k], vg.b_s[s][k]);
+                }
+                if (psv.vtaps && vg.in_taps[s] >= 0) {
+                    vg.c.in[vg.in_taps[s]] = axera_io(psv.vtaps, vg.b_taps[s]);
+                }
             }
         }
+    }
+    if (vg.is_packed) {
+        *(int32_t *) vg.ACTIVE_SLOTS->vir = n_active;
+        vg.ACTIVE_SLOTS->flush();
+        vg.D_PREV_BANK->flush();
+        vg.D_NEW_BANK->flush();
+        vg.SNAP_BANK->flush();
     }
     int tap_slots_total = 0;
     int embed_slot      = -1;
     prepare_ver_tap_slots(tap_slots_total, embed_slot);
 
+    bool run_fused_fc = false;
+    if (vg.has_fused_fc) {
+        if (!vg.fc_banks_bound) {
+            dflash_fc_banks_cmm fcb{};
+            if (dflash_bridge_get_fc_banks(&fcb) &&
+                fcb.w_bytes == vg.b_fc_w && fcb.s_bytes == vg.b_fc_s && fcb.z_bytes == vg.b_fc_z) {
+                auto * wc = (const ggml_backend_axera_buffer_context *) fcb.w_cmm;
+                auto * sc = (const ggml_backend_axera_buffer_context *) fcb.s_cmm;
+                auto * zc = (const ggml_backend_axera_buffer_context *) fcb.z_cmm;
+                vg.c.in[vg.in_fc_w] = axera_io(wc, fcb.w_vir, vg.b_fc_w);
+                vg.c.in[vg.in_fc_s] = axera_io(sc, fcb.s_vir, vg.b_fc_s);
+                vg.c.in[vg.in_fc_z] = axera_io(zc, fcb.z_vir, vg.b_fc_z);
+                vg.fc_banks_bound   = true;
+            }
+        }
+        run_fused_fc = vg.fc_banks_bound && dflash_zero_copy && !dflash_zc_layers.empty();
+        if (run_fused_fc && embed_slot >= 0 && vg.TAPS_ALL) {
+            ggml_bf16_t * dst_slot = (ggml_bf16_t *) vg.TAPS_ALL->vir + (size_t) embed_slot * (size_t) tot * H;
+            memcpy(dst_slot, vx, (size_t) (n_active * rows) * H * sizeof(ggml_bf16_t));
+            vg.TAPS_ALL->flush(dst_slot, (size_t) (n_active * rows) * H * sizeof(ggml_bf16_t));
+        }
+        *(int32_t *) vg.DO_FC->vir = run_fused_fc ? 1 : 0;
+        vg.DO_FC->flush();
+    }
+
     for (const axera_cmm * b : { &vg.X, &vg.PIDS, &vg.SLOTS, &vg.NPREV, &vg.INDPTR, &vg.VLEN, &vg.LOC }) {
         (*b)->flush();
     }
     if (page_cursor > 0) {
-        BINDICES->flush(BINDICES->vir, (size_t) page_cursor * sizeof(int32_t));
+        BINDICES->flush(BINDICES->vir, std::min<size_t>(BINDICES->size, std::max<size_t>(64, (size_t) page_cursor * sizeof(int32_t))));
     }
     {
-        const char * lbl = S == 4 ? "layers (slot verify 4x8)" :
+        const char * lbl = S == 8 ? "layers (slot verify 8x8)" :
+                           S == 4 ? "layers (slot verify 4x8)" :
                            S == 2 ? "layers (slot verify 2x8)" : "layers (slot verify 1x8)";
         axera_timer  tv(lbl);
-        const int    kv_in = vg.c.k->input("paged_kv_cache");
-        const size_t kv_b  = vg.c.k->in_bytes("paged_kv_cache");
-        for (int bi = 0; bi < na; ++bi) {
-            *(int32_t *) vg.BLK->vir = bi;
-            vg.BLK->flush();
-            vg.c.in[kv_in] = kv_io(bi, kv_b);
+        if (vg.is_1blk) {
+            const int    kv_in = vg.in_kv_1blk;
+            const size_t kv_b_ = vg.b_kv_1blk;
+            for (int bi = 0; bi < na; ++bi) {
+                *(int32_t *) vg.BLK->vir = bi;
+                vg.BLK->flush();
+                vg.c.in[kv_in] = kv_io(bi, kv_b_);
+                vg.c.k->run(vg.c.in, vg.c.out, lbl);
+            }
+        } else {
             vg.c.k->run(vg.c.in, vg.c.out, lbl);
         }
     }
@@ -1394,6 +2055,9 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
             memcpy(bf16_dst, out_bf16, act_bytes);
         }
     }
+    if (run_fused_fc && vg.CTX_RAW_OUT) {
+        vg.CTX_RAW_OUT->invalidate(vg.CTX_RAW_OUT->vir, act_bytes);
+    }
     for (int s = 0; s < n_active; ++s) {
         const int     slot = slots[s];
         const int64_t c0   = c0s[s];
@@ -1404,7 +2068,10 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
                 ggml_bf16_to_fp32_row(out_bf16 + (size_t) (s * rows + r) * H, h_outs[s] + (size_t) r * H, H);
             }
         }
-        if (dflash_zero_copy && !dflash_zc_layers.empty() && sv.vtaps) {
+        if (run_fused_fc && vg.CTX_RAW_OUT) {
+            const auto * ctx_s = (const uint16_t *) vg.CTX_RAW_OUT->vir + (size_t) (s * rows) * H;
+            dflash_bridge_publish_ctx_raw(ctx_s, n, H, slot);
+        } else if (!vg.is_packed && dflash_zero_copy && !dflash_zc_layers.empty() && sv.vtaps) {
             if (embed_slot >= 0) {
                 ggml_bf16_t * dst_slot = (ggml_bf16_t *) sv.vtaps->vir + (size_t) embed_slot * (size_t) rows * H;
                 memcpy(dst_slot, vx + (size_t) (s * rows) * H, (size_t) n * H * sizeof(ggml_bf16_t));
@@ -1425,8 +2092,10 @@ void qwen38_27b::slot_run_verify_group(ver_group_t & vg, int n_active, const int
         slot_cell[(size_t) slot] = c0;
         sv.ver_c0                = c0;
         sv.ver_n                 = n;
+        sv.ver_stride            = rows;
         sv.ver_t0                = p4s[s][0];
         sv.snap_contig           = vg.snap_contig;
+        sv.ver_packed            = vg.is_packed;
     }
 }
 
@@ -1902,36 +2571,74 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
         }
     }
     const axera_cmm * direct = nullptr;  // a bf16 output buffer the head can read directly
-    if (!ver_runs.empty()) {
-        // Ensure combined verify heads (8/16/32) are bound before checking combined4_has().
+    auto bind_verify_heads = [&]() {
+        const int max_s = std::max(1, (int) axera_n_seq_max());
         head.bind(man.get("lm_head"), logits->src[0]);
         head.bind_combined(man.get("lm_head"), logits->src[0]);
         if (man.has("lm_head.verify8")) {
             head.bind_combined4(man.get("lm_head.verify8"), logits->src[0]);
         }
-        if (man.has("lm_head.verify16")) {
-            head.bind_combined4(man.get("lm_head.verify16"), logits->src[0]);
+        if (man.has("lm_head.verify8.argmax")) {
+            head.bind_combined4(man.get("lm_head.verify8.argmax"), logits->src[0]);
         }
-        if (man.has("lm_head.verify32")) {
-            head.bind_combined4(man.get("lm_head.verify32"), logits->src[0]);
+        if (max_s >= 2) {
+            if (man.has("lm_head.verify16")) {
+                head.bind_combined4(man.get("lm_head.verify16"), logits->src[0]);
+            }
+            if (man.has("lm_head.verify16.argmax")) {
+                head.bind_combined4(man.get("lm_head.verify16.argmax"), logits->src[0]);
+            }
         }
+        if (max_s >= 3) {
+            if (man.has("lm_head.verify32")) {
+                head.bind_combined4(man.get("lm_head.verify32"), logits->src[0]);
+            }
+            if (man.has("lm_head.verify32.argmax")) {
+                head.bind_combined4(man.get("lm_head.verify32.argmax"), logits->src[0]);
+            }
+        }
+        if (max_s >= 5) {
+            if (man.has("lm_head.verify64")) {
+                head.bind_combined4(man.get("lm_head.verify64"), logits->src[0]);
+            }
+            if (man.has("lm_head.verify64.argmax")) {
+                head.bind_combined4(man.get("lm_head.verify64.argmax"), logits->src[0]);
+            }
+        }
+    };
+    if (!ver_runs.empty()) {
+        bind_verify_heads();
         bool all_full_ver = true;
         for (const auto & r : ver_runs) {
             if (r.len != df_ver_rows) {
                 all_full_ver = false;
             }
         }
-        const bool direct_ver1 = rest.empty() && ver_runs.size() == 1 && n_out == T && T <= df_ver_rows &&
-                                 head.combined4_has(df_ver_rows);
-        const bool direct_ver2 = rest.empty() && ver_runs.size() == 2 && all_full_ver && ver2.c.k != nullptr &&
-                                 n_out == T && head.combined4_has(2 * df_ver_rows);
+        auto group_fits = [&](const ver_group_t & vg, size_t start, size_t cnt) {
+            for (size_t k = 0; k < cnt; ++k) {
+                if (vg.is_packed && ver_runs[start + k].slot >= vg.packed_max_slots) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool use_ver8_cand = ver8.c.k != nullptr && !env_int("GGML_AXERA_DFLASH_NO_VER8", 0);
         const bool use_ver4_cand = ver4.c.k != nullptr && !env_int("GGML_AXERA_DFLASH_NO_VER4", 0);
-        const bool direct_ver4 = rest.empty() && ver_runs.size() == 4 && all_full_ver && use_ver4_cand &&
-                                 n_out == T && head.combined4_has(4 * df_ver_rows);
-        const bool direct_verN = rest.empty() && !direct_ver1 && !direct_ver2 && !direct_ver4 &&
-                                 ver_runs.size() >= 2 && all_full_ver && n_out == T &&
-                                 head.combined4_has(T);
-        const bool skip_f32_h  = direct_ver1 || direct_ver2 || direct_ver4 || direct_verN;
+        const bool direct_ver8   = rest.empty() && ver_runs.size() >= 5 && ver_runs.size() <= 8 && all_full_ver &&
+                                   use_ver8_cand && group_fits(ver8, 0, ver_runs.size()) && n_out == T &&
+                                   (head.combined4_has(64) || head.combined4_has(32));
+        const bool direct_ver4   = rest.empty() && !direct_ver8 &&
+                                   (ver_runs.size() == 4 || (ver_runs.size() == 3 && ver4.is_packed)) &&
+                                   all_full_ver && use_ver4_cand && group_fits(ver4, 0, ver_runs.size()) &&
+                                   n_out == T && head.combined4_has(32);
+        const bool direct_ver2   = rest.empty() && ver_runs.size() == 2 && all_full_ver && ver2.c.k != nullptr &&
+                                   group_fits(ver2, 0, 2) && n_out == T && head.combined4_has(16);
+        const bool direct_ver1   = rest.empty() && ver_runs.size() == 1 && n_out == T && T <= df_ver_rows &&
+                                   head.combined4_has(df_ver_rows);
+        const bool direct_verN   = rest.empty() && !direct_ver1 && !direct_ver2 && !direct_ver4 && !direct_ver8 &&
+                                   ver_runs.size() >= 2 && all_full_ver && n_out == T &&
+                                   head.combined4_has(T);
+        const bool skip_f32_h    = direct_ver1 || direct_ver2 || direct_ver4 || direct_ver8 || direct_verN;
         if (direct_verN) {
             const size_t need_b = (size_t) T * H * sizeof(ggml_bf16_t);
             if (!V2STAGE || V2STAGE->size < need_b) {
@@ -1940,12 +2647,12 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
         }
         std::vector<float> h_ver(skip_f32_h ? 0 : (size_t) T * H);
         auto dispatch_group = [&](ver_group_t & vg, size_t ri, int n_active) {
-            int             sl[4];
-            int64_t         c0[4];
-            int             ns[4];
-            const float *   xfs[4];
-            const int32_t * p4s[4];
-            float *         hos[4];
+            int             sl[8];
+            int64_t         c0[8];
+            int             ns[8];
+            const float *   xfs[8];
+            const int32_t * p4s[8];
+            float *         hos[8];
             for (int s = 0; s < n_active; ++s) {
                 const auto & r = ver_runs[ri + (size_t) s];
                 sl[s]          = r.slot;
@@ -1959,24 +2666,37 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
             slot_run_verify_group(vg, n_active, sl, c0, ns, xfs, xf_nb1, p4s, hos, !skip_f32_h, bdst);
         };
         size_t ri = 0;
-        const bool use_ver4 = ver4.c.k != nullptr && !env_int("GGML_AXERA_DFLASH_NO_VER4", 0);
-        while (ri + 3 < ver_runs.size() && use_ver4) {
+        while (ri + 4 < ver_runs.size() && use_ver8_cand) {
+            const size_t take = std::min<size_t>(8, ver_runs.size() - ri);
+            if (!group_fits(ver8, ri, take)) {
+                break;
+            }
+            dispatch_group(ver8, ri, (int) take);
+            ri += take;
+        }
+        while (ri + 3 < ver_runs.size() && use_ver4_cand && group_fits(ver4, ri, 4)) {
             dispatch_group(ver4, ri, 4);
             ri += 4;
         }
-        while (ri + 1 < ver_runs.size() && ver2.c.k != nullptr) {
+        if (ri + 2 < ver_runs.size() && use_ver4_cand && ver4.is_packed && group_fits(ver4, ri, 3)) {
+            dispatch_group(ver4, ri, 3);
+            ri += 3;
+        }
+        while (ri + 1 < ver_runs.size() && ver2.c.k != nullptr && group_fits(ver2, ri, 2)) {
             dispatch_group(ver2, ri, 2);
             ri += 2;
         }
         for (; ri < ver_runs.size(); ++ri) {
             dispatch_group(ver1, ri, 1);
         }
-        if (direct_ver1) {
-            direct = ver1.out;
-        } else if (direct_ver2) {
-            direct = ver2.out;
+        if (direct_ver8) {
+            direct = ver8.out;
         } else if (direct_ver4) {
             direct = ver4.out;
+        } else if (direct_ver2) {
+            direct = ver2.out;
+        } else if (direct_ver1) {
+            direct = ver1.out;
         } else if (direct_verN) {
             V2STAGE->flush(V2STAGE->vir, (size_t) T * H * sizeof(ggml_bf16_t));
             direct = &V2STAGE;
@@ -1990,15 +2710,18 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
             }
         }
     }
-    bool all_single_tok = !rest.empty() && !dflash_zero_copy;
+    // Route 1-token continuation decode batches (c0 > 0, len == 1) through fast batch_decode_chunk
+    // even while DFlash taps are registered (e.g. when adaptive DFlash gate pauses on low-acceptance turns!).
+    bool all_single_tok = !rest.empty();
     for (const auto & run : rest) {
-        if (run.len != 1) {
+        if (run.len != 1 || (dflash_zero_copy && run.c0 == 0)) {
             all_single_tok = false;
         }
     }
     GGML_LOG_INFO("axera qwen38_27b: multi: %zu runs (ver %zu, rest %zu, first: slot %d c0 %lld len %d), n_out %d, all_single %d\n",
                   runs.size(), ver_runs.size(), rest.size(), runs[0].slot, (long long) runs[0].c0, runs[0].len, n_out, (int) all_single_tok);
     if (all_single_tok && ver_runs.empty()) {  // 4. 1-token runs: decode.batch in groups of 8
+        bind_verify_heads();
         std::vector<int> zs;
         for (const auto & run : rest) {
             if (run.c0 == 0) {
@@ -2009,7 +2732,7 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
             slot_zero(zs);
         }
         const bool direct_bdec = n_out == T && (T == 1 || (T <= 4 && head.combined4_has(4)) ||
-                                                               (T == bdec_rows && head.combined4_has(bdec_rows)));
+                                                          (T <= bdec_rows && head.combined4_has(bdec_rows)));
         std::vector<float> hall(direct_bdec ? 0 : (size_t) T * H);
         for (int r0 = 0; r0 < T; r0 += bdec_rows) {
             const int n = std::min(bdec_rows, T - r0);
@@ -2093,7 +2816,7 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
             }
         };
 
-        const bool use_df_mstep = need_taps && mstep_dflash.c.k != nullptr;
+        const bool use_df_mstep = (need_taps || msteps.empty()) && mstep_dflash.c.k != nullptr;
         const int  max_ms       = use_df_mstep ? mstep_dflash.rows : (msteps.empty() ? 0 : msteps.back().rows);
         std::vector<slot_run> ms_rest;
         if (max_ms > 0) {
@@ -2172,15 +2895,7 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
         if (man.has("lm_head.verify")) {
             head.bind_combined4(man.get("lm_head.verify"), logits->src[0]);
         }
-        if (man.has("lm_head.verify8")) {
-            head.bind_combined4(man.get("lm_head.verify8"), logits->src[0]);
-        }
-        if (man.has("lm_head.verify16")) {
-            head.bind_combined4(man.get("lm_head.verify16"), logits->src[0]);
-        }
-        if (man.has("lm_head.verify32")) {
-            head.bind_combined4(man.get("lm_head.verify32"), logits->src[0]);
-        }
+        bind_verify_heads();
         if (combined) {
             head.run_combined(g, names, h, T, &out_rows, direct);
         } else {
