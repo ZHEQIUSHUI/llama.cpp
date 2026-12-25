@@ -598,13 +598,7 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
     struct exp_stage_buf { std::vector<uint8_t> gu_q, gu_s, dn_q, dn_s; };
     exp_stage_buf exp_bufs[2];
 
-    int moe_tp = 1;  // Pure EP4 default (current optimal); env override allowed for 1/2/4
-    if (const char * tp_env = std::getenv("GGML_AXERA_DSV41_MOE_TP")) {
-        const int v = std::atoi(tp_env);
-        if ((v == 1 || v == 2 || v == 4) && v <= sh_w) moe_tp = v;
-    }
-    if (moe_tp > sh_w) moe_tp = std::max(1, sh_w);
-    moe_tp4_primary_ = (moe_tp == 4);
+    // Pure EP4 routed MoE sharding (each rank holds n_experts / world full experts).
 
     for (int l = 0; l < DSV41_LAYERS; ++l) {
         const std::string p    = "layers." + std::to_string(l) + ".";
@@ -810,13 +804,9 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         if (probe1 && probe2 && probe1->shape.size() >= 2 && probe2->shape.size() >= 2) {
             const int64_t e1_rows = probe1->shape[0], e1_half = probe1->shape[1], e1_g16 = (e1_half * 2) / exp_grp;
             const int64_t e2_rows = probe2->shape[0], e2_half = probe2->shape[1], e2_g16 = (e2_half * 2) / exp_grp;
-            const int     ep_groups   = std::max(1, sh_w / moe_tp);
+            const int     ep_groups   = std::max(1, sh_w);
             const int     n_exp_shard = n_experts_tot / ep_groups;
-            const int64_t e1_rows_loc = e1_rows / moe_tp, e2_half_loc = e2_half / moe_tp, e2_g16_loc = e2_g16 / moe_tp;
-            if (verbose && l == 0 && shard_rank(0) == 0 && moe_tp > 1) {
-                std::fprintf(stderr, "[dsv41] MoE TP=%d x EP=%d ACTIVE (n_exp=%d, inter_loc=%lld)\n",
-                             moe_tp, ep_groups, n_exp_shard, (long long) e1_rows_loc);
-            }
+            const int64_t e1_rows_loc = e1_rows, e2_half_loc = e2_half, e2_g16_loc = e2_g16;
             const int64_t gu_tile = k_tile_size(e1_half * 2, 1024), gu_blocks = (e1_half * 2) / gu_tile;
             const int64_t gu_w_q = gu_tile / 2, gu_w_s = gu_tile / exp_grp, gu_crows = e1_rows_loc / 4;
             const int64_t dn_tile = k_tile_size(e2_half * 2, 576), dn_blocks = (e2_half_loc * 2) / dn_tile;
@@ -824,9 +814,9 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
 
             std::thread h2d_thread;
             for (int r = 0; r < world; ++r) {
-                const int     ep_rank = shard_rank(r) / moe_tp, tp_rank = shard_rank(r) % moe_tp;
+                const int     ep_rank = shard_rank(r);
                 const int     e_base  = ep_rank * n_exp_shard;
-                const int64_t gu_roff = (int64_t) tp_rank * e1_rows_loc, dn_boff = (int64_t) tp_rank * dn_blocks;
+                const int64_t gu_roff = 0, dn_boff = 0;
                 auto &        eb      = exp_bufs[r & 1];
                 if (h2d_thread.joinable() && r >= 2) h2d_thread.join();
                 eb.gu_q.resize((size_t) n_exp_shard * 2u * (size_t) e1_rows_loc * (size_t) e1_half);
@@ -991,7 +981,7 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
     // ------------------------------------------------------------------------
     // 3. Optional DSpark 3-Layer MTP Super-Graph + Markov Head
     // ------------------------------------------------------------------------
-    const bool want_mtp = dsv41_dspark_draft_enabled() &&
+    const bool want_mtp =
                           !resolved_.empty() && resolved_[0].dspark_mtp_3l_super_t5 != nullptr &&
                           idx.find("mtp.0.attn.wq_a.weight") != nullptr;
     if (want_mtp) {
@@ -1350,11 +1340,12 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         if (mtp_ok) {
             for (int r = 0; r < world; ++r) weights_[(size_t) r].mtp_loaded = true;
             build_mtp_exec_plan();
+            const bool t7_ok  = build_mtp_t7_exec_plan();
             const bool bat_ok = build_mtp_batched_exec_plan(), bat8_ok = build_mtp_batched8_exec_plan();
             if (verbose) {
                 const double mtp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_mtp0).count();
-                std::fprintf(stderr, "[dsv41] DSpark 3L MTP + Markov (rank=%d, B4=%d, B8=%d) ready in %.1fs\n",
-                             mtp_aux_.markov_rank, bat_ok ? 1 : 0, bat8_ok ? 1 : 0, mtp_s);
+                std::fprintf(stderr, "[dsv41] DSpark 3L MTP + Markov (rank=%d, T7=%d, B4=%d, B8=%d) ready in %.1fs\n",
+                             mtp_aux_.markov_rank, t7_ok ? 1 : 0, bat_ok ? 1 : 0, bat8_ok ? 1 : 0, mtp_s);
                 std::fflush(stderr);
             }
         }

@@ -330,31 +330,32 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         out.rank_roles[(size_t) rank]["moe_sp4_t2048"] = filename;
                         record_nl_meta(rank, "moe_sp4_t2048", "odd");
                         ++out.mapped_entries;
-                    } else if (parse_rank_suffix(k_val, "moe_prefill_sp4_tp4_r", rank) && rank >= 0 && rank < world) {
-                        out.rank_roles[(size_t) rank]["moe_sp4_tp4_t2048"] = filename;
-                        record_nl_meta(rank, "moe_sp4_tp4_t2048", "odd");
-                        ++out.mapped_entries;
                     } else if (parse_rank_suffix(k_val, "neulink_add_even_r", rank) && rank >= 0 && rank < world) {
                         const std::string role = "neulink_add_even_t2048";
                         out.rank_roles[(size_t) rank][role] = filename;
                         record_nl_meta(rank, role, "even");
                         ++out.mapped_entries;
-                    } else if (parse_rank_suffix(k_val, "neulink_add_odd_r", rank) && rank >= 0 && rank < world) {
-                        const std::string role = "neulink_add_odd_t2048";
-                        out.rank_roles[(size_t) rank][role] = filename;
-                        record_nl_meta(rank, role, "odd");
-                        ++out.mapped_entries;
                     } else if (parse_rank_suffix(k_val, "neulink_add_r", rank) && rank >= 0 && rank < world &&
-                               parse_kv_token(entry_key, "parity", parity_val) &&
-                               (parity_val == "even" || parity_val == "odd")) {
-                        const std::string role = "neulink_add_" + parity_val + "_t2048";
+                               parse_kv_token(entry_key, "parity", parity_val) && parity_val == "even") {
+                        const std::string role = "neulink_add_even_t2048";
                         if (!out.rank_roles[(size_t) rank].count(role)) {
                             out.rank_roles[(size_t) rank][role] = filename;
-                            record_nl_meta(rank, role, parity_val);
+                            record_nl_meta(rank, role, "even");
                             ++out.mapped_entries;
                         }
                     }
-                } else if (rows == 5 || rows == 20 || rows == 40) {
+                } else if (rows == 1024) {
+                    int rank = -1;
+                    if (parse_rank_suffix(k_val, "moe_prefill_sp4_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["moe_sp4_t1024"] = filename;
+                        record_nl_meta(rank, "moe_sp4_t1024", "odd");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "neulink_add_even_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["neulink_add_even_t1024"] = filename;
+                        record_nl_meta(rank, "neulink_add_even_t1024", "even");
+                        ++out.mapped_entries;
+                    }
+                } else if (rows == 5 || rows == 7 || rows == 20 || rows == 40) {
                     const std::string tsfx = "_t" + std::to_string(rows);
                     int rank = -1;
                     if (parse_rank_suffix(k_val, "mtp_layer_fused_r", rank) && rank >= 0 && rank < world) {
@@ -497,7 +498,7 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                                (parity_val == "even" || parity_val == "odd")) {
                         if (rank >= 0 && rank < world) {
                             const std::string role = "neulink_add_" + parity_val + tsfx;
-                            // Explicit neulink_add_even_r*/neulink_add_odd_r* entries (e.g. Wave-9 fast Split-Half AG)
+                            // Explicit neulink_add_even_r*/neulink_add_odd_r* entries
                             // take precedence over legacy neulink_add_r*|parity=* entries regardless of JSON key order.
                             if (!out.rank_roles[(size_t) rank].count(role)) {
                                 out.rank_roles[(size_t) rank][role] = filename;
@@ -577,12 +578,6 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                     } else if (k_val == "dspark_main_proj" || k_val == "dspark_main_proj_c4") {
                         out.shared_roles["dspark_main_proj" + tsfx] = filename;
                         ++out.mapped_entries;
-                    } else if (k_val == "ced_l20_kv_write_opt") {
-                        out.shared_roles["ced_l20_kv_write"] = filename;
-                        ++out.mapped_entries;
-                    } else if (k_val == "sp4_mhc_ffn_prep") {
-                        out.shared_roles["sp4_mhc_ffn_prep" + tsfx] = filename;
-                        ++out.mapped_entries;
                     } else if (k_val == "sp4_emb_bcast4") {
                         out.shared_roles["sp4_emb_bcast4" + tsfx] = filename;
                         ++out.mapped_entries;
@@ -647,19 +642,6 @@ dsv41_weight_precision dsv41_resolve_precision_from_env() {
         if (std::strcmp(e, "nvfp4") == 0 || std::strcmp(e, "NVFP4") == 0) return dsv41_weight_precision::NVFP4;
     }
     return dsv41_weight_precision::NVFP4;
-}
-
-bool dsv41_ngram_draft_enabled() {
-    if (const char * e = std::getenv("GGML_AXERA_NGRAM_DRAFT")) {
-        return std::atoi(e) != 0;
-    }
-    return true;
-}
-
-bool dsv41_dspark_draft_enabled() {
-    const char * e = std::getenv("GGML_AXERA_DSPARK_DRAFT");
-    if (!e || !e[0]) return true;
-    return std::atoi(e) != 0;
 }
 
 int dsv41_adaptive_draft_k(int active_seqs, int user_n_max) {
@@ -780,10 +762,9 @@ const void * dsv41_dspark_draft_c_api() {
 }
 
 int dsv41_kv_pool_capacity(int context_len, int max_bucket, int ratio) {
-    const int eff_ratio  = std::max(1, ratio);
-    const char * exact_env = std::getenv("GGML_AXERA_KV_EXACT_POW2");
-    const bool exact_pow2  = (exact_env == nullptr || exact_env[0] != '0');
-    if (exact_pow2 && context_len >= 65536 && (context_len & (context_len - 1)) == 0) {
+    const int eff_ratio = std::max(1, ratio);
+    // Exact power-of-2 sizing avoids 2x KV pool over-allocation on 64K/128K/256K contexts.
+    if (context_len >= 65536 && (context_len & (context_len - 1)) == 0) {
         return std::max(8, context_len / eff_ratio);
     }
     const int compressed = std::max(1, (std::max(0, context_len) + std::max(0, max_bucket)) / eff_ratio);
