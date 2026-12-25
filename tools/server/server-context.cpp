@@ -5287,7 +5287,7 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, it->data_spec);
 
-                                        // [P1-Fix] Checkpoint covers [0..pos_max]; next token is pos_max + 1 (preserves even alignment for ratio=2 KV).
+                                        // Checkpoint covers [0..pos_max]; next token is pos_max + 1 (preserves even alignment for ratio=2 KV).
                                         pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max + 1));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB, took %.1f ms)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024, (ggml_time_us() - t_restore_us) / 1000.0);
@@ -5413,16 +5413,13 @@ private:
                     // costs 27 ms/token instead of one page, and every longer prompt pays a fixed ~7 s for its last
                     // ~256 tokens. A pure append still reuses the live state at the prompt tip; a rewritten prefix
                     // replays the prompt in one batch. LLAMA_SERVER_CKPT_AXERA=1 restores checkpoints for debugging.
-                    static const bool mid_prompt_ckpt_en = [] {
-                        const char * e = getenv("LLAMA_MID_PROMPT_CHECKPOINT");
-                        return !(e && e[0] && atoi(e) == 0);
-                    }();
-                    static const bool ckpt_axera = [] {
+                    // Aligned mid-prompt SWA checkpoints are enabled by default; LLAMA_SERVER_CKPT_AXERA=1 opts out.
+                    static const bool disable_axera_ckpt = [] {
                         const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
-                        if (e) return atoi(e) != 0;
-                        return !mid_prompt_ckpt_en && (ggml_backend_reg_by_name("AXERA") != nullptr);
+                        return e && atoi(e) != 0;
                     }();
-                    if (ckpt_axera) {
+                    const bool axera_aligned_ckpt = !disable_axera_ckpt && (ggml_backend_reg_by_name("AXERA") != nullptr);
+                    if (disable_axera_ckpt) {
                         do_checkpoint = false;
                     }
 
@@ -5592,8 +5589,8 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        // [P1] When mid-prompt checkpointing is active on SWA models, avoid unaligned pos=1/32/33 splits.
-                        if (do_checkpoint && !mid_prompt_ckpt_en && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // Avoid unaligned mid-prompt user-turn splits on AXERA SWA models.
+                        if (do_checkpoint && !axera_aligned_ckpt && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -5655,16 +5652,14 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // [P1] Allow periodic mid-prompt SWA checkpoints (every checkpoint_min_step tokens,
-                        // ~4.3 MiB partial-only SWA ring state on DSV4.1) so single-turn RAG/THVV prompts
-                        // sharing a long prefix can hit RAM prompt_cache without resetting n_past=0.
-                        const bool aligned_mid_ckpt = (mid_prompt_ckpt_en && n_tokens_start > 0 && (n_tokens_start & 1) == 0);
+                        // Allow periodic even-aligned mid-prompt SWA checkpoints on AXERA models.
+                        const bool aligned_mid_ckpt = (axera_aligned_ckpt && n_tokens_start > 0 && (n_tokens_start & 1) == 0);
                         if (!is_user_start && !near_prompt_end && !aligned_mid_ckpt) {
                             do_checkpoint = false;
                         }
                     }
-                    // [P1-Fix] Guard applies to BOTH single-batch and multi-batch prompts: never checkpoint at odd n_tokens_start (e.g. 1).
-                    if (mid_prompt_ckpt_en && (n_tokens_start <= 0 || (n_tokens_start & 1) != 0)) {
+                    // Never create a checkpoint at an odd token boundary (preserves ratio=2 KV carry alignment).
+                    if (axera_aligned_ckpt && (n_tokens_start <= 0 || (n_tokens_start & 1) != 0)) {
                         do_checkpoint = false;
                     }
 

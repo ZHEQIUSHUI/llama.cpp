@@ -83,8 +83,6 @@ int                    dsv41_bucket_index(int rows);
 int                    dsv41_exact_bucket_index(int rows);
 dsv41_lm_head_fmt      dsv41_resolve_lm_head_fmt_from_env();
 dsv41_weight_precision dsv41_resolve_precision_from_env();
-bool                   dsv41_ngram_draft_enabled();
-bool                   dsv41_dspark_draft_enabled();
 int                    dsv41_adaptive_draft_k(int active_seqs, int user_n_max);
 
 struct dsv41_tribucket_step {

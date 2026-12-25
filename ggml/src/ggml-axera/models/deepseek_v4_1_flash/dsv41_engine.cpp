@@ -266,11 +266,8 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
                 any_bucket = true;
             }
         }
-        t.moe_macro_2048          = find_kernel(r, "moe_t2048");
         t.moe_macro_2048_sp4      = find_kernel(r, "moe_sp4_t2048");
         t.moe_macro_1024_sp4      = find_kernel(r, "moe_sp4_t1024");
-        t.moe_macro_2048_sp4_tp4  = find_kernel(r, "moe_sp4_tp4_t2048");
-        t.sp4_mhc_ffn_prep_512    = find_kernel(r, "sp4_mhc_ffn_prep_t512");
         t.sp4_emb_bcast4_512      = find_kernel(r, "sp4_emb_bcast4_t512");
         t.sp4_emb_bcast4_256      = find_kernel(r, "sp4_emb_bcast4_t256");
         t.sp4_kv_append_swa       = find_kernel(r, "sp4_kv_append_swa_t256");
@@ -288,7 +285,6 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
         }
         t.neulink_add_even_2048   = find_kernel(r, "neulink_add_even_t2048");
         t.neulink_add_even_1024   = find_kernel(r, "neulink_add_even_t1024");
-        t.neulink_add_odd_2048    = find_kernel(r, "neulink_add_odd_t2048");
         t.sp4_c2c_shift           = find_kernel(r, "sp4_c2c_shift_t56");
         t.sp4_c2c_shift_32        = find_kernel(r, "sp4_c2c_shift_t32");
         t.sp4_c2c_ag_320k         = find_kernel(r, "sp4_c2c_ag_320k_t128");
@@ -299,7 +295,6 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
         t.dspark_mtp_3l_super_t20 = find_kernel(r, "mtp_3l_super_t20");
         t.dspark_mtp_3l_super_t40 = find_kernel(r, "mtp_3l_super_t40");
         t.lm_head_fused           = find_kernel(r, "lm_head_fused");
-        t.ced_l20_kv_write        = find_kernel(r, "ced_l20_kv_write");
         t.has_tribucket           = any_bucket;
     }
 
@@ -439,7 +434,6 @@ void dsv41_rank_engine::release() {
         mb.allocated = false;
     }
     macro_2048_bufs_.clear();
-    macro_2048_plans_.clear();
     free_mtp_buf_vec(mtp_bat8_bufs_);
     mtp_bat8_plans_.clear();
     mtp_bat8_logits_host_.clear();
@@ -912,7 +906,10 @@ const mc_kernel_handle * dsv41_rank_engine::resolve_bucket_dspark_main_proj(int 
 const mc_kernel_handle * dsv41_rank_engine::resolve_neulink_add(int rank, int rows, bool is_odd) const {
     if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
     if (rows == 2048) {
-        return is_odd ? resolved_[rank].neulink_add_odd_2048 : resolved_[rank].neulink_add_even_2048;
+        return is_odd ? nullptr : resolved_[rank].neulink_add_even_2048;
+    }
+    if (rows == 1024) {
+        return is_odd ? nullptr : resolved_[rank].neulink_add_even_1024;
     }
     for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
         if (DSV41_BUCKET_ROWS[bi] == rows) {

@@ -624,15 +624,12 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;
             case dsv41_mp_cmd::MACRO_PREFILL_2048: {
-                const bool use_sp4 = eng.sp4_prefill_2048_ready() && ((shm->arg_i1 % 2) == 0);
-                if (use_sp4) {
+                if (!eng.sp4_prefill_2048_ready() || ((shm->arg_i1 & 1) != 0)) {
+                    ok = false;
+                } else {
                     ok = eng.run_macro_prefill_2048_sp4_mp_worker(
                         shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, shm->arg_b1 != 0, barrier_fn,
                         shm->arg_i3 ? shm->arg_i3 : 3);
-                } else {
-                    ok = eng.run_macro_prefill_2048_all_ranks_slot(shm->arg_i0, shm->arg_i1, shm->emb_bf16,
-                                                                   shm->arg_i2, local_comm, local_sched,
-                                                                   shm->arg_b0 != 0, shm->arg_b1 != 0);
                 }
                 break;
             }

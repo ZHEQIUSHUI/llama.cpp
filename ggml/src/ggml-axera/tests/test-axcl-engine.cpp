@@ -230,7 +230,11 @@ void test_p1_neulink_fused_manifest_patching_and_40l_exec() {
     mj << "    \"k=neulink_add_r0|parity=even|T=2048\": {\"filename\": \"nl_even_r0.axmodel\", \"neulink_fused\": true, "
           "\"neulink_parity\": \"even\", \"neulink_sym_slot\": \"attn\", \"patch_table\": \"nl_even_r0.patch_table.txt\"},\n";
     mj << "    \"k=neulink_add_r0|parity=odd|T=2048\": {\"filename\": \"nl_odd_r0.axmodel\", \"neulink_fused\": true, "
-          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"nl_odd_r0.patch_table.txt\"}\n";
+          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"nl_odd_r0.patch_table.txt\"},\n";
+    mj << "    \"k=neulink_add_even_r0|T=1024\": {\"filename\": \"nl_even_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"even\", \"neulink_sym_slot\": \"attn\", \"patch_table\": \"nl_even_r0.patch_table.txt\"},\n";
+    mj << "    \"k=moe_prefill_sp4_r0|prec=nvfp4|T=1024\": {\"filename\": \"moe_fused_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"moe_fused_r0.patch_table.txt\"}\n";
     mj << "  }\n}\n";
 
     dsv41_aot_manifest aot;
@@ -243,7 +247,8 @@ void test_p1_neulink_fused_manifest_patching_and_40l_exec() {
     assert(aot.rank_roles[0].count("neulink_add_even_t128") == 1);
     assert(aot.rank_roles[0].count("neulink_add_odd_t128") == 1);
     assert(aot.rank_roles[0].count("neulink_add_even_t2048") == 1);
-    assert(aot.rank_roles[0].count("neulink_add_odd_t2048") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_even_t1024") == 1);
+    assert(aot.rank_roles[0].count("moe_sp4_t1024") == 1);
 
     // 2. Simulate MP4 worker rank 0 init order: init_runtime_only -> init_mp_shmem -> load_all_kernels.
     dsv41_engine_config cfg = dsv41_engine_config_from_aot_manifest(aot, tmp_dir, 4, /*prefer_axcl=*/false);
@@ -262,7 +267,8 @@ void test_p1_neulink_fused_manifest_patching_and_40l_exec() {
     assert(eng.resolve_neulink_add(0, 128, false) != nullptr);
     assert(eng.resolve_neulink_add(0, 128, true)  != nullptr);
     assert(eng.resolve_neulink_add(0, 2048, false) != nullptr);
-    assert(eng.resolve_neulink_add(0, 2048, true)  != nullptr);
+    assert(eng.resolve_neulink_add(0, 2048, true)  == nullptr);
+    assert(eng.resolve_neulink_add(0, 1024, false) != nullptr);
 
     const mc_kernel_handle * ka = eng.resolve_bucket_attn_batched_carry(0, 8);
     const mc_kernel_handle * km = eng.resolve_bucket_moe(0, 8);

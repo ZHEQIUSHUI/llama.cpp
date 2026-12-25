@@ -46,7 +46,7 @@ struct dsv41_pending_step {
     int                  orig_start_pos = 0;
 };
 
-// [P0] Per-slot EMA acceptance controller for adaptive speculative window K in {3, 5, 7}.
+// Per-slot EMA acceptance controller for adaptive speculative window K in {3, 5, 7}.
 struct dsv41_slot_spec_ctrl {
     float   ema_accept_rate = 0.65f;  // warm start so initial steps evaluate full window
     int32_t last_draft_k    = 0;
@@ -68,7 +68,7 @@ struct dsv41_slot_spec_ctrl {
     }
 };
 
-// [P2a] Zero-alloc fixed 16K direct-mapped 3-gram index per slot (O(1) lookup even at 128K/256K).
+// Zero-alloc fixed 16K direct-mapped 3-gram index per slot (O(1) lookup at 128K/256K).
 struct dsv41_slot_ngram_table {
     static constexpr int kTableSize = 16384;
     static constexpr int kTableMask = kTableSize - 1;
@@ -181,10 +181,6 @@ struct dsv41_flash_model final : model {
     static constexpr int  kSp4PartialMin  = 96;
     static constexpr int  kCedDecTailRows = 8;
 
-    bool enable_ngram      = true;
-    bool enable_fast_ngram = true;
-    bool enable_adaptive_k = true;
-    bool enable_ced        = true;
     bool enable_dspark     = true;
     int  context_len       = 4096;
     bool ready             = false;
@@ -192,16 +188,7 @@ struct dsv41_flash_model final : model {
     explicit dsv41_flash_model(const manifest & m) : man(m) {
         const int       world   = std::max(1, m.mc.world);
         const comm_mode mode    = world == 1 ? comm_mode::NONE : parse_comm_mode(m.mc.comm_mode);
-        const char *    ced_env = std::getenv("GGML_AXERA_DSV41_CED");
-        const bool      ced_on  = !(ced_env && ced_env[0] && std::atoi(ced_env) == 0);
-
-        const char * ak_env = std::getenv("GGML_AXERA_DSV41_ADAPTIVE_K");
-        enable_adaptive_k   = !(ak_env && ak_env[0] && std::atoi(ak_env) == 0);
-        const char * fn_env = std::getenv("GGML_AXERA_DSV41_FAST_NGRAM");
-        enable_fast_ngram   = !(fn_env && fn_env[0] && std::atoi(fn_env) == 0);
-        enable_ced    = ced_on && (m.has("ced_kv_proj") || m.has("ced_l20_kv_write"));
-        enable_dspark = dsv41_dspark_draft_enabled() &&
-                        (m.has("dspark.draft") || m.has("dspark_mtp_attn_t8") || !m.aot_manifest_path.empty());
+        enable_dspark = m.has("dspark.draft") || m.has("dspark_mtp_attn_t8") || !m.aot_manifest_path.empty();
         context_len   = (int) (m.context > 0 ? m.context : 4096);
 
         comm  = std::make_unique<comm_group>(comm_options{ world, mode, kSpinIters, resolve_ar_mode_from_env() });
@@ -245,27 +232,9 @@ struct dsv41_flash_model final : model {
         }
     }
 
-    static int try_ngram_lookup(const int32_t * prompt_tokens, int32_t n_prompt,
-                                int32_t anchor_token, int lim, int32_t * out_drafts) {
-        if (!prompt_tokens || n_prompt < 4 || lim <= 0 || !out_drafts) return 0;
-        const int32_t k0 = prompt_tokens[n_prompt - 2];
-        const int32_t k1 = prompt_tokens[n_prompt - 1];
-        for (int32_t p = n_prompt - 4; p >= 0; --p) {
-            if (prompt_tokens[p] == k0 && prompt_tokens[p + 1] == k1 && prompt_tokens[p + 2] == anchor_token) {
-                const int32_t avail = n_prompt - (p + 3);
-                if (avail >= 4) {
-                    const int take = std::min<int>(lim, (int) avail);
-                    for (int i = 0; i < take; ++i) out_drafts[i] = prompt_tokens[p + 3 + i];
-                    return take;
-                }
-            }
-        }
-        return 0;
-    }
-
     static int cb_dspark_available(void * ud) {
         auto * self = static_cast<dsv41_flash_model *>(ud);
-        if (!self || (!dsv41_dspark_draft_enabled() && !dsv41_ngram_draft_enabled())) return 0;
+        if (!self) return 0;
         return self->enable_dspark ? 1 : 0;
     }
 
@@ -302,23 +271,21 @@ struct dsv41_flash_model final : model {
             const int sl     = std::clamp(seq_ids[i] % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1);
             const int base_k = dsv41_adaptive_draft_k((int) n_seqs, (int) n_max_per_seq[i]);
             if (base_k <= 0 || !out_drafts[i]) continue;
-            if (self->enable_ngram) {
+            {
                 // C=1 N-gram matches up to k=7 (1+7=8 -> T=8 Super-Block), bypassing MTP completely.
                 const int       ngram_lim = (n_seqs == 1) ? std::min(7, (int) n_max_per_seq[i]) : base_k;
                 const int32_t * p_tok     = prompt_tokens ? prompt_tokens[i] : nullptr;
                 const int32_t   p_len     = n_prompts ? n_prompts[i] : 0;
-                const int       take      = self->enable_fast_ngram
-                    ? self->slot_ngram[(size_t) sl].lookup(p_tok, p_len, anchor_tokens[i], ngram_lim, out_drafts[i])
-                    : try_ngram_lookup(p_tok, p_len, anchor_tokens[i], ngram_lim, out_drafts[i]);
+                const int       take      = self->slot_ngram[(size_t) sl].lookup(p_tok, p_len, anchor_tokens[i], ngram_lim, out_drafts[i]);
                 if (take > 0) {
                     out_n_drafts[i] = take;
                     self->slot_spec_ctrl[(size_t) sl].last_draft_k = take;
                     continue;
                 }
             }
-            // [P0] Adaptive MTP window K in {3, 5, 7} from per-slot EMA acceptance rate.
+            // Adaptive MTP window K in {3, 5, 7} from per-slot EMA acceptance rate.
             int lim = base_k;
-            if (self->enable_adaptive_k && n_seqs == 1 && base_k > 3) {
+            if (n_seqs == 1 && base_k > 3) {
                 const float ema = self->slot_spec_ctrl[(size_t) sl].ema_accept_rate;
                 if (ema >= 0.62f) {
                     lim = base_k;                                                // high acceptance: full K=7 (V8) / K=5 (V6)
@@ -332,7 +299,7 @@ struct dsv41_flash_model final : model {
             mtp_pending.push_back({ (int) i, sl, anchor_tokens[i], anchor_pos[i], lim, out_drafts[i] });
         }
 
-        if (mtp_pending.empty() || !dsv41_dspark_draft_enabled() || !self->engine.dspark_mtp_ready()) {
+        if (mtp_pending.empty() || !self->engine.dspark_mtp_ready()) {
             if (!mp_commits.empty() && self->engine.dspark_mtp_ready()) {
                 self->engine.commit_and_propose_dspark_mp(mp_commits, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
             }
@@ -431,7 +398,6 @@ struct dsv41_flash_model final : model {
 
         const int max_slots = std::clamp((int) std::max<uint32_t>(1u, axera_n_seq_max()), 1, DSV41_MAX_SLOTS);
         cfg.double_buf      = (max_slots >= 2);
-        enable_ngram        = dsv41_ngram_draft_enabled();
 
         const char * ckpt = std::getenv("GGML_AXERA_DSV41_CHECKPOINT");
         if (!ckpt || !ckpt[0]) ckpt = std::getenv("GGML_AXERA_CHECKPOINT_DIR");
@@ -468,7 +434,7 @@ struct dsv41_flash_model final : model {
         GGML_LOG_INFO("axera dsv41: world=%d backend=axcl-mp4 kernels/rank=%d ctx=%d max_slots=%d lm_mxfp8=%d dspark_mtp=%d ced=%d ngram=%d\n",
                       comm->world(), engine.loaded_kernel_count(0), context_len, max_slots,
                       (int) engine.using_mxfp8_lm_head(0), (int) engine.dspark_mtp_ready(),
-                      (int) enable_ced, (int) enable_ngram);
+                      (int) engine.ced_macro_prefill_2048_ready(), 1);
     }
 
     // -------------------------------------------------------------------------
@@ -688,13 +654,7 @@ struct dsv41_flash_model final : model {
             }
         }
 
-        const bool skip_topk_d2h = []() {
-            static const bool en = []() {
-                const char * v = std::getenv("GGML_AXERA_DSV41_FAST_GREEDY_LOGITS");
-                return !v || std::atoi(v) != 0;
-            }();
-            return en;
-        }() && argmax_wanted() && (axera_n_seq_max() <= 1 || argmax_batch_all_greedy());
+        const bool skip_topk_d2h = argmax_wanted() && (axera_n_seq_max() <= 1 || argmax_batch_all_greedy());
         std::vector<vocab_shard_top1> mega_top1;
         if (!engine.run_batched_mega_mp(DSV41_SHARED_BANK, staged_emb ? step_emb_scratch.data() : nullptr,
                                         bucket_rows, b_items, bucket_idx, context_len,
@@ -747,7 +707,7 @@ struct dsv41_flash_model final : model {
                                int emb_offset = 0, int * out_dec_tail_rows = nullptr) {
         if (out_dec_tail_rows) *out_dec_tail_rows = 0;
         if (!engine.macro_prefill_2048_ready()) return 0;
-        const bool use_ced_macro = enable_ced && engine.ced_macro_prefill_2048_ready();
+        const bool use_ced_macro = engine.ced_macro_prefill_2048_ready();
         const bool allow_partial = engine.mp_active() || engine.sp4_prefill_2048_ready();
         const bool dec_tail_on   = use_ced_macro && need_logits && allow_partial && engine.mp_active();
         const int  tail_mod      = n_tok % 2048;
@@ -805,11 +765,7 @@ struct dsv41_flash_model final : model {
                 ? acquire_pipe_chunk(pipe_ci)
                 : (host_emb_scratch.data() + (size_t) (emb_offset + consumed) * DSV41_HIDDEN);
             if (!emb_ptr) return -1;
-            static const bool sp4_t1024_en = []() {
-                const char * v = std::getenv("GGML_AXERA_DSV41_SP4_T1024");
-                return !v || std::atoi(v) != 0;
-            }();
-            const int t1024_bit = (sp4_t1024_en && rem <= 1024) ? (1 << 28) : 0;
+            const int t1024_bit = (rem <= 1024) ? (1 << 28) : 0;
             const int sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | ((rem & 0xFFF) << 8) | ((kCedDecTailRows & 0xFF) << 20) | t1024_bit;
             if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
                                                               context_len, *comm, *sched, in_graph_comm,

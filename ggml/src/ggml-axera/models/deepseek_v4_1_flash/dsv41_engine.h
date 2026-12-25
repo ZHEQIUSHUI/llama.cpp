@@ -79,7 +79,7 @@ struct dsv41_rank_buffers {
     mc_buffer                      valid_mask;
     mc_buffer                      dspark_taps;   // [3, rows, 4, hidden] bf16 (L37..L39 taps)
     mc_buffer                      dspark_seed;   // [rows, hidden] bf16 (out_main_x)
-    mc_buffer                      dspark_mtp_kv; // [3, rows, 512] bf16 (out_mtp_kv, Wave-7 #3 NPU sink)
+    mc_buffer                      dspark_mtp_kv; // [3, rows, 512] bf16 (NPU-normalized MTP KV sink)
     int                            last_dspark_rows = 0;
     mc_buffer                      lm_max_val;    // [rows, 4] fp32
     mc_buffer                      lm_argmax;     // [rows, 4] i32
@@ -455,11 +455,8 @@ class dsv41_rank_engine {
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           attn_batched_carry_full{};
         std::array<std::array<const mc_kernel_handle *, 7>, DSV41_NUM_BUCKETS>            sb_bucket{};
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           moe_bucket{};
-        const mc_kernel_handle *                                                          moe_macro_2048 = nullptr;
         const mc_kernel_handle *                                                          moe_macro_2048_sp4 = nullptr;
         const mc_kernel_handle *                                                          moe_macro_1024_sp4 = nullptr;
-        const mc_kernel_handle *                                                          moe_macro_2048_sp4_tp4 = nullptr;
-        const mc_kernel_handle *                                                          sp4_mhc_ffn_prep_512 = nullptr;
         const mc_kernel_handle *                                                          sp4_emb_bcast4_512 = nullptr;
         const mc_kernel_handle *                                                          sp4_emb_bcast4_256 = nullptr;
         const mc_kernel_handle *                                                          sp4_kv_append_swa = nullptr;
@@ -473,7 +470,6 @@ class dsv41_rank_engine {
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           neulink_add_odd_bucket{};
         const mc_kernel_handle *                                                          neulink_add_even_2048    = nullptr;
         const mc_kernel_handle *                                                          neulink_add_even_1024    = nullptr;
-        const mc_kernel_handle *                                                          neulink_add_odd_2048     = nullptr;
         const mc_kernel_handle *                                                          sp4_c2c_shift            = nullptr;
         const mc_kernel_handle *                                                          sp4_c2c_shift_32         = nullptr;
         const mc_kernel_handle *                                                          sp4_c2c_ag_320k          = nullptr;
@@ -484,7 +480,6 @@ class dsv41_rank_engine {
         const mc_kernel_handle *                                                          dspark_mtp_3l_super_t20  = nullptr;
         const mc_kernel_handle *                                                          dspark_mtp_3l_super_t40  = nullptr;
         const mc_kernel_handle *                                                          lm_head_fused            = nullptr;
-        const mc_kernel_handle *                                                          ced_l20_kv_write         = nullptr;
         bool                                                                              has_tribucket            = false;
     };
 
@@ -519,8 +514,8 @@ class dsv41_rank_engine {
         void *    pinned_input       = nullptr;
         size_t    pinned_input_bytes = 0;
         mc_buffer logits_out;
-        mc_buffer top256_val;        // [rows, 256] bf16 on-chip Top-256 values (Wave-8 P2)
-        mc_buffer top256_idx;        // [rows, 256] i32  on-chip Top-256 global IDs (Wave-8 P2)
+        mc_buffer top256_val;        // [rows, 256] bf16 on-chip Top-256 values
+        mc_buffer top256_idx;        // [rows, 256] i32  on-chip Top-256 global IDs
         bool      uses_top256 = false;
     };
     struct dsv41_mtp_exec_plan {
@@ -576,7 +571,7 @@ class dsv41_rank_engine {
     std::array<std::array<std::vector<uint16_t>, DSV41_DSPARK_MTP_STAGES>, DSV41_MAX_SLOTS> mtp_win_kv_host_;
     std::array<std::array<std::vector<uint8_t>,  DSV41_DSPARK_MTP_STAGES>, DSV41_MAX_SLOTS> mtp_win_val_host_;
     std::array<std::array<int32_t, DSV41_DSPARK_WIN_SIZE>, DSV41_MAX_SLOTS>                 mtp_win_pos_host_{};
-    // Per-worker staged NPU-normalized MTP KV rows [slot][stage][row][512] bf16 (Wave-7 #3: 192 KB, 0 SHM/barrier).
+    // Per-worker staged NPU-normalized MTP KV rows [slot][stage][row][512] bf16 (192 KB, zero SHM/barrier).
     std::array<std::array<std::array<std::array<uint16_t, 512>, DSV41_DSPARK_MTP_ROWS>, DSV41_DSPARK_MTP_STAGES>, DSV41_MAX_SLOTS>
                                                                        staged_mtp_kv_{};
     std::vector<uint16_t>                                              mtp_commit_bf16_;
@@ -615,30 +610,10 @@ class dsv41_rank_engine {
         size_t    meta_slot_bytes = 0;
         std::array<std::array<dsv41_rank_buffers::ratio_meta_bufs, 3>, 8> meta_chunks{};
     };
-    struct macro_2048_layer_exec {
-        std::array<dsv41_kernel_call, 8> attn_chunks{};
-        dsv41_kernel_call                neulink_attn_ar{};
-        void *                           attn_ar_send  = nullptr;
-        void *                           attn_ar_recv  = nullptr;
-        size_t                           attn_ar_count = 0;
-        dsv41_kernel_call                moe{};
-        dsv41_kernel_call                neulink_moe_ar{};
-        void *                           ar_send       = nullptr;
-        void *                           ar_recv       = nullptr;
-        size_t                           ar_count      = 0;
-    };
-    struct macro_2048_rank_plan {
-        bool                                            ready     = false;
-        bool                                            ced_ready = false;
-        std::array<macro_2048_layer_exec, DSV41_LAYERS> layers{};
-        std::array<dsv41_kernel_call, 8>                ced_l20_chunks{};
-    };
     bool                                 ensure_macro_2048_resources();
-    bool                                 build_macro_2048_exec_plan();
     std::vector<macro_2048_rank_buffers> macro_2048_bufs_;
-    std::vector<macro_2048_rank_plan>    macro_2048_plans_;
 
-    // Wave-8/9 SP4 (2x256 tokens/chip) Replicated 64-Head Prefill resources & static plan
+    // SP4 (2x256 / 1x256 tokens/chip) Replicated 64-Head Prefill resources & static plan
     struct sp4_2048_rank_buffers {
         bool      allocated = false;
         mc_buffer swa_scratch;
@@ -654,10 +629,8 @@ class dsv41_rank_engine {
         mc_buffer init_mhc_comb;
     };
     struct sp4_2048_layer_exec {
-        bool              fused_ffn = false;
         dsv41_kernel_call kv_append[2]{};
         dsv41_kernel_call attn_rep[2]{};
-        dsv41_kernel_call ffn_prep{};
         dsv41_kernel_call mid_x_ag{};
         dsv41_kernel_call moe_sp4{};
     };
@@ -700,7 +673,6 @@ class dsv41_rank_engine {
     bool                                 macro_attn_tp4_ = false;
     std::array<bool, DSV41_NUM_BUCKETS>  bucket_attn_tp4_{};
     bool                                 mtp_attn_tp4_       = false;
-    bool                                 moe_tp4_primary_    = false;
     int                                  sp4_last_valid_mask_= 2048;
     struct ced_dec_tail_state {
         int                   n_rows = 0;

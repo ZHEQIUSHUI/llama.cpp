@@ -116,14 +116,7 @@ inline void dsv41_dot4_f32(const float * x0, const float * x1, const float * x2,
 
 }  // namespace
 
-// Unified 3L MTP Super-Graph builder for max_seqs in {1 (T=5), 4 (T=20), 8 (T=40)}.
-static bool dsv41_mtp_1pass_t7_enabled() {
-    static const bool on = []() {
-        const char * v = std::getenv("GGML_AXERA_DSV41_MTP_1PASS_T7");
-        return v && std::atoi(v) != 0;
-    }();
-    return on;
-}
+// Unified 3L MTP Super-Graph builder for max_seqs in {1 (T=5/7), 4 (T=20), 8 (T=40)}.
 
 bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                                   max_seqs,
                                                     std::vector<dsv41_mtp_rank_buffers> & bufs_vec,
@@ -404,15 +397,7 @@ bool dsv41_rank_engine::dspark_proj_has_rope(int rank) const {
     return false;
 }
 
-static float dsv41_mtp_conf_exit_thresh() {
-    static const float thresh = []() -> float {
-        const char * e = std::getenv("GGML_AXERA_DSV41_MTP_CONF_EXIT");
-        if (!e || !e[0]) return 0.32f;
-        const float v = std::strtof(e, nullptr);
-        return (v > 0.0f && v < 1.0f) ? v : 0.0f;
-    }();
-    return thresh;
-}
+static constexpr float kMtpConfExitThresh = 0.32f;
 
 static vocab_shard_top1 dsv41_markov_shard_argmax_from_top256(const uint16_t * vals_bf16,
                                                               const int32_t *  gids_i32,
@@ -453,7 +438,7 @@ static vocab_shard_top1 dsv41_markov_shard_argmax_from_top256(const uint16_t * v
     return res;
 }
 
-// Wave-7 #3: Direct BF16 scatter + 32-dim RoPE from NPU-normalized out_mtp_kv [3, stride_rows, 512]
+// Direct BF16 scatter + 32-dim RoPE from NPU-normalized out_mtp_kv [3, stride_rows, 512]
 // (0 CPU GEMM, 0 RMSNorm, 0 SHM, 0 cross-rank barrier).
 static void scatter_mtp_window_kv_bf16(int                                          nr,
                                        int                                          apos,
@@ -813,8 +798,8 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
     float   local_lb[DSV41_MAX_SLOTS][4]{};
     float (*lb_ptr)[4]  = shm_lb_row ? reinterpret_cast<float (*)[4]>(shm_lb_row) : local_lb;
     int32_t drafts_buf[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS]{};
-    // [Win #2] Native 1-Pass T=7 MTP Super-Graph when enabled and K > 5 (cuts 2-pass 5+2 from ~11ms -> ~4.5ms).
-    if (dsv41_mtp_1pass_t7_enabled() && n_max > DSV41_DSPARK_BLOCK_SIZE && dspark_mtp_t7_ready()) {
+    // Native 1-Pass T=7 MTP Super-Graph when K > 5 (default optimal path).
+    if (n_max > DSV41_DSPARK_BLOCK_SIZE && dspark_mtp_t7_ready()) {
         const int t7_lim = std::min(n_max, 7);
         int32_t   n_out  = 0;
         bool      early  = false;
@@ -843,7 +828,7 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
     if (shard_rank(0) == 0 && n_out > 0) {
         std::memcpy(out_drafts, drafts_buf[0], (size_t) n_out * sizeof(int32_t));
     }
-    // [Win #1a] Skip Pass 2 whenever Pass 1 triggered low-confidence tail (including di==3 or di==4).
+    // Skip Pass 2 whenever Pass 1 triggered low-confidence early-exit (including di==3 or di==4).
     if (n_max > DSV41_DSPARK_BLOCK_SIZE && n_out == pass1_lim && !early_p1) {
         // 2-pass 3L MTP (K=7 -> T=8): entered only when Pass 1 stayed high-confidence across all 5 steps.
         if (shard_rank(0) == 0) shm_best_row[0].id = drafts_buf[0][pass1_lim - 1];
@@ -990,7 +975,7 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
     rt_.sync(0);
     const size_t n_active_rows = (size_t) n_batch * (size_t) rps;
     if (mb.uses_top256) {
-        // Wave-8 P2: D2H only 256 candidates/row (7.7 KB at T=5 vs 323 KB -> 42x reduction!)
+        // On-chip Top-256 D2H reduces candidate transfer per row (7.7 KB at T=5 vs 323 KB).
         const size_t n_c = n_active_rows * 256u;
         mtp_top256_val_host_.resize(n_c);
         mtp_top256_idx_host_.resize(n_c);
@@ -1012,7 +997,7 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
     const int     topk_rank = std::max(32, (1024 + sh_w - 1) / std::max(1, sh_w));
 
     const float conf_exit = (n_batch == 1 && mb.uses_top256 && shm_lb != nullptr)
-        ? dsv41_mtp_conf_exit_thresh() : 0.0f;
+        ? kMtpConfExitThresh : 0.0f;
     int max_bsz = 0;
     std::array<int32_t, DSV41_MAX_SLOTS> prev_t{};
     std::array<int, DSV41_MAX_SLOTS>     emitted{};
@@ -1047,7 +1032,7 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
             if (gr == 0) out_drafts[bi][di] = best.id;
             prev_t[(size_t) bi] = std::clamp(best.id, 0, std::max(0, mtp_aux_.vocab_size - 1));
             emitted[(size_t) bi] = di + 1;
-            // [Win #1a / P2b] Verify-bucket-aligned Confidence Early-Exit:
+            // Verify-bucket-aligned confidence early-exit:
             //   - di==2 (3 tokens -> T=4): stop immediately on low conf to drop into T=4 & skip Pass 2.
             //   - di==3 (4 tokens -> still T=6!): keep free 5th slot; mark low_conf_tail and emit token 5.
             //   - di==4 (5 tokens -> T=6): if low_conf_tail or p1 < conf_exit, stop at 5 (T=6) & skip Pass 2.
