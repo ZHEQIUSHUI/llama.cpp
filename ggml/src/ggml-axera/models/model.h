@@ -105,6 +105,7 @@ std::shared_ptr<model> make_minicpm_ocr_vit_full(const manifest & m);  // MiniCP
 std::shared_ptr<model> make_minicpmv4_7_vit_full(const manifest & m);  // MiniCPM-V 4.7 SigLIP + window merger (role vit)
 bool minicpm_ocr_vit_graph(const ggml_cgraph * g);
 std::shared_ptr<model> make_qwen3_asr(const manifest & m);  // the Qwen3-ASR audio encoder (roles audio.*)
+std::shared_ptr<model> make_fun_asr_nano(const manifest & m);  // Fun-ASR-Nano-2512 audio encoder + adaptor (role audio.enc)
 // the Qwen3-TTS generation graphs: code predictor frames, codec decoder, speaker encoder (roles cp.*, gen.*)
 std::shared_ptr<model> make_qwen3_tts(const manifest & m);
 // the phase-banked dense TTS language models (voxcpm2_base, cosyvoice3_llm): one 256-row prefill and one decode
@@ -113,5 +114,6 @@ std::shared_ptr<model> make_phase_dense(const manifest & m);
 // a graph is the Qwen3-ASR audio encoder's: it reads the conv front-end's output projection and the layers (the
 // Qwen3-TTS speaker encoder has a conv_out too)
 bool qwen3_asr_graph(const ggml_cgraph * g);
+bool fun_asr_nano_graph(const ggml_cgraph * g);
 
 }  // namespace axera

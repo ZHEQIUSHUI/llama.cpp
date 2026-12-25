@@ -57,6 +57,7 @@ ggml_add_backend_library(ggml-axera
                          models/qwen3/qwen3.cpp
                          models/llama_dense/llama_dense.cpp
                          models/qwen3_asr/qwen3_asr.cpp
+                         models/fun_asr_nano/fun_asr_nano.cpp
                          models/qwen3_tts/qwen3_tts.cpp
                          models/qwen3_tts/codec.cpp
                          models/phase_dense/phase_dense.cpp

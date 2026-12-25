@@ -1225,6 +1225,10 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const 
             {
                 builder = std::make_unique<clip_graph_qwen3a>(ctx, img);
             } break;
+        case PROJECTOR_TYPE_FUN_ASR_NANO:
+            {
+                builder = std::make_unique<clip_graph_fun_asr_nano>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_MIMO_AUDIO:
             {
                 builder = std::make_unique<clip_graph_mimo_audio>(ctx, img);
@@ -2078,6 +2082,28 @@ struct clip_model_loader {
                         hparams.audio_window_len   = 400;
                         hparams.audio_hop_len      = 160;
                     } break;
+                case PROJECTOR_TYPE_FUN_ASR_NANO:
+                    {
+                        get_u32("clip.audio.fun_asr_nano.input_size",       hparams.fun_asr_input_size, false);
+                        get_u32("clip.audio.fun_asr_nano.num_blocks",       hparams.fun_asr_num_blocks, false);
+                        get_u32("clip.audio.fun_asr_nano.tp_blocks",        hparams.fun_asr_tp_blocks, false);
+                        get_u32("clip.audio.fun_asr_nano.fsmn_kernel_size", hparams.fun_asr_fsmn_kernel_size, false);
+                        get_u32("clip.audio.fun_asr_nano.lfr_m",            hparams.fun_asr_lfr_m, false);
+                        get_u32("clip.audio.fun_asr_nano.lfr_n",            hparams.fun_asr_lfr_n, false);
+                        get_u32("clip.audio.fun_asr_nano.adaptor_layers",   hparams.fun_asr_adp_layers, false);
+                        get_u32("clip.audio.fun_asr_nano.adaptor_heads",    hparams.fun_asr_adp_heads, false);
+                        get_u32("clip.audio.fun_asr_nano.adaptor_ffn_dim",  hparams.fun_asr_adp_ffn_dim, false);
+                        get_bool("clip.audio.fun_asr_nano.use_low_frame_rate", hparams.fun_asr_use_low_frame_rate, false);
+                        hparams.ffn_op = FFN_GELU_ERF; // unused; custom ReLU graph
+                        log_ffn_op = "relu";
+
+                        hparams.audio_chunk_len   = 15; // 15s (~250 LFR frames, well inside P=512 NPU kernel)
+                        hparams.audio_sample_rate = 16000;
+                        hparams.audio_n_fft       = 512;
+                        hparams.audio_window_len  = 400;
+                        hparams.audio_hop_len     = 160;
+                        hparams.warmup_audio_size = 64;
+                    } break;
                 case PROJECTOR_TYPE_VOXTRAL_RT:
                     {
                         get_u32(KEY_A_PROJ_STACK_FACTOR, hparams.proj_stack_factor);
@@ -2558,7 +2584,8 @@ struct clip_model_loader {
             model.proj_type != PROJECTOR_TYPE_GEMMA3NV &&
             model.proj_type != PROJECTOR_TYPE_QWEN3TTS_SPKENC &&
             model.proj_type != PROJECTOR_TYPE_POCKETTTS_GEN &&
-            model.proj_type != PROJECTOR_TYPE_MUSE_SPARK_AUDIO);
+            model.proj_type != PROJECTOR_TYPE_MUSE_SPARK_AUDIO &&
+            model.proj_type != PROJECTOR_TYPE_FUN_ASR_NANO);
 
         // layers
         const int n_layers_to_load = has_standard_layers ? hparams.n_layer : 0;
@@ -3233,6 +3260,60 @@ struct clip_model_loader {
                     model.mm_1_b = get_tensor(string_format(TN_MM_AUDIO_MLP, 1, "bias"));
                     model.mm_2_w = get_tensor(string_format(TN_MM_AUDIO_MLP, 2, "weight"));
                     model.mm_2_b = get_tensor(string_format(TN_MM_AUDIO_MLP, 2, "bias"));
+                } break;
+            case PROJECTOR_TYPE_FUN_ASR_NANO:
+                {
+                    auto & f = model.fun_asr_nano;
+                    auto load_sanm = [&](clip_model::fun_asr_sanm_block & b, const std::string & pfx) {
+                        b.ln1_w      = get_tensor(pfx + ".ln1.weight");
+                        b.ln1_b      = get_tensor(pfx + ".ln1.bias");
+                        b.ln2_w      = get_tensor(pfx + ".ln2.weight");
+                        b.ln2_b      = get_tensor(pfx + ".ln2.bias");
+                        b.qkv_w      = get_tensor(pfx + ".attn_qkv.weight");
+                        b.qkv_b      = get_tensor(pfx + ".attn_qkv.bias");
+                        b.fsmn_w     = get_tensor(pfx + ".fsmn.weight");
+                        b.out_w      = get_tensor(pfx + ".attn_out.weight");
+                        b.out_b      = get_tensor(pfx + ".attn_out.bias");
+                        b.ffn_up_w   = get_tensor(pfx + ".ffn_up.weight");
+                        b.ffn_up_b   = get_tensor(pfx + ".ffn_up.bias");
+                        b.ffn_down_w = get_tensor(pfx + ".ffn_down.weight");
+                        b.ffn_down_b = get_tensor(pfx + ".ffn_down.bias");
+                    };
+                    load_sanm(f.enc0, "a.enc0");
+                    const int n_stack = (hparams.fun_asr_num_blocks - 1) + hparams.fun_asr_tp_blocks;
+                    f.layers.resize(n_stack);
+                    for (int il = 0; il < n_stack; ++il) {
+                        load_sanm(f.layers[il], "a.blk." + std::to_string(il));
+                    }
+                    f.after_ln_w = get_tensor("a.after_ln.weight");
+                    f.after_ln_b = get_tensor("a.after_ln.bias");
+                    f.tp_ln_w    = get_tensor("a.tp_ln.weight");
+                    f.tp_ln_b    = get_tensor("a.tp_ln.bias");
+                    model.mm_1_w = get_tensor("mm.a.mlp.1.weight");
+                    model.mm_1_b = get_tensor("mm.a.mlp.1.bias");
+                    model.mm_2_w = get_tensor("mm.a.mlp.2.weight");
+                    model.mm_2_b = get_tensor("mm.a.mlp.2.bias");
+                    f.adp_blocks.resize(hparams.fun_asr_adp_layers);
+                    for (int il = 0; il < hparams.fun_asr_adp_layers; ++il) {
+                        auto & b = f.adp_blocks[il];
+                        const std::string pfx = "mm.a.blk." + std::to_string(il);
+                        b.ln1_w      = get_tensor(pfx + ".ln1.weight");
+                        b.ln1_b      = get_tensor(pfx + ".ln1.bias");
+                        b.ln2_w      = get_tensor(pfx + ".ln2.weight");
+                        b.ln2_b      = get_tensor(pfx + ".ln2.bias");
+                        b.q_w        = get_tensor(pfx + ".attn_q.weight");
+                        b.q_b        = get_tensor(pfx + ".attn_q.bias");
+                        b.k_w        = get_tensor(pfx + ".attn_k.weight");
+                        b.k_b        = get_tensor(pfx + ".attn_k.bias");
+                        b.v_w        = get_tensor(pfx + ".attn_v.weight");
+                        b.v_b        = get_tensor(pfx + ".attn_v.bias");
+                        b.out_w      = get_tensor(pfx + ".attn_out.weight");
+                        b.out_b      = get_tensor(pfx + ".attn_out.bias");
+                        b.ffn_up_w   = get_tensor(pfx + ".ffn_up.weight");
+                        b.ffn_up_b   = get_tensor(pfx + ".ffn_up.bias");
+                        b.ffn_down_w = get_tensor(pfx + ".ffn_down.weight");
+                        b.ffn_down_b = get_tensor(pfx + ".ffn_down.bias");
+                    }
                 } break;
             case PROJECTOR_TYPE_MIMO_AUDIO:
                 {
@@ -4111,8 +4192,13 @@ struct clip_model_loader {
             if (hparams.n_mel_bins <= 0 || (fft_based && hparams.n_mel_bins > 256)) {
                 throw std::runtime_error(string_format("%s: invalid n_mel_bins (%d), must be in [1, 256]\n", __func__, hparams.n_mel_bins));
             }
-            img.set_size({hparams.warmup_audio_size, hparams.n_mel_bins}, false, false);
-            LOG_INF("%s: warmup with audio size = %d\n", __func__, hparams.warmup_audio_size);
+            if (ctx_clip.model.proj_type == PROJECTOR_TYPE_FUN_ASR_NANO) {
+                img.set_size({hparams.fun_asr_input_size, hparams.warmup_audio_size}, false, false);
+                LOG_INF("%s: warmup with fun_asr_nano size = %d x %d\n", __func__, hparams.fun_asr_input_size, hparams.warmup_audio_size);
+            } else {
+                img.set_size({hparams.warmup_audio_size, hparams.n_mel_bins}, false, false);
+                LOG_INF("%s: warmup with audio size = %d\n", __func__, hparams.warmup_audio_size);
+            }
         }
         batch.entries.push_back(img);
         return batch;
@@ -4762,6 +4848,10 @@ int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_QWEN3A:
             {
                 n_patches = img->qwen3a_tokens();
+            } break;
+        case PROJECTOR_TYPE_FUN_ASR_NANO:
+            {
+                n_patches = img->fun_asr_nano_tokens(ctx->model.hparams.fun_asr_use_low_frame_rate);
             } break;
         case PROJECTOR_TYPE_GLMA:
             {
@@ -6022,6 +6112,7 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         case PROJECTOR_TYPE_NEMOTRON_OMNI:
         case PROJECTOR_TYPE_QWEN2A:
         case PROJECTOR_TYPE_QWEN3A:
+        case PROJECTOR_TYPE_FUN_ASR_NANO:
         case PROJECTOR_TYPE_GLMA:
         case PROJECTOR_TYPE_ULTRAVOX:
         case PROJECTOR_TYPE_LFM2:
@@ -6795,6 +6886,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_QWEN2A:
             return ctx->model.mm_fc_w->ne[1];
         case PROJECTOR_TYPE_QWEN3A:
+        case PROJECTOR_TYPE_FUN_ASR_NANO:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_GLMA:
         case PROJECTOR_TYPE_LFM2:

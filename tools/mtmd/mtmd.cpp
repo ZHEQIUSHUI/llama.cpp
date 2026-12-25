@@ -1245,6 +1245,10 @@ struct mtmd_context {
                     aud_end = "<|audio_end|>";
                     audio_preproc = std::make_unique<mtmd_audio_preprocessor_qwen3a>(ctx_a);
                 } break;
+            case PROJECTOR_TYPE_FUN_ASR_NANO:
+                {
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_fun_asr_nano>(ctx_a);
+                } break;
             case PROJECTOR_TYPE_VOXTRAL:
                 {
                     // [BEGIN_AUDIO] ... (embeddings) ...

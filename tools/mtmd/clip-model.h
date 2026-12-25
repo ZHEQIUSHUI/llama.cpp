@@ -173,6 +173,18 @@ struct clip_hparams {
     static constexpr int32_t pockettts_max_spk_seconds = 30;
     int32_t seanet_n_stage    = 0;
     std::vector<int32_t> seanet_ratios; // encoder order (reversed compared to the config)
+
+    // fun_asr_nano (SenseVoiceEncoderSmall + Transformer Adaptor)
+    int32_t fun_asr_input_size       = 560;
+    int32_t fun_asr_num_blocks       = 50;
+    int32_t fun_asr_tp_blocks        = 20;
+    int32_t fun_asr_fsmn_kernel_size = 11;
+    int32_t fun_asr_lfr_m            = 7;
+    int32_t fun_asr_lfr_n            = 6;
+    int32_t fun_asr_adp_layers       = 2;
+    int32_t fun_asr_adp_heads        = 8;
+    int32_t fun_asr_adp_ffn_dim      = 256;
+    bool    fun_asr_use_low_frame_rate = true;
     int32_t mimi_downsample   = 0;      // encoder frame rate / model frame rate
     int32_t mimi_tfm_context  = 0;      // attention window of the mimi transformers, in frames
     int32_t flow_n_step       = 1;      // lsd_decode steps
@@ -843,6 +855,50 @@ struct clip_model {
     ggml_tensor * conv2d_2_b = nullptr;
     ggml_tensor * conv2d_3_w = nullptr;
     ggml_tensor * conv2d_3_b = nullptr;
+
+    // fun_asr_nano
+    struct fun_asr_sanm_block {
+        ggml_tensor * ln1_w      = nullptr;
+        ggml_tensor * ln1_b      = nullptr;
+        ggml_tensor * ln2_w      = nullptr;
+        ggml_tensor * ln2_b      = nullptr;
+        ggml_tensor * qkv_w      = nullptr;
+        ggml_tensor * qkv_b      = nullptr;
+        ggml_tensor * fsmn_w     = nullptr; // [512, 11] tap-major
+        ggml_tensor * out_w      = nullptr;
+        ggml_tensor * out_b      = nullptr;
+        ggml_tensor * ffn_up_w   = nullptr;
+        ggml_tensor * ffn_up_b   = nullptr;
+        ggml_tensor * ffn_down_w = nullptr;
+        ggml_tensor * ffn_down_b = nullptr;
+    };
+    struct fun_asr_adp_block {
+        ggml_tensor * ln1_w      = nullptr;
+        ggml_tensor * ln1_b      = nullptr;
+        ggml_tensor * ln2_w      = nullptr;
+        ggml_tensor * ln2_b      = nullptr;
+        ggml_tensor * q_w        = nullptr;
+        ggml_tensor * q_b        = nullptr;
+        ggml_tensor * k_w        = nullptr;
+        ggml_tensor * k_b        = nullptr;
+        ggml_tensor * v_w        = nullptr;
+        ggml_tensor * v_b        = nullptr;
+        ggml_tensor * out_w      = nullptr;
+        ggml_tensor * out_b      = nullptr;
+        ggml_tensor * ffn_up_w   = nullptr;
+        ggml_tensor * ffn_up_b   = nullptr;
+        ggml_tensor * ffn_down_w = nullptr;
+        ggml_tensor * ffn_down_b = nullptr;
+    };
+    struct clip_fun_asr_nano {
+        fun_asr_sanm_block              enc0;
+        std::vector<fun_asr_sanm_block> layers;     // 49 encoders + 20 tp_encoders = 69
+        ggml_tensor *                   after_ln_w = nullptr;
+        ggml_tensor *                   after_ln_b = nullptr;
+        ggml_tensor *                   tp_ln_w    = nullptr;
+        ggml_tensor *                   tp_ln_b    = nullptr;
+        std::vector<fun_asr_adp_block>  adp_blocks; // 2 adaptor transformer blocks
+    } fun_asr_nano;
 
     // qwen3tts speaker encoder (ECAPA-TDNN)
     // reused tensors: stem conv is conv1d_1_w/b, feature aggregation is conv_out_w/b, output proj is mm_fc_w/b
