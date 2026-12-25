@@ -131,6 +131,16 @@ struct mtmd_audio_preprocessor_qwen3a : mtmd_audio_preprocessor {
     mtmd_audio_cache cache;
 };
 
+struct mtmd_audio_preprocessor_fun_asr_nano : mtmd_audio_preprocessor {
+    mtmd_audio_preprocessor_fun_asr_nano(const clip_ctx * ctx) : mtmd_audio_preprocessor(ctx) {}
+    void initialize() override;
+    bool preprocess(const float * samples, size_t n_samples, std::vector<mtmd_audio_mel> & output) const override;
+
+  private:
+    std::vector<float> window;
+    std::vector<float> mel_fb; // [n_mel * n_fft_bins]
+};
+
 struct mtmd_audio_preprocessor_dots3note : mtmd_audio_preprocessor {
     mtmd_audio_preprocessor_dots3note(const clip_ctx * ctx) : mtmd_audio_preprocessor(ctx) {}
     void initialize() override;

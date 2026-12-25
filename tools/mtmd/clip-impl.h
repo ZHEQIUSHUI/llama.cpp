@@ -558,6 +558,7 @@ enum projector_type {
     PROJECTOR_TYPE_MUSE_GLIMMER,
     PROJECTOR_TYPE_COHERE2V,
     PROJECTOR_TYPE_MUSE_SPARK_AUDIO,
+    PROJECTOR_TYPE_FUN_ASR_NANO,
     PROJECTOR_TYPE_UNKNOWN,
 };
 
@@ -587,6 +588,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LLAMA4,            "llama4"},
     { PROJECTOR_TYPE_QWEN2A,            "qwen2a"},
     { PROJECTOR_TYPE_QWEN3A,            "qwen3a"},
+    { PROJECTOR_TYPE_FUN_ASR_NANO,      "fun_asr_nano"},
     { PROJECTOR_TYPE_GLMA,              "glma"},
     { PROJECTOR_TYPE_QWEN25O,           "qwen2.5o"},
     { PROJECTOR_TYPE_VOXTRAL,           "voxtral"},
@@ -755,6 +757,16 @@ struct clip_image_f32 {
     int qwen3a_tokens() const {
         const int frames = audio_valid_frames > 0 ? audio_valid_frames : nx_;
         return (frames / 100) * 13 + (frames % 100 + 7) / 8;
+    }
+
+    int fun_asr_nano_tokens(bool use_lfr = true) const {
+        const int t = ny_;
+        if (!use_lfr) {
+            return t;
+        }
+        int ol = 1 + (t - 1) / 2;
+        ol = 1 + (ol - 1) / 2;
+        return (ol - 1) / 2 + 1;
     }
 
     // marks the global view in e.g., DeepSeek-OCR Models
