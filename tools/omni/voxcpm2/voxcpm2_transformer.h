@@ -14,6 +14,8 @@ struct VoxCPM2GGUFWeightStore {
     ggml_context *        ctx_weights   = nullptr;
     gguf_context *        ctx_gguf      = nullptr;
     ggml_backend_buffer_t weight_buffer = nullptr;
+    void *                mapped_base   = nullptr;
+    size_t                mapped_size   = 0;
 
     std::unordered_map<std::string, ggml_tensor *> tensors;
 
@@ -26,6 +28,7 @@ struct VoxCPM2GGUFWeightStore {
     VoxCPM2GGUFWeightStore & operator=(VoxCPM2GGUFWeightStore &&)      = delete;
 
     bool load(const std::string & path, ggml_backend_t backend, const std::vector<std::string> & prefixes);
+    void drop_mapped() const;
     void free();
 
     ggml_tensor * get(const std::string & name) const;

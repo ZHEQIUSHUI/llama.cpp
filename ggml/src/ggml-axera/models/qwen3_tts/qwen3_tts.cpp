@@ -20,6 +20,10 @@
 #include <cmath>
 #include <set>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace axera {
 namespace {
 
@@ -1005,6 +1009,9 @@ void qwen3_tts::frame_bind(ggml_cgraph * cgraph, const frame_io & fr) {
     fk.k     = &k;
     fk.bound = w0;
     fk.top_k = fr.top_k;
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 // the frame on the frame kernel: the talker's hidden state and code 0's embedding row as bf16, the draws; then the
@@ -1183,6 +1190,40 @@ ggml_status qwen3_tts::compute(ggml_cgraph * cgraph) {
 }
 
 }  // namespace
+
+bool qwen3_tts_gen_graph(const ggml_cgraph * g) {
+    auto match = [](const char * raw, const char * target) {
+        const char * a = strchr(raw, '#');
+        if (!a) {
+            return strcmp(raw, target) == 0;
+        }
+        const char * s = a + 1;
+        const char * b = strchr(s, '#');
+        const size_t n = b ? (size_t) (b - s) : strlen(s);
+        return strlen(target) == n && memcmp(s, target, n) == 0;
+    };
+    bool has_out_audio = false, has_tfm_pos = false, has_out_codes = false, has_code_head = false;
+    auto check = [&](const ggml_tensor * t) {
+        if (!t) {
+            return;
+        }
+        has_out_audio = has_out_audio || match(t->name, "out_audio");
+        has_tfm_pos   = has_tfm_pos   || match(t->name, "state_in_tfm_pos");
+        has_out_codes = has_out_codes || match(t->name, "out_codes");
+        has_code_head = has_code_head || match(t->name, "a.gen.code.head.weight");
+    };
+    for (int i = 0; i < g->n_nodes; ++i) {
+        const ggml_tensor * n = g->nodes[i];
+        check(n);
+        for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
+            check(n->src[s]);
+        }
+        if (has_out_audio && has_tfm_pos && has_out_codes && has_code_head) {
+            return true;
+        }
+    }
+    return false;
+}
 
 std::shared_ptr<model> make_qwen3_tts(const manifest & m) {
     return std::make_shared<qwen3_tts>(m);

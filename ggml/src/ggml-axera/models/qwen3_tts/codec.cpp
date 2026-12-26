@@ -16,6 +16,10 @@
 
 #include <algorithm>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace axera {
 namespace {
 
@@ -196,6 +200,9 @@ void tts_codec::pack(const graph_names & names) {
             }
         }
     }
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 const ggml_tensor * tts_codec::T(const std::string & n, const graph_names & names) {

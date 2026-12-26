@@ -111,5 +111,8 @@ std::shared_ptr<model> make_phase_dense(const manifest & m);
 // a graph is the Qwen3-ASR audio encoder's: it reads the conv front-end's output projection and the layers (the
 // Qwen3-TTS speaker encoder has a conv_out too)
 bool qwen3_asr_graph(const ggml_cgraph * g);
+// a graph is the Qwen3-TTS generation graph (combined code predictor + code2wav graph built by clip_graph_qwen3tts_gen;
+// distinct from the Base model's speaker encoder and speech tokenizer encoder graphs)
+bool qwen3_tts_gen_graph(const ggml_cgraph * g);
 
 }  // namespace axera

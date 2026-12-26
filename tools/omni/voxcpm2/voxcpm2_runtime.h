@@ -71,9 +71,16 @@ struct VoxCPM2TokenEmbeddingTable {
     // cost several milliseconds per token during prefill.
     mutable std::ifstream table_file;
     mutable bool          table_open = false;
-    // The whole table is 300 MiB; holding it resident avoids a random read of
-    // the multi-GB GGUF per text token, which dominated short-prompt prefill.
+    // The whole table is ~287 MiB: map read-only on Linux so rows are demand-paged
+    // from shared OS page cache instead of allocating anonymous heap RAM.
+    void *               mapped_base = nullptr;
+    size_t               mapped_size = 0;
     std::vector<uint8_t> table_data;
+
+    VoxCPM2TokenEmbeddingTable() = default;
+    ~VoxCPM2TokenEmbeddingTable();
+    VoxCPM2TokenEmbeddingTable(const VoxCPM2TokenEmbeddingTable &)             = delete;
+    VoxCPM2TokenEmbeddingTable & operator=(const VoxCPM2TokenEmbeddingTable &) = delete;
 
     bool load(const std::string & gguf_path);
     bool embedding_for_token(int32_t token_id, std::vector<float> & dst) const;
@@ -97,6 +104,7 @@ struct VoxCPM2ResidualLM {
     VoxCPM2ResidualLM & operator=(VoxCPM2ResidualLM &&)      = delete;
 
     bool               init_from_gguf(const std::string & path, ggml_backend_t backend);
+    bool               ensure_kv_cache();
     // Full-sequence forward (no KV cache)
     std::vector<float> forward(const std::vector<float> & input, int seq_len) const;
     std::vector<float> forward_last(const std::vector<float> & input, int seq_len) const;

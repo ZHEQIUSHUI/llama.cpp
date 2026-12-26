@@ -917,7 +917,35 @@ static void ggml_backend_axera_sched_whole_graph_lanes(const struct ggml_cgraph 
     memset(node_host, 0, (size_t) g->n_nodes * sizeof(int));
     memset(leaf_host, 0, (size_t) g->n_leafs * sizeof(int));
     const axera::manifest * m = axera::kernels();
-    if (!m || !axera::model_caps_of(*m).sched_io_only || !axera::scheduler_llm_graph(g)) {
+    if (!m) {
+        return;
+    }
+    // Whole-graph adapters that read every graph input and write every graph output on the host (copying into/out of
+    // their own private CMM pools) need zero CMM scheduler buffers: placing every node and leaf in lazy host memory
+    // avoids allocating worst-case CMM scratch (e.g. 512 x vocab logits or code2wav's ~874 MiB intermediate buffers)
+    // and leaves untouched virtual pages at 0 physical OS RAM as well.
+    const bool host_io_llm =
+        axera::scheduler_llm_graph(g) &&
+        ((m->model == "qwen3" && !m->has("lm_head")) ||
+         (m->model == "voxcpm2_base" && m->has("prefill")));
+    const bool host_io_asr =
+        m->has("audio.enc") && axera::qwen3_asr_graph(g);
+    bool has_cp_frame = m->has("cp.frame");
+    for (const auto & [role, k] : m->kernels) {
+        has_cp_frame = has_cp_frame || role.rfind("cp.frame.", 0) == 0;
+    }
+    const bool host_io_tts_gen =
+        m->has("gen.codec") && has_cp_frame && axera::qwen3_tts_gen_graph(g);
+    if (host_io_llm || host_io_asr || host_io_tts_gen) {
+        for (int i = 0; i < g->n_nodes; ++i) {
+            node_host[i] = 1;
+        }
+        for (int i = 0; i < g->n_leafs; ++i) {
+            leaf_host[i] = 1;
+        }
+        return;
+    }
+    if (!axera::model_caps_of(*m).sched_io_only || !axera::scheduler_llm_graph(g)) {
         return;
     }
     const int io = GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT;

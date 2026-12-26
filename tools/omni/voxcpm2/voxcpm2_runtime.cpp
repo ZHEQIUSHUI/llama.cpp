@@ -23,6 +23,17 @@
 #include "ggml-axera/models/voxcpm2/vox_acoustic.h"
 #endif
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace {
 
 constexpr int   kAudioStartToken       = 101;
@@ -408,6 +419,10 @@ static bool is_cjk_codepoint(char32_t cp) {
 
 }  // namespace
 
+VoxCPM2TokenEmbeddingTable::~VoxCPM2TokenEmbeddingTable() {
+    free();
+}
+
 bool VoxCPM2TokenEmbeddingTable::load(const std::string & gguf_path) {
     free();
 
@@ -464,7 +479,27 @@ bool VoxCPM2TokenEmbeddingTable::load(const std::string & gguf_path) {
             ggml_type_name(type));
 
     const size_t table_bytes = row_bytes * static_cast<size_t>(n_vocab);
+    bool         mapped_ok   = false;
+#if defined(__linux__)
     {
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st{};
+            if (fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) >= data_offset + table_bytes) {
+                const size_t fsize = static_cast<size_t>(st.st_size);
+                void *       base  = mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
+                if (base != MAP_FAILED) {
+                    mapped_base = base;
+                    mapped_size = fsize;
+                    mapped_ok   = true;
+                    LOG_INF("VoxCPM2TokenEmbeddingTable: mapped %.1f MiB read-only\n", table_bytes / 1048576.0);
+                }
+            }
+            close(fd);
+        }
+    }
+#endif
+    if (!mapped_ok) {
         std::ifstream in(path, std::ios::binary);
         if (!in) {
             LOG_ERR("VoxCPM2TokenEmbeddingTable: failed to open %s for preload\n", path.c_str());
@@ -502,12 +537,15 @@ bool VoxCPM2TokenEmbeddingTable::embedding_for_token(int32_t token_id, std::vect
         return false;
     }
 
-    if (table_data.size() != row_bytes * static_cast<size_t>(n_vocab)) {
-        LOG_ERR("VoxCPM2TokenEmbeddingTable: table is not preloaded\n");
+    const uint8_t * row = nullptr;
+    if (mapped_base != nullptr) {
+        row = static_cast<const uint8_t *>(mapped_base) + data_offset + static_cast<size_t>(token_id) * row_bytes;
+    } else if (table_data.size() == row_bytes * static_cast<size_t>(n_vocab)) {
+        row = table_data.data() + static_cast<size_t>(token_id) * row_bytes;
+    } else {
+        LOG_ERR("VoxCPM2TokenEmbeddingTable: table is not loaded\n");
         return false;
     }
-
-    const uint8_t * row = table_data.data() + static_cast<size_t>(token_id) * row_bytes;
     dst.resize(static_cast<size_t>(n_embd));
     if (type == GGML_TYPE_F32) {
         std::memcpy(dst.data(), row, dst.size() * sizeof(float));
@@ -524,6 +562,13 @@ bool VoxCPM2TokenEmbeddingTable::embedding_for_token(int32_t token_id, std::vect
 }
 
 void VoxCPM2TokenEmbeddingTable::free() {
+#if defined(__linux__)
+    if (mapped_base) {
+        munmap(mapped_base, mapped_size);
+        mapped_base = nullptr;
+        mapped_size = 0;
+    }
+#endif
     table_data.clear();
     table_data.shrink_to_fit();
     path.clear();
@@ -570,14 +615,21 @@ bool VoxCPM2ResidualLM::init_from_gguf(const std::string & path, ggml_backend_t 
         return false;
     }
 
+    // Defer the 512 MiB CPU F32 KV cache until CPU ResidualLM is actually executed;
+    // when running on the AXERA NPU, ResidualLM keeps its KV cache in CMM.
+    LOG_INF("VoxCPM2ResidualLM: loaded layers=%d hidden=%d heads=%d kv_heads=%d kv_cache=%d (lazy)\n", config.n_layer,
+            config.hidden_size, config.n_heads, config.n_kv_heads, config.max_length);
+    return true;
+}
+
+bool VoxCPM2ResidualLM::ensure_kv_cache() {
+    if (!kv_cache.k_caches.empty()) {
+        return true;
+    }
     if (!kv_cache.init(config.n_layer, config.n_kv_heads, config.max_length, config.head_dim, backend)) {
         LOG_ERR("VoxCPM2ResidualLM: failed to initialize KV cache\n");
-        free();
         return false;
     }
-
-    LOG_INF("VoxCPM2ResidualLM: loaded layers=%d hidden=%d heads=%d kv_heads=%d kv_cache=%d\n", config.n_layer,
-            config.hidden_size, config.n_heads, config.n_kv_heads, config.max_length);
     return true;
 }
 
@@ -642,6 +694,9 @@ std::vector<float> VoxCPM2ResidualLM::prefill_kv(const std::vector<float> & inpu
         return {};
     }
 
+    if (!ensure_kv_cache()) {
+        return {};
+    }
     kv_cache.clear();
 
     GgmlContextGuard ctx_guard(kMediumGraphMem, true);
@@ -703,6 +758,9 @@ std::vector<float> VoxCPM2ResidualLM::forward_step(const std::vector<float> & in
         LOG_ERR("VoxCPM2ResidualLM::forward_step: invalid input\n");
         return {};
     }
+    if (!ensure_kv_cache()) {
+        return {};
+    }
 
     GgmlContextGuard ctx_guard(kMediumGraphMem, true);
     ggml_context *   ctx = ctx_guard.get();
@@ -741,7 +799,9 @@ std::vector<float> VoxCPM2ResidualLM::forward_step(const std::vector<float> & in
 }
 
 void VoxCPM2ResidualLM::clear_kv() {
-    kv_cache.clear();
+    if (!kv_cache.k_caches.empty()) {
+        kv_cache.clear();
+    }
 }
 
 void VoxCPM2ResidualLM::free() {
@@ -882,6 +942,17 @@ bool VoxCPM2Runtime::init(const std::string & base_lm_path,
                     }
                 } else {
                     LOG_INF("VoxCPM2Runtime: acoustic NPU enabled (dit + locenc + audiovae)\n");
+                    // Drop host file pages for weight stores already copied into NPU CMM.
+                    for (const auto * store : { loc_dit.store.get(), loc_enc.store.get(), audio_vae.store.get(),
+                                                projections.store.get(), residual_lm.store.get(),
+                                                stop_predictor.store.get() }) {
+                        if (store) {
+                            store->drop_mapped();
+                        }
+                    }
+#if defined(__GLIBC__)
+                    malloc_trim(0);
+#endif
                 }
             }
         }
@@ -909,6 +980,10 @@ bool VoxCPM2Runtime::init(const std::string & base_lm_path,
         reset_state();
         LOG_INF("VoxCPM2Runtime: warmup prefill %.1f ms\n", vox_now_ms() - t0);
     }
+
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 
     LOG_INF("VoxCPM2Runtime: initialized (embedding_scale=%.3f)\n", embedding_scale);
     return true;

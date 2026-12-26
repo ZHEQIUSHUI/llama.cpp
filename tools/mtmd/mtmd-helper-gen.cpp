@@ -181,8 +181,10 @@ public:
 
         const int n_e = n_embd;
         auto row = [&](llama_token t) {
-            return std::vector<float>(tok_embd.begin() + (size_t) t * n_e,
-                                       tok_embd.begin() + (size_t) (t + 1) * n_e);
+            std::vector<float> v((size_t) n_e);
+            const uint32_t got = llama_model_get_tok_embd_rows(model, &t, 1, v.data());
+            GGML_ASSERT(got == (uint32_t) n_e);
+            return v;
         };
         auto sum_row = [&](llama_token a, llama_token b) {
             std::vector<float> va = row(a), vb = row(b);
@@ -606,14 +608,8 @@ private:
                 return false;
             }
         }
-        const uint32_t n_tok_embd = llama_model_get_tok_embd(model, nullptr);
-        if (n_tok_embd == 0) {
+        if (llama_model_get_tok_embd(model, nullptr) == 0) {
             LOG_ERR("mtmd_helper_gen_audio: model has no token embeddings\n");
-            return false;
-        }
-        tok_embd.resize(n_tok_embd);
-        if (llama_model_get_tok_embd(model, tok_embd.data()) != n_tok_embd) {
-            LOG_ERR("mtmd_helper_gen_audio: token embedding copy failed\n");
             return false;
         }
         specials_ok = true;
@@ -742,7 +738,6 @@ private:
     llama_token tts_pad    = LLAMA_TOKEN_NULL;
     llama_token tts_bos    = LLAMA_TOKEN_NULL;
     llama_token tts_eos    = LLAMA_TOKEN_NULL;
-    std::vector<float> tok_embd; // whole token embedding matrix, n_vocab * n_embd
 
     // must match hparams.wav_tfm_swa hardcoded in clip.cpp
     size_t window_frames = 72;
@@ -1037,23 +1032,19 @@ private:
             LOG_ERR("mtmd_helper_gen_audio: model has no token embeddings\n");
             return false;
         }
-        tok_embd.resize(n_tok_embd);
-        if (llama_model_get_tok_embd(model, tok_embd.data()) != n_tok_embd) {
-            LOG_ERR("mtmd_helper_gen_audio: token embedding copy failed\n");
-            return false;
-        }
         GGML_ASSERT(n_embd > 0 && n_tok_embd % (uint32_t) n_embd == 0);
+        n_tok_embd_rows = n_tok_embd / (uint32_t) n_embd;
         specials_ok = true;
         return true;
     }
 
     // the table can be shorter than the vocab, so bound the row lookup
     void push_embd_row(std::vector<float> & dst, llama_token t) const {
-        const size_t n_rows = tok_embd.size() / (size_t) n_embd;
-        GGML_ASSERT(t >= 0 && (size_t) t < n_rows);
-        dst.insert(dst.end(),
-                   tok_embd.begin() + (size_t) t * n_embd,
-                   tok_embd.begin() + (size_t) (t + 1) * n_embd);
+        GGML_ASSERT(t >= 0 && (size_t) t < n_tok_embd_rows);
+        const size_t off = dst.size();
+        dst.resize(off + (size_t) n_embd);
+        const uint32_t got = llama_model_get_tok_embd_rows(model, &t, 1, dst.data() + off);
+        GGML_ASSERT(got == (uint32_t) n_embd);
     }
 
     // token ids of the pieces the reference splits on, see split_into_best_sentences().
@@ -1294,7 +1285,7 @@ private:
     bool specials_ok = false;
     llama_token bos_before_voice = LLAMA_TOKEN_NULL;
     llama_token audio_bos        = LLAMA_TOKEN_NULL;
-    std::vector<float> tok_embd;
+    size_t n_tok_embd_rows       = 0;
 
     llama_seq_id seq_id = 0;
     int pos = 0;

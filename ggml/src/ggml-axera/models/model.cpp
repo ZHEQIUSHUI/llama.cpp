@@ -226,7 +226,7 @@ constexpr adapter_row adapters[] = {
     { "qwen3vl2b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false, false },
     { "qwen3vl4b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false, false },
     { "qwen3vl8b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false, false },
-    { "qwen3",          make_qwen3,          nullptr,                   false, false, false, false },
+    { "qwen3",          make_qwen3,          nullptr,                   true,  true,  false, false },
     { "cosyvoice3_llm", make_phase_dense,    nullptr,                   false, false, false, false },
     { "cpm5",           make_cpm5,           nullptr,                   true,  false, false, false },
     // the base LM is on the NPU only with its prefill kernel (else llama.cpp runs it on the CPU): see model_caps_of
@@ -310,8 +310,8 @@ bool kq_mask_check() {
 bool mmproj_host_weights(const manifest & m) {
     bool whole = false, other = false;
     for (const auto & [role, k] : m.kernels) {
-        whole = whole || role == "vit";
-        other = other || role.rfind("vit.", 0) == 0 || role.rfind("audio.", 0) == 0 || role.rfind("cp.", 0) == 0;
+        whole = whole || role == "vit" || role == "audio.enc" || role == "cp.frame" || role == "gen.codec";
+        other = other || role.rfind("vit.", 0) == 0;
     }
     return whole && !other;
 }

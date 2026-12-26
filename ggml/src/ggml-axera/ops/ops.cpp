@@ -1731,8 +1731,10 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
     }
     auto * dctx = ggml_backend_buffer_is_axera(dst->buffer)
                       ? (ggml_backend_axera_buffer_context *) dst->buffer->context : nullptr;
-    // the paths below write the logits in place through the NPU and need a CMM logits tensor
-    GGML_ASSERT(dctx && "axera: an lm_head outside the rmsnorm_gemm kernel needs a device logits tensor");
+    // Only require a CMM logits tensor when an NPU head kernel writes into dst in place;
+    // the CPU head (!k && !kv) and decode-group-supplied `last` logits write on the host.
+    const bool needs_cmm_dst = (tk != nullptr) || (draft && dk != nullptr) || (k != nullptr) || (kv != nullptr);
+    GGML_ASSERT((!needs_cmm_dst || dctx) && "axera: an lm_head outside the rmsnorm_gemm kernel needs a device logits tensor");
     // the fused head: the decode row(s) through lm_head.topk, which applies the host sampler's penalty state and keeps
     // the exact top-K, so common/sampling can run the chain on K candidates instead of the vocabulary. A verification
     // batch fills all of the kernel's rows in one call (m: the valid ones).

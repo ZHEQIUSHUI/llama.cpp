@@ -12,6 +12,10 @@
 #include "../../core/runtime.h"
 #include "../../ops/ops.h"
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 
 namespace axera {
 namespace {
@@ -176,6 +180,9 @@ void qwen3_asr::weights(const std::map<std::string, ggml_tensor *> & t, const ke
     for (auto & [name, c] : w) {
         c->flush();
     }
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 ggml_status qwen3_asr::compute(ggml_cgraph * g) {

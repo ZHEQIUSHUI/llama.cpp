@@ -26,6 +26,10 @@
 #include <cstring>
 #include <regex>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace axera {
 namespace {
 
@@ -444,6 +448,9 @@ void phase_dense::init(const std::map<std::string, ggml_tensor *> & t, const ggm
     GGML_LOG_INFO("axera %s: %d layers, banks %.2f GiB, KV cache %.2f GiB, %lld cells%s\n", fam->model, L,
                   bb / 1073741824.0, KV->size / 1073741824.0, (long long) man.context,
                   rp ? (rope_factors.empty() ? ", no rope factors" : ", rope factors applied") : "");
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 // one call of a prefill stage: v rows of x from cell (a page's first), the hidden rows from batch row batch0 on to out_h

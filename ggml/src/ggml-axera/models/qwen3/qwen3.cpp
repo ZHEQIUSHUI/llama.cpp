@@ -28,6 +28,10 @@
 #include <cmath>
 #include <regex>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace axera {
 namespace {
 
@@ -393,6 +397,9 @@ void qwen3::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tens
     }
     GGML_LOG_INFO("axera qwen3: %d layers, banks %.2f GiB, KV cache %.2f GiB, %lld cells\n", L, bb / 1073741824.0,
                   KV->size / 1073741824.0, (long long) man.context);
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
 }
 
 // the history before the token(s) written from cell write_cell: hist cells in whole pages and a last one
@@ -610,14 +617,17 @@ ggml_status qwen3::compute(ggml_cgraph * g) {
         }
         const int64_t width = out_t->ne[0];
         const int64_t pad   = width - NC;
-        auto * dctx = (ggml_backend_axera_buffer_context *) out_t->buffer->context;
+        auto * dctx = ggml_backend_buffer_is_axera(out_t->buffer)
+                        ? (ggml_backend_axera_buffer_context *) out_t->buffer->context : nullptr;
         for (int64_t r = 0; r < out_t->ne[1]; ++r) {
             const int64_t row = out_ids ? ((const int32_t *) out_ids->data)[r] : r;
             GGML_ASSERT(row >= 0 && row < T);
             float * out = (float *) ((char *) out_t->data + (size_t) r * out_t->nb[1]);
             std::fill(out, out + pad, -INFINITY);
             memcpy(out + pad, cls.data() + (size_t) row * NC, (size_t) NC * sizeof(float));
-            dctx->flush(out, (size_t) width * sizeof(float));
+            if (dctx) {
+                dctx->flush(out, (size_t) width * sizeof(float));
+            }
         }
         output_head::after(g, names);
         return GGML_STATUS_SUCCESS;

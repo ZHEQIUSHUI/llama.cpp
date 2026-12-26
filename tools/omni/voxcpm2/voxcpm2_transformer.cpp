@@ -1,5 +1,6 @@
 #include "voxcpm2_transformer.h"
 
+#include "ggml-cpu.h"
 #include "log.h"
 
 #define GGML_KQ_MASK_PAD 256
@@ -14,6 +15,13 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -143,11 +151,26 @@ VoxCPM2GGUFWeightStore::~VoxCPM2GGUFWeightStore() {
     free();
 }
 
+void VoxCPM2GGUFWeightStore::drop_mapped() const {
+#if defined(__linux__)
+    if (mapped_base && mapped_size > 0) {
+        (void) madvise(mapped_base, mapped_size, MADV_DONTNEED);
+    }
+#endif
+}
+
 void VoxCPM2GGUFWeightStore::free() {
     if (weight_buffer) {
         ggml_backend_buffer_free(weight_buffer);
         weight_buffer = nullptr;
     }
+#if defined(__linux__)
+    if (mapped_base) {
+        munmap(mapped_base, mapped_size);
+        mapped_base = nullptr;
+        mapped_size = 0;
+    }
+#endif
     if (ctx_weights) {
         ggml_free(ctx_weights);
         ctx_weights = nullptr;
@@ -240,6 +263,44 @@ bool VoxCPM2GGUFWeightStore::load(const std::string &              path,
     }
 
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+#if defined(__linux__)
+    if (ggml_backend_is_cpu(backend)) {
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st{};
+            if (fstat(fd, &st) == 0 && st.st_size > 0) {
+                const size_t fsize = static_cast<size_t>(st.st_size);
+                void *       base  = mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
+                if (base != MAP_FAILED) {
+                    bool bounds_ok = true;
+                    for (const auto & item : tensors_to_load) {
+                        if (item.second + ggml_nbytes(item.first) > fsize) {
+                            bounds_ok = false;
+                            break;
+                        }
+                    }
+                    if (bounds_ok) {
+                        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(base, fsize);
+                        if (buf) {
+                            close(fd);
+                            mapped_base   = base;
+                            mapped_size   = fsize;
+                            weight_buffer = buf;
+                            ggml_backend_buffer_set_usage(weight_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                            for (const auto & item : tensors_to_load) {
+                                item.first->buffer = weight_buffer;
+                                item.first->data   = static_cast<char *>(mapped_base) + item.second;
+                            }
+                            return true;
+                        }
+                    }
+                    munmap(base, fsize);
+                }
+            }
+            close(fd);
+        }
+    }
+#endif
     weight_buffer                   = ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights, buft);
     if (!weight_buffer) {
         LOG_ERR("VoxCPM2GGUFWeightStore: failed to allocate weight buffer\n");

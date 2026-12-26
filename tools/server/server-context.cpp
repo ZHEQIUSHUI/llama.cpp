@@ -1962,9 +1962,15 @@ private:
         params_base = params;
         if (voxcpm2_enabled) {
             // The VoxCPM2 runtime owns its own BaseLM context and NPU KV/banks.
-            // Keep the generic llama_server context on CPU so the 28-layer model
-            // and its 224 MiB paged KV are not allocated twice on the NPU.
-            params_base.n_gpu_layers = 0;
+            // Keep the generic llama_server context minimal on CPU so the 28-layer model,
+            // its 224 MiB KV cache, and prompt cache are not allocated twice.
+            params_base.n_gpu_layers      = 0;
+            params_base.n_ctx             = std::min<int32_t>(params_base.n_ctx > 0 ? params_base.n_ctx : 256, 256);
+            params_base.n_batch           = std::min<int32_t>(params_base.n_batch > 0 ? params_base.n_batch : 64, 64);
+            params_base.n_ubatch          = std::min<int32_t>(params_base.n_ubatch > 0 ? params_base.n_ubatch : 64, 64);
+            params_base.cache_ram_mib     = 0;
+            params_base.n_ctx_checkpoints = 0;
+            params_base.warmup            = false;
         }
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
