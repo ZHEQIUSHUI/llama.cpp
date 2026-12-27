@@ -3057,25 +3057,9 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
     init_prefill_opt_kernels();
 
     // Load the file-backed Q8_0 PLE n-gram table into free CMM sequentially via pread()
-    // when explicitly requested (=1) or in default auto mode with sufficient CMM headroom.
-    // Uses 1 GiB row-aligned CMM slabs when a single contiguous 20+ GiB block fails due to CMM fragmentation.
+    // when explicitly requested (=1) or in default auto mode with sufficient anonymous CMM headroom.
+    // Uses 512-row page-aligned ~256 MiB CMM slabs when a single contiguous 20+ GiB block fails due to CMM fragmentation.
     if (ple_q8.empty() && ple_table && ple_data) {
-        auto read_cmm_remain_bytes = []() -> size_t {
-            std::ifstream mf("/proc/ax_proc/mem_cmm_info");
-            if (!mf.good()) {
-                return 0;
-            }
-            std::string line;
-            size_t remain_b = 0;
-            while (std::getline(mf, line)) {
-                const size_t pos = line.find("remain=");
-                if (pos != std::string::npos) {
-                    const unsigned long long kb = std::strtoull(line.c_str() + pos + 7, nullptr, 10);
-                    remain_b = (size_t) kb * 1024ULL;
-                }
-            }
-            return remain_b;
-        };
         auto resolve_mapped_file = [](const void * ptr, std::string & path_out, uint64_t & off_out) -> bool {
             const uintptr_t addr = (uintptr_t) ptr;
             std::ifstream mf("/proc/self/maps");
@@ -3117,19 +3101,20 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
             }
         }
         const char * hr_env = std::getenv("GGML_AXERA_Q4E_PLE_CMM_HEADROOM_MIB");
-        const size_t default_hr_mib = (n_slots <= 1 && !df2.active)
-            ? 128u
-            : (768u + (n_slots > 1 ? (size_t) n_slots * 48u : 0u) + (df2.active && !df2.ready ? 512u : 0u));
+        const size_t default_hr_mib = 1536u
+            + (n_slots > 1 ? (size_t) n_slots * 48u : 0u)
+            + (df2.discovered && !df2.ready ? 512u : 0u);
         const size_t headroom = (size_t) (hr_env && *hr_env ? std::max(0, std::atoi(hr_env)) : (int) default_hr_mib) << 20;
         bool want_ple_cmm = (ple_cmm_mode == PLE_CMM_ON);
         if (ple_cmm_mode == PLE_CMM_AUTO) {
-            const size_t remain_b = read_cmm_remain_bytes();
+            size_t remain_b = 0, total_b = 0;
+            axera_cmm_memory(&remain_b, &total_b);
             if (remain_b >= bytes + headroom) {
                 want_ple_cmm = true;
-                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto enabled (need %.2f GiB + %.2f GiB headroom, free %.2f GiB)\n",
+                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto enabled (need %.2f GiB + %.2f GiB headroom, anonymous free %.2f GiB)\n",
                               bytes / 1073741824.0, headroom / 1073741824.0, remain_b / 1073741824.0);
             } else {
-                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto skipped (need %.2f GiB + %.2f GiB headroom, free %.2f GiB)\n",
+                GGML_LOG_INFO("axera qwen4exp: PLE_CMM=auto skipped (need %.2f GiB + %.2f GiB headroom, anonymous free %.2f GiB)\n",
                               bytes / 1073741824.0, headroom / 1073741824.0, remain_b / 1073741824.0);
             }
         }
@@ -9045,23 +9030,37 @@ void qwen4exp::ensure_df2_ready() {
             nvfp4_head.lm_s2.reset();
             nvfp4_head.own_bank_cmm.reset();
         }
-        // If PLE_CMM was preloaded earlier and remaining CMM is too tight for DFlash2 banks + per-slot pools,
-        // gracefully release PLE_CMM back to file-backed page cache instead of aborting on CMM OOM.
+        // If PLE_CMM was preloaded earlier and remaining anonymous CMM is too tight (or fragmented)
+        // for DFlash2 banks + per-slot pools, gracefully release PLE_CMM back to file-backed page cache.
+        auto release_ple_cmm = [&](const char * why) {
+            GGML_LOG_WARN("axera qwen4exp dflash2: releasing %.2f GiB PLE_CMM (%s)\n",
+                          ple_cmm_total_bytes / 1073741824.0, why);
+            ple_data = ple_q8.empty() ? (const uint8_t *) ple_table->data : ple_q8.data();
+            ple_cmm.reset();
+            ple_cmm_slabs.clear();
+            ple_slab_rows = 0;
+            ple_cmm_total_bytes = 0;
+            init_ple_cache();
+        };
         if (ple_cmm || !ple_cmm_slabs.empty()) {
             size_t cmm_free = 0, cmm_total = 0;
             axera_cmm_memory(&cmm_free, &cmm_total);
-            const size_t df2_need = fbytes + (size_t) n_slots * (40ULL << 20) + (384ULL << 20);
+            const size_t df2_need = fbytes + (size_t) n_slots * (48ULL << 20) + (512ULL << 20);
             if (cmm_free > 0 && cmm_free < df2_need) {
-                GGML_LOG_WARN("axera qwen4exp dflash2: releasing %.2f GiB PLE_CMM (free %.2f GiB < need %.2f GiB)\n",
-                              ple_cmm_total_bytes / 1073741824.0, cmm_free / 1073741824.0, df2_need / 1073741824.0);
-                ple_data = ple_q8.empty() ? (const uint8_t *) ple_table->data : ple_q8.data();
-                ple_cmm.reset();
-                ple_cmm_slabs.clear();
-                ple_slab_rows = 0;
-                ple_cmm_total_bytes = 0;
+                char msg[160];
+                snprintf(msg, sizeof(msg), "anonymous free %.2f GiB < need %.2f GiB",
+                         cmm_free / 1073741824.0, df2_need / 1073741824.0);
+                release_ple_cmm(msg);
             }
         }
-        df2.npu_bank_cmm = axera_cmm_alloc_raw(fbytes);
+        df2.npu_bank_cmm = axera_cmm_try_alloc_raw(fbytes);
+        if (!df2.npu_bank_cmm && (ple_cmm || !ple_cmm_slabs.empty())) {
+            release_ple_cmm("dflash2 npu_bank_cmm alloc failed; retrying");
+            df2.npu_bank_cmm = axera_cmm_try_alloc_raw(fbytes);
+        }
+        if (!df2.npu_bank_cmm) {
+            GGML_ABORT("axera qwen4exp dflash2: failed to allocate %zu bytes of CMM for npu_bank_cmm\n", fbytes);
+        }
         constexpr size_t CHUNK = 32u << 20;
         const int64_t nchunks = (int64_t) ((fbytes + CHUNK - 1) / CHUNK);
         axera_host_pool().run(nchunks, [&](int64_t ci) {
@@ -12473,10 +12472,12 @@ ggml_status qwen4exp::run_df2_verify_4x8_chunk(
                         size_t cmm_free = 0, cmm_total = 0;
                         axera_cmm_memory(&cmm_free, &cmm_total);
                         if (cmm_free == 0 || cmm_free >= need + (16ULL << 20)) {
-                            df2.v4_logits = axera_cmm_alloc_raw(need);
-                            df2.k_lm_head32.out[(size_t) df2.v4_h32_out_slot] = axera_io(df2.v4_logits, need);
-                            GGML_LOG_INFO("axera qwen4exp dflash2: lazy-allocated v4_logits (%.1f MiB)\n",
-                                          need / 1048576.0);
+                            df2.v4_logits = axera_cmm_try_alloc_raw(need);
+                            if (df2.v4_logits) {
+                                df2.k_lm_head32.out[(size_t) df2.v4_h32_out_slot] = axera_io(df2.v4_logits, need);
+                                GGML_LOG_INFO("axera qwen4exp dflash2: lazy-allocated v4_logits (%.1f MiB)\n",
+                                              need / 1048576.0);
+                            }
                         }
                     }
                     if (df2.v4_logits) {
@@ -12876,10 +12877,12 @@ ggml_status qwen4exp::run_df2_verify_8x4_chunk(
                         size_t cmm_free = 0, cmm_total = 0;
                         axera_cmm_memory(&cmm_free, &cmm_total);
                         if (cmm_free == 0 || cmm_free >= need + (16ULL << 20)) {
-                            df2.v4_logits = axera_cmm_alloc_raw(need);
-                            df2.k_lm_head32.out[(size_t) df2.v4_h32_out_slot] = axera_io(df2.v4_logits, need);
-                            GGML_LOG_INFO("axera qwen4exp dflash2: lazy-allocated v4_logits (%.1f MiB)\n",
-                                          need / 1048576.0);
+                            df2.v4_logits = axera_cmm_try_alloc_raw(need);
+                            if (df2.v4_logits) {
+                                df2.k_lm_head32.out[(size_t) df2.v4_h32_out_slot] = axera_io(df2.v4_logits, need);
+                                GGML_LOG_INFO("axera qwen4exp dflash2: lazy-allocated v4_logits (%.1f MiB)\n",
+                                              need / 1048576.0);
+                            }
                         }
                     }
                     if (df2.v4_logits) {
