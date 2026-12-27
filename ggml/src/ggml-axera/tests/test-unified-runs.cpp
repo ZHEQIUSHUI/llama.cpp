@@ -128,6 +128,57 @@ int main() {
         assert(runs[0].c0 == 20 && runs[1].c0 == 30 && runs[2].c0 == 21);
     }
 
+    // 6. Duplicate/rolled-back 1D text position (pt == st.last_t, ph == pt, pw == pt) MUST fail -> SEQ_MISS,
+    //    whereas 2D M-RoPE image continuation (ph > pt || pw > pt) at pt == st.last_t must still succeed.
+    {
+        std::vector<unified_slot_state> st(4);
+        st[0].cell   = 100;
+        st[0].last_t = 99;
+
+        std::vector<int32_t> sids, p4;
+        push_tok(sids, p4, 0, 99, 99, 99);
+        std::vector<unified_slot_run> runs;
+        assert(!build_unified_slot_runs(1, 4, sids.data(), p4.data(), st, runs));
+
+        // 2D image patch with pw > pt at same pos_t=99 succeeds.
+        st[0].cell   = 100;
+        st[0].last_t = 99;
+        sids.clear();
+        p4.clear();
+        push_tok(sids, p4, 0, 99, 99, 100);
+        assert(build_unified_slot_runs(1, 4, sids.data(), p4.data(), st, runs));
+        assert(runs.size() == 1 && runs[0].c0 == 100 && runs[0].len == 1);
+
+        // Post-image temporal jump (99 -> 144) succeeds.
+        st[0].cell   = 101;
+        st[0].last_t = 99;
+        sids.clear();
+        p4.clear();
+        push_tok(sids, p4, 0, 144, 144, 144);
+        assert(build_unified_slot_runs(1, 4, sids.data(), p4.data(), st, runs));
+        assert(runs.size() == 1 && runs[0].c0 == 101 && runs[0].len == 1);
+    }
+
+    // 7. Dedicated kv_scratch_page reservation invariant (never overlaps [0, kv_pool_pages) even at CTX=262144).
+    {
+        constexpr int NP = 1024;
+        constexpr int PG = 256;
+        for (int n_seq_max : { 1, 4, 8 }) {
+            for (int ctx_pages : { 128, 512, 1023, 1024 }) {
+                const int kv_pages        = (ctx_pages < NP - 1) ? ctx_pages : (NP - 1);
+                const int slack           = n_seq_max > 1 ? n_seq_max - 1 : 0;
+                const int kv_pool_pages   = (kv_pages + slack < NP - 1) ? (kv_pages + slack) : (NP - 1);
+                const int kv_alloc_pages  = kv_pool_pages + 1;
+                const int kv_scratch_page = kv_alloc_pages - 1;
+                assert(kv_pool_pages >= 1);
+                assert(kv_pool_pages < kv_alloc_pages);
+                assert(kv_alloc_pages <= NP);
+                assert(kv_scratch_page == kv_pool_pages);
+                assert((int64_t) kv_pages * PG <= (int64_t) kv_pool_pages * PG);
+            }
+        }
+    }
+
     printf("test-unified-runs: all tests passed\n");
     return 0;
 }

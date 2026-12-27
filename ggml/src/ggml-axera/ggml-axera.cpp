@@ -571,11 +571,11 @@ static void ggml_backend_axera_state_flush(ggml_backend_t backend) {
     }
 }
 
-static void ggml_backend_axera_state_commit(ggml_backend_t backend, int64_t n_cells) {
+static void ggml_backend_axera_state_commit(ggml_backend_t backend, int32_t seq_id, int64_t n_cells) {
     auto *         ctx = (ggml_backend_axera_context *) backend->context;
     axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
     if (sm && ggml_backend_axera_state_owner(backend, sm)) {
-        sm->state_commit(n_cells);
+        sm->state_seq_commit(seq_id, n_cells);
     }
 }
 

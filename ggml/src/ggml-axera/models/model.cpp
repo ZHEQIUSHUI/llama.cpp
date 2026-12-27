@@ -156,6 +156,12 @@ struct composite final : model {
         }
     }
 
+    void state_seq_commit(int32_t seq_id, int64_t n_cells) override {
+        if (llm) {
+            llm->state_seq_commit(seq_id, n_cells);
+        }
+    }
+
     void on_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) override {
         if (llm) {
             llm->on_seq_rm(seq_id, p0, p1);

@@ -433,7 +433,11 @@ void dflash_bridge_seq_rm(int32_t pos_from, int32_t seq_id) {
         std::lock_guard<std::mutex> lk(s.mu);
         fn = s.seq_rm_cb;
         if (pos_from <= 0) {
-            s.slots.erase(seq_id);
+            if (seq_id < 0) {
+                s.slots.clear();
+            } else {
+                s.slots.erase(seq_id);
+            }
         }
     }
     if (fn) {

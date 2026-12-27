@@ -55,6 +55,9 @@ inline bool build_unified_slot_runs(
         }
         auto &        st = state_work[(size_t) sl];
         const int32_t pt = pos4[(size_t) i * 4];
+        const int32_t ph = pos4[(size_t) i * 4 + 1];
+        const int32_t pw = pos4[(size_t) i * 4 + 2];
+        const bool    is_mrope_2d = (ph > pt || pw > pt);
         int64_t       ci = -1;
 
         if (is_seq_start(i)) {
@@ -73,8 +76,10 @@ inline bool build_unified_slot_runs(
             } else {
                 return false;
             }
-        } else if (st.cell > 0 && pt >= st.last_t) {
-            // Non-decreasing pos_t accepts repeated vision patch pos_t and post-image M-RoPE jumps.
+        } else if (st.cell > 0 && (pt > st.last_t || (pt == st.last_t && is_mrope_2d))) {
+            // Strictly advancing pos_t accepts text continuations and post-image M-RoPE jumps;
+            // equal pos_t is only allowed for 2D/3D M-RoPE image patch continuations (ph > pt || pw > pt),
+            // rejecting duplicate/rolled-back 1D text positions (pt == st.last_t).
             ci = st.cell;
         } else {
             return false;

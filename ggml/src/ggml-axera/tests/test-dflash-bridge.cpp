@@ -111,11 +111,20 @@ int main() {
     // Second take returns 0 (consumed)
     assert(dflash_bridge_take_draft_ids(out, 7) == 0);
 
-    // 4. seq_rm synchronization
+    // 4. seq_rm synchronization (per-slot and wildcard seq_id = -1)
     dflash_bridge_seq_rm(0);
     assert(seq_rm_calls == 1 && last_seq_rm == 0);
     // Cleared vtaps/staged on pos_from == 0 -> commit returns false until next target batch
     assert(!dflash_bridge_commit_context(0, 1, ppos));
+
+    dflash_bridge_begin_slot(0);
+    dflash_bridge_publish_vtaps(vt, 0);
+    dflash_bridge_begin_slot(2);
+    dflash_bridge_publish_vtaps(vt, 2);
+    dflash_bridge_seq_rm(0, -1);
+    assert(seq_rm_calls == 2 && last_seq_rm == 0);
+    assert(!dflash_bridge_commit_context(0, 1, ppos, 0));
+    assert(!dflash_bridge_commit_context(0, 1, ppos, 2));
 
     // 5. Env escape hatch
     setenv("GGML_AXERA_DFLASH_NO_ZEROCOPY", "1", 1);
