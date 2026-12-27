@@ -357,6 +357,10 @@ struct bind_index {
     std::array<size_t, 5> file_sizes{};
     nlohmann::json        root;
 
+    bool has_role(const char * role) const {
+        return root.at("roles").contains(role);
+    }
+
     bind_entry get(const char * role, size_t inst, const char * port) const {
         const auto & e = root.at("roles").at(role).at("instances").at(inst).at(port);
         return { e.at(0).get<size_t>(), e.at(1).get<size_t>(), e.at(2).get<size_t>() };
@@ -828,6 +832,9 @@ build_stats build_all_banks(const std::string & bind_json_path,
         }
 
         // ---- 12 QSA layers ----
+        const char * qsa_role = bi.has_role("qsa.pm")
+            ? "qsa.pm"
+            : (bi.has_role("qsa.dense") ? "qsa.dense" : "qsa.sparse");
         for (int qi = 0; qi < NQ; ++qi) {
             const int l = qi * 4 + 3;
 
@@ -858,7 +865,7 @@ build_stats build_all_banks(const std::string & bind_json_path,
                 write_dec_packed("qsa", (std::string(dec_kind) + "_write").c_str(), NQ, qi, d_qsa_s2, base_slot + 3,
                                  buf.data(), (int64_t) buf.size(), true);
             };
-            do_qsa_hc("attn", "attn", "qsa.pm",  0);
+            do_qsa_hc("attn", "attn", qsa_role,  0);
             do_qsa_hc("ffn",  "mlp",  "moe_qsa", 4);
 
             // QSA w_q, w_k, w_v (slots 8, 9, 10 + BF16 prefill)
@@ -868,7 +875,7 @@ build_stats build_all_banks(const std::string & bind_json_path,
                        { "attn_v.weight", "w_v", 10 } } }) {
                 const std::string kn = blk(l, gk);
                 read_tensor_as_f32(req_t(tensors, kn), buf, ops, kn.c_str());
-                write_f32_as_bf16(buf.data(), (int64_t) buf.size(), (uint16_t *) slice_ptr(bi.get("qsa.pm", (size_t) qi, pk)), ops);
+                write_f32_as_bf16(buf.data(), (int64_t) buf.size(), (uint16_t *) slice_ptr(bi.get(qsa_role, (size_t) qi, pk)), ops);
                 write_dec_packed("qsa", pk, NQ, qi, d_qsa_s2, slot, buf.data(), (int64_t) buf.size(), true);
             }
             // QSA w_o (repack [4, 640, 6, 1024] -> [4, 6, 640, 1024], slot 11 + BF16 prefill)
@@ -877,7 +884,7 @@ build_stats build_all_banks(const std::string & bind_json_path,
                 read_tensor_as_f32(req_t(tensors, ko), buf, ops, ko.c_str());
                 buf2.resize(buf.size());
                 repack_qsa_wo(buf.data(), buf2.data(), ops);
-                write_f32_as_bf16(buf2.data(), (int64_t) buf2.size(), (uint16_t *) slice_ptr(bi.get("qsa.pm", (size_t) qi, "w_o")), ops);
+                write_f32_as_bf16(buf2.data(), (int64_t) buf2.size(), (uint16_t *) slice_ptr(bi.get(qsa_role, (size_t) qi, "w_o")), ops);
                 write_dec_packed("qsa", "w_o", NQ, qi, d_qsa_s2, 11, buf2.data(), (int64_t) buf2.size(), true);
             }
             // QSA w_q_norm, w_k_norm (subtract 1.0f, slots 12, 13 + F32 prefill)
@@ -887,7 +894,7 @@ build_stats build_all_banks(const std::string & bind_json_path,
                 const std::string kn = blk(l, gk);
                 read_tensor_as_f32(req_t(tensors, kn), buf, ops, kn.c_str());
                 for (float & v : buf) v -= 1.0f;
-                memcpy(slice_ptr(bi.get("qsa.pm", (size_t) qi, pk)), buf.data(), buf.size() * sizeof(float));
+                memcpy(slice_ptr(bi.get(qsa_role, (size_t) qi, pk)), buf.data(), buf.size() * sizeof(float));
                 write_dec_packed("qsa", pk, NQ, qi, d_qsa_s2, slot, buf.data(), (int64_t) buf.size(), false);
             }
             // QSA indexer qk_proj (concat [q_proj(512,2560), k_proj(128,2560)] BF16) + indexer q/k norms (-1.0f F32)
@@ -896,19 +903,19 @@ build_stats build_all_banks(const std::string & bind_json_path,
                 const std::string kik = blk(l, "indexer.k_proj.weight");
                 read_tensor_as_f32(req_t(tensors, kiq), buf,  ops, kiq.c_str());
                 read_tensor_as_f32(req_t(tensors, kik), buf2, ops, kik.c_str());
-                uint16_t * dst_iqk = (uint16_t *) slice_ptr(bi.get("qsa.pm", (size_t) qi, "w_index_qk"));
+                uint16_t * dst_iqk = (uint16_t *) slice_ptr(bi.get(qsa_role, (size_t) qi, "w_index_qk"));
                 write_f32_as_bf16(buf.data(),  (int64_t) buf.size(),  dst_iqk, ops);
                 write_f32_as_bf16(buf2.data(), (int64_t) buf2.size(), dst_iqk + buf.size(), ops);
 
                 const std::string kinq = blk(l, "indexer.q_norm.weight");
                 read_tensor_as_f32(req_t(tensors, kinq), buf, ops, kinq.c_str());
                 for (float & v : buf) v -= 1.0f;
-                memcpy(slice_ptr(bi.get("qsa.pm", (size_t) qi, "w_index_q_norm")), buf.data(), buf.size() * sizeof(float));
+                memcpy(slice_ptr(bi.get(qsa_role, (size_t) qi, "w_index_q_norm")), buf.data(), buf.size() * sizeof(float));
 
                 const std::string kink = blk(l, "indexer.k_norm.weight");
                 read_tensor_as_f32(req_t(tensors, kink), buf, ops, kink.c_str());
                 for (float & v : buf) v -= 1.0f;
-                memcpy(slice_ptr(bi.get("qsa.pm", (size_t) qi, "w_index_k_norm")), buf.data(), buf.size() * sizeof(float));
+                memcpy(slice_ptr(bi.get(qsa_role, (size_t) qi, "w_index_k_norm")), buf.data(), buf.size() * sizeof(float));
             }
             // QSA shared_expert_{gate,up,down} + shared_router (slots 14..17 + BF16 prefill)
             for (const auto & [gk, pf_pk, dec_pk, slot] : std::array<std::tuple<const char *, const char *, const char *, int>, 4>{

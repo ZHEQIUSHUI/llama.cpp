@@ -298,6 +298,11 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
     // [round kind][role] per layer of the role (qsa: by QSA layer, gdn: by GDN layer)
     std::map<std::string, std::vector<call>> calls;
     std::map<int, call> embed_call;  // by round size
+    call                ple_call;    // W1 single dynamic-qo_indptr PLE kernel (when has_w1_ple)
+    int                 ple_slot_pst = -1;
+    bool                has_w1_qsa   = false;
+    bool                has_w1_ple   = false;
+    bool                has_w1_embed = false;
     call                head_call;
 
     // n-gram
@@ -997,9 +1002,13 @@ std::map<std::string, AX_ENGINE_IO_BUFFER_T> qwen38_flash::build_target_wmap() c
     for (const auto & [k, d] : dec_aliases) {
         wmap[k] = bind_dec(d);
     }
+    const auto & roles_j = bind.at("roles");
+    const char * qsa_role = roles_j.contains("qsa.pm")
+        ? "qsa.pm"
+        : (roles_j.contains("qsa.dense") ? "qsa.dense" : "qsa.sparse");
     wmap["gdn_attn_norm"]          = bind_contig("gdn",     "gr_norm");
     wmap["gdn_mlp_norm"]           = bind_contig("moe_gdn", "gr_norm");
-    wmap["qsa_attn_norm"]          = bind_contig("qsa.pm",  "gr_norm");
+    wmap["qsa_attn_norm"]          = bind_contig(qsa_role,  "gr_norm");
     wmap["qsa_mlp_norm"]           = bind_contig("moe_qsa", "gr_norm");
     wmap["final_gr_norm"]          = bind_contig("head",    "gr_norm");
     wmap["gdn_w_q_conv"]           = bind_contig("gdn",     "w_q_conv");
@@ -1008,10 +1017,10 @@ std::map<std::string, AX_ENGINE_IO_BUFFER_T> qwen38_flash::build_target_wmap() c
     wmap["gdn_a_log"]              = bind_contig("gdn",     "a_log");
     wmap["gdn_dt_bias"]            = bind_contig("gdn",     "dt_bias");
     wmap["gdn_o_norm_w"]           = bind_contig("gdn",     "o_norm_w");
-    wmap["qsa_w_q_norm"]           = bind_contig("qsa.pm",  "w_q_norm");
-    wmap["qsa_w_k_norm"]           = bind_contig("qsa.pm",  "w_k_norm");
-    wmap["qsa_w_index_q_norm"]     = bind_contig("qsa.pm",  "w_index_q_norm");
-    wmap["qsa_w_index_k_norm"]     = bind_contig("qsa.pm",  "w_index_k_norm");
+    wmap["qsa_w_q_norm"]           = bind_contig(qsa_role,  "w_q_norm");
+    wmap["qsa_w_k_norm"]           = bind_contig(qsa_role,  "w_k_norm");
+    wmap["qsa_w_index_q_norm"]     = bind_contig(qsa_role,  "w_index_q_norm");
+    wmap["qsa_w_index_k_norm"]     = bind_contig(qsa_role,  "w_index_k_norm");
     wmap["gdn_shared_expert_gate"] = bind_contig("moe_gdn", "shared_expert_gate");
     wmap["qsa_shared_expert_gate"] = bind_contig("moe_qsa", "shared_expert_gate");
     return wmap;
@@ -1207,7 +1216,9 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
     KVL  = axera_cmm_alloc(sizeof(int32_t));
     QIND = axera_cmm_alloc(2 * sizeof(int32_t));
     EMB  = axera_cmm_alloc((size_t) ROUND * H * sizeof(ggml_bf16_t));
-    GRWS = axera_cmm_alloc(bytes_of(gk, "gr_mixed_workspace"));
+    if (gk.find_input("gr_mixed_workspace") >= 0) {
+        GRWS = axera_cmm_alloc(bytes_of(gk, "gr_mixed_workspace"));
+    }
     MMIX = axera_cmm_alloc(bytes_of(mk, "gr_mixed"));
     MINJ = axera_cmm_alloc(bytes_of(mk, "gr_injection"));
     MBR  = axera_cmm_alloc(bytes_of(mk, "gr_branch"));
@@ -1217,19 +1228,19 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
 
     // The chain: embed writes ACT[0]; layer 0 attention ACT[0] -> ACT[1], its MoE back to ACT[0]; the PLE
     // ACT[0] -> ACT[1]; layers 1 .. 47 attention ACT[1] -> ACT[0], MoE ACT[0] -> ACT[1]; the head reads ACT[1].
-    auto build = [&](const std::string & key, const std::string & role, int set_rows) {
+    auto build = [&](const std::string & key, const std::string & role) {
         const kernel &         k      = man.get(role);
         const auto &           layers = bind.at("roles").at(role).at("layers");
         std::vector<call> &    v      = calls[key];
         v.assign(layers.size(), {});
+        const bool   is_qsa = role.find("qsa") != std::string::npos && role.find("moe") == std::string::npos;
+        const bool   is_moe = role.find("moe") != std::string::npos;
+        const size_t rows   = bytes_of(k, is_qsa || is_moe ? "residual" : "x") / ROW_B;
         for (size_t i = 0; i < layers.size(); ++i) {
             const int L   = layers[i].get<int>();
             const int src = L == 0 ? 0 : 1, oth = 1 - src;
             const int blk = L / 4, grow = blk * 3 + L % 4;
-            const size_t rows = (size_t) set_rows;
             std::map<std::string, AX_ENGINE_IO_BUFFER_T> rt;
-            const bool is_qsa = role.find("qsa") != std::string::npos && role.find("moe") == std::string::npos;
-            const bool is_moe = role.find("moe") != std::string::npos;
             if (is_qsa) {
                 rt["residual"]    = io(ACT[src], 0, rows * ROW_B);
                 rt["positions"]   = io(POSR, 0, rows * sizeof(int32_t));
@@ -1247,15 +1258,21 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
                 rt["gr_injection"] = io(MINJ, 0, bytes_of(k, "gr_injection"));
                 rt["gr_branch"]    = io(MBR, 0, bytes_of(k, "gr_branch"));
             } else {  // gdn
-                rt["x"]                  = io(ACT[src], 0, rows * ROW_B);
-                rt["qo_indptr"]          = axera_io(QO);
-                rt["indptr"]             = axera_io(GIND);
-                rt["kv_last_page_len"]   = axera_io(KVL);
-                rt["state_in"]           = io(GST, (size_t) grow * gst_b, gst_b);
-                rt["q_conv_state_in"]    = io(GQ, (size_t) grow * gq_b, gq_b);
-                rt["k_conv_state_in"]    = io(GK, (size_t) grow * gk_b, gk_b);
-                rt["v_conv_state_in"]    = io(GV, (size_t) grow * gv_b, gv_b);
-                rt["gr_mixed_workspace"] = io(GRWS, 0, bytes_of(k, "gr_mixed_workspace"));
+                rt["x"]               = io(ACT[src], 0, rows * ROW_B);
+                rt["qo_indptr"]       = axera_io(QO);
+                if (k.find_input("indptr") >= 0) {
+                    rt["indptr"] = axera_io(GIND);
+                }
+                if (k.find_input("kv_last_page_len") >= 0) {
+                    rt["kv_last_page_len"] = axera_io(KVL);
+                }
+                rt["state_in"]        = io(GST, (size_t) grow * gst_b, gst_b);
+                rt["q_conv_state_in"] = io(GQ, (size_t) grow * gq_b, gq_b);
+                rt["k_conv_state_in"] = io(GK, (size_t) grow * gk_b, gk_b);
+                rt["v_conv_state_in"] = io(GV, (size_t) grow * gv_b, gv_b);
+                if (k.find_input("gr_mixed_workspace") >= 0) {
+                    rt["gr_mixed_workspace"] = io(GRWS, 0, bytes_of(k, "gr_mixed_workspace"));
+                }
             }
             call & c = v[i];
             c.k      = &k;
@@ -1272,16 +1289,43 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
             }
             const std::string st = role.substr(pre.size());
             if (st == "gdn" || st == "moe_gdn" || st == "moe_qsa" || st.rfind("qsa.", 0) == 0) {
-                build(role, role, set);
+                build(role, role);
             }
         }
-        const std::string role = pre + "embed";
-        const kernel &    k    = man.get(role);
-        call &            ec   = embed_call[set];
-        ec.k                   = &k;
-        bind_weights(role, 0, k, ec.in, { { "token_ids", io(TOKR, 0, (size_t) set * sizeof(int32_t)) } });
-        ec.out = { io(ACT[0], 0, (size_t) set * ROW_B) };
+        const std::string erole = man.has(pre + "embed") ? (pre + "embed") : "embed";
+        const kernel &    k     = man.get(erole);
+        const size_t      erows = bytes_of(k, "token_ids") / sizeof(int32_t);
+        call &            ec    = embed_call[set];
+        ec.k                    = &k;
+        std::map<std::string, AX_ENGINE_IO_BUFFER_T> ert = {
+            { "token_ids", io(TOKR, 0, erows * sizeof(int32_t)) },
+        };
+        if (k.find_input("qo_indptr") >= 0) {
+            ert["qo_indptr"] = axera_io(QO);
+        }
+        bind_weights(erole, 0, k, ec.in, ert);
+        ec.out = { io(ACT[0], 0, erows * ROW_B) };
     }
+    has_w1_qsa   = man.has("qsa.dense") && man.has("qsa.sparse");
+    has_w1_ple   = man.has("ple") && man.get("ple").find_input("qo_indptr") >= 0;
+    has_w1_embed = man.has("embed") && man.get("embed").find_input("qo_indptr") >= 0;
+    if (has_w1_ple) {
+        const kernel & pk       = man.get("ple");
+        const size_t   ple_rows = bytes_of(pk, "residual") / ROW_B;
+        ple_call.k              = &pk;
+        std::map<std::string, AX_ENGINE_IO_BUFFER_T> prt = {
+            { "residual",   io(ACT[0], 0, ple_rows * ROW_B) },
+            { "embedding",  io(EMB,    0, ple_rows * H * sizeof(ggml_bf16_t)) },
+            { "conv_state", axera_io(PST) },
+            { "qo_indptr",  axera_io(QO) },
+        };
+        bind_weights("ple", 0, pk, ple_call.in, prt);
+        ple_slot_pst = pk.find_input("conv_state");
+        ple_call.out = { io(ACT[1], 0, ple_rows * ROW_B) };
+    }
+    GGML_LOG_INFO("axera qwen38_flash: prefill dispatch=%s (w1_qsa=%d w1_ple=%d w1_embed=%d gdn_ws=%d)\n",
+                  (has_w1_qsa || has_w1_ple || has_w1_embed) ? "w1" : "shipping",
+                  (int) has_w1_qsa, (int) has_w1_ple, (int) has_w1_embed, GRWS ? 1 : 0);
     head_call.k = &hk;  // residual: the round's last row (bound per call)
     bind_weights("head", 0, hk, head_call.in,
                  { { "residual", io(ACT[1], 0, ROW_B) }, { "scratch", axera_io(HSCR) } });
@@ -1351,6 +1395,7 @@ void qwen38_flash::rebind_decode_active_slot() {
     if (dec_slot_gk  >= 0) dec_in[(size_t) dec_slot_gk]  = axera_io(GK);
     if (dec_slot_gv  >= 0) dec_in[(size_t) dec_slot_gv]  = axera_io(GV);
     if (dec_slot_pst >= 0) dec_in[(size_t) dec_slot_pst] = axera_io(PST);
+    if (has_w1_ple && ple_slot_pst >= 0) ple_call.in[(size_t) ple_slot_pst] = axera_io(PST);
 }
 
 void qwen38_flash::rebind_prefill_gdn(std::vector<call> & cg) {
@@ -1938,10 +1983,13 @@ void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head, const ui
     const int     rows = set;
     const int64_t e    = s + rows_valid;
     GGML_ASSERT(s % PG == 0 && rows_valid > 0 && rows_valid <= rows && e <= man.context);
+    const int     tok_rows  = has_w1_embed ? ROUND : rows;
+    const int     pos_rows  = has_w1_qsa ? (e <= 2048 ? 2048 : ROUND) : rows;
+    const int     fill_rows = std::max(tok_rows, pos_rows);
     int32_t * tok = (int32_t *) TOKR->vir;
     int32_t * pos = (int32_t *) POSR->vir;
     std::vector<int> erows;  // the round's embedding rows
-    for (int i = 0; i < rows; ++i) {
+    for (int i = 0; i < fill_rows; ++i) {
         int32_t t = 0;
         if (i < rows_valid) {
             memcpy(&t, x + (size_t) i * XW, sizeof(t));
@@ -1950,11 +1998,15 @@ void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head, const ui
                 t = 0;
             }
         }
-        tok[i] = t;
-        pos[i] = (int32_t) std::min<int64_t>(s + i, e - 1);  // (padding repeats the last position)
+        if (i < tok_rows) {
+            tok[i] = t;
+        }
+        if (i < pos_rows) {
+            pos[i] = (int32_t) std::min<int64_t>(s + i, e - 1);  // (padding repeats the last position)
+        }
     }
-    TOKR->flush(tok, (size_t) rows * 4);
-    POSR->flush(pos, (size_t) rows * 4);
+    TOKR->flush(tok, (size_t) tok_rows * sizeof(int32_t));
+    POSR->flush(pos, (size_t) pos_rows * sizeof(int32_t));
     const int pages_round = (rows_valid + PG - 1) / PG;
     int32_t * qo = (int32_t *) QO->vir;
     qo[0] = 0, qo[1] = rows_valid;
@@ -1968,17 +2020,22 @@ void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head, const ui
     }
 
     // the QSA variant of the round (its K/V reach and how the round's rows end)
-    std::string qsa;
-    const char * mode = e < GATHER_MIN ? "pm" : e <= 65536 ? "g256" : e <= 131072 ? "g512" : "g1024";
+    std::string       qsa;
     const std::string pre = set == ROUND ? "" : "r" + std::to_string(set) + ".";
-    if (set != ROUND) {
-        qsa = pre + "qsa." + mode;
-    } else if (rows_valid == ROUND) {
-        qsa = s == 0 ? "qsa.tuned" : std::string("qsa.") + mode;
+    if (has_w1_qsa) {
+        qsa = (e <= 2048) ? "qsa.dense" : "qsa.sparse";
     } else {
-        qsa = std::string("qsa.") + mode + ".qo";
+        const char * mode = e < GATHER_MIN ? "pm" : e <= 65536 ? "g256" : e <= 131072 ? "g512" : "g1024";
+        if (set != ROUND) {
+            qsa = pre + "qsa." + mode;
+        } else if (rows_valid == ROUND) {
+            qsa = s == 0 ? "qsa.tuned" : std::string("qsa.") + mode;
+        } else {
+            qsa = std::string("qsa.") + mode + ".qo";
+        }
     }
-    const std::string gdn = pre + "gdn", mg = pre + "moe_gdn", mq = pre + "moe_qsa";
+    const std::string gdn = calls.count(pre + "gdn") ? (pre + "gdn") : "gdn";
+    const std::string mg  = pre + "moe_gdn", mq = pre + "moe_qsa";
     auto & cq = calls.at(qsa);
     auto & cg = calls.at(gdn);
     auto & cmg = calls.at(mg);
@@ -2037,25 +2094,32 @@ void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head, const ui
 
     std::vector<iov> ple_in, ple_out;  // (kept alive until the batch is waited for)
     for (int L = 1; L < NL; ++L) {
-        if (L == 1) {  // PLE over the valid rows: a binary decomposition, the convolution state chained in place
-            ple_in.reserve(16);
-            ple_out.reserve(16);
-            for (int r0 = 0; r0 < rows_valid;) {
-                int len = 1;
-                while (len * 2 <= rows_valid - r0 && len * 2 <= ROUND) {
-                    len *= 2;
+        if (L == 1) {  // PLE over the valid rows: single dynamic-qo_indptr W1 call or shipping binary decomposition
+            if (has_w1_ple) {
+                if (ple_slot_pst >= 0) {
+                    ple_call.in[(size_t) ple_slot_pst] = axera_io(PST);
                 }
-                const kernel & pk = man.get("ple." + std::to_string(len));
-                std::map<std::string, AX_ENGINE_IO_BUFFER_T> rt = {
-                    { "residual", io(ACT[0], (size_t) r0 * ROW_B, (size_t) len * ROW_B) },
-                    { "embedding", io(EMB, (size_t) r0 * H * 2, (size_t) len * H * 2) },
-                    { "conv_state", axera_io(PST) },
-                };
-                ple_in.emplace_back();
-                bind_weights("ple." + std::to_string(len), 0, pk, ple_in.back(), rt);
-                ple_out.push_back({ io(ACT[1], (size_t) r0 * ROW_B, (size_t) len * ROW_B) });
-                b.add(pk, ple_in.back(), ple_out.back(), "qwen38_flash ple");
-                r0 += len;
+                b.add(*ple_call.k, ple_call.in, ple_call.out, "qwen38_flash ple");
+            } else {
+                ple_in.reserve(16);
+                ple_out.reserve(16);
+                for (int r0 = 0; r0 < rows_valid;) {
+                    int len = 1;
+                    while (len * 2 <= rows_valid - r0 && len * 2 <= ROUND) {
+                        len *= 2;
+                    }
+                    const kernel & pk = man.get("ple." + std::to_string(len));
+                    std::map<std::string, AX_ENGINE_IO_BUFFER_T> rt = {
+                        { "residual", io(ACT[0], (size_t) r0 * ROW_B, (size_t) len * ROW_B) },
+                        { "embedding", io(EMB, (size_t) r0 * H * 2, (size_t) len * H * 2) },
+                        { "conv_state", axera_io(PST) },
+                    };
+                    ple_in.emplace_back();
+                    bind_weights("ple." + std::to_string(len), 0, pk, ple_in.back(), rt);
+                    ple_out.push_back({ io(ACT[1], (size_t) r0 * ROW_B, (size_t) len * ROW_B) });
+                    b.add(pk, ple_in.back(), ple_out.back(), "qwen38_flash ple");
+                    r0 += len;
+                }
             }
         }
         if (L % 4 == 3) {
