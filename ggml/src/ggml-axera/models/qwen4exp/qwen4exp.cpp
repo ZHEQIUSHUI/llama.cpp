@@ -2919,7 +2919,7 @@ void qwen4exp::init(const std::map<std::string, ggml_tensor *> & t) {
         if (shared_pages_cmm && n == "pages" && bytes == shared_pages_cmm->size) {
             return axera_cmm_view(shared_pages_cmm.get(), 0, bytes);
         }
-        return axera_cmm_alloc_raw(bytes);
+        return axera_cmm_alloc(bytes);
     };
     for (const auto & [n, bytes] : dyn_pre_b) dyn_pre[n] = alloc_dyn_buf(n, bytes);
     for (const auto & [n, bytes] : dyn_dec_b) dyn_dec[n] = alloc_dyn_buf(n, bytes);
@@ -6888,9 +6888,9 @@ void qwen4exp::init_prefill_opt_kernels() {
                     if (ok && ma_bytes > 0) {
                         pre_gdn_4k.k              = &kg;
                         pre_gdn_4k.max_rows       = layered_plan.page_rows * layered_plan.max_pages;
-                        pre_gdn_4k.mixed_attn_grp = axera_cmm_alloc_raw(ma_bytes);
-                        pre_gdn_4k.dyn_valid      = axera_cmm_alloc_raw(sizeof(int32_t));
-                        pre_gdn_4k.dyn_sa         = axera_cmm_alloc_raw(sizeof(float));
+                        pre_gdn_4k.mixed_attn_grp = axera_cmm_alloc(ma_bytes);
+                        pre_gdn_4k.dyn_valid      = axera_cmm_alloc(sizeof(int32_t));
+                        pre_gdn_4k.dyn_sa         = axera_cmm_alloc(sizeof(float));
                         pre_gdn_4k.ready          = true;
                         GGML_LOG_INFO("axera qwen4exp: multi-page pre_gdn_4096 enabled (max_rows=%d, mixed_attn=%.1f MiB)\n",
                                       pre_gdn_4k.max_rows, ma_bytes / 1048576.0);
@@ -6947,12 +6947,12 @@ void qwen4exp::init_prefill_opt_kernels() {
                     if (ok && max_rows > 0 && qcos_b > 0 && icos_b > 0) {
                         pre_qsa_2k.k           = &kq;
                         pre_qsa_2k.max_rows    = max_rows;
-                        pre_qsa_2k.dyn_q_cos   = axera_cmm_alloc_raw(qcos_b);
-                        pre_qsa_2k.dyn_q_sin   = axera_cmm_alloc_raw(qcos_b);
-                        pre_qsa_2k.dyn_idx_cos = axera_cmm_alloc_raw(icos_b);
-                        pre_qsa_2k.dyn_idx_sin = axera_cmm_alloc_raw(icos_b);
-                        pre_qsa_2k.dyn_prefix  = axera_cmm_alloc_raw(sizeof(int32_t));
-                        pre_qsa_2k.dyn_valid   = axera_cmm_alloc_raw(sizeof(int32_t));
+                        pre_qsa_2k.dyn_q_cos   = axera_cmm_alloc(qcos_b);
+                        pre_qsa_2k.dyn_q_sin   = axera_cmm_alloc(qcos_b);
+                        pre_qsa_2k.dyn_idx_cos = axera_cmm_alloc(icos_b);
+                        pre_qsa_2k.dyn_idx_sin = axera_cmm_alloc(icos_b);
+                        pre_qsa_2k.dyn_prefix  = axera_cmm_alloc(sizeof(int32_t));
+                        pre_qsa_2k.dyn_valid   = axera_cmm_alloc(sizeof(int32_t));
                         pre_qsa_2k.ready       = true;
                         GGML_LOG_INFO("axera qwen4exp: multi-page pre_qsa_dense_2048 enabled (max_rows=%d)\n",
                                       pre_qsa_2k.max_rows);
@@ -7377,8 +7377,8 @@ void qwen4exp::init_ver4_loop40() {
     record_io(head);
     GGML_ASSERT(ver4_res_b == (size_t) ver4_rows * (size_t) branches * (size_t) hidden * sizeof(float));
     GGML_ASSERT(ver4_logits_b == (size_t) ver4_rows * (size_t) vocab * sizeof(float));
-    ver4_res[0] = axera_cmm_alloc_raw(ver4_res_b);
-    ver4_res[1] = axera_cmm_alloc_raw(ver4_res_b);
+    ver4_res[0] = axera_cmm_alloc(ver4_res_b);
+    ver4_res[1] = axera_cmm_alloc(ver4_res_b);
     ver4_logits = axera_cmm_alloc_raw(ver4_logits_b);
     ver4_head_has_argmax = (ver4_top_ids_b == (size_t) ver4_rows * sizeof(int32_t) &&
                             ver4_top_vals_b == (size_t) ver4_rows * sizeof(float));
@@ -7626,9 +7626,9 @@ void qwen4exp::init_mtp() {
     GGML_ASSERT(mtp_h_b == (size_t) branches * (size_t) hidden * sizeof(float));
     GGML_ASSERT(mtp_e_b == (size_t) hidden * sizeof(ggml_bf16_t));
     GGML_ASSERT(mtp_logits_b == (size_t) vocab * sizeof(float));
-    mtp_h[0]       = axera_cmm_alloc_raw(mtp_h_b);
-    mtp_h[1]       = axera_cmm_alloc_raw(mtp_h_b);
-    mtp_e_in       = axera_cmm_alloc_raw(mtp_e_b);
+    mtp_h[0]       = axera_cmm_alloc(mtp_h_b);
+    mtp_h[1]       = axera_cmm_alloc(mtp_h_b);
+    mtp_e_in       = axera_cmm_alloc(mtp_e_b);
     mtp_head_mixed = axera_cmm_alloc(mtp_head_mixed_b);
     mtp_logits     = axera_cmm_alloc_raw(mtp_logits_b);
     mtp_head_has_argmax = (mtp_top_ids_b == sizeof(int32_t) && mtp_top_vals_b == sizeof(float));
@@ -7642,7 +7642,7 @@ void qwen4exp::init_mtp() {
         st_total += bytes;
     }
     for (const auto & [name, bytes] : mtp_dyn_b) {
-        mtp_dyn[name] = axera_cmm_alloc_raw(bytes);
+        mtp_dyn[name] = axera_cmm_alloc(bytes);
     }
     if (mtp_dyn.count("pages")) {
         const int n_pages = (int) (mtp_dyn_b.at("pages") / sizeof(int32_t));
@@ -7860,7 +7860,7 @@ void qwen4exp::ensure_mtp_ready() {
                 if (shared_pages_cmm && name == "pages" && bytes == shared_pages_cmm->size) {
                     dyn_ver[name] = axera_cmm_view(shared_pages_cmm.get(), 0, bytes);
                 } else {
-                    dyn_ver[name] = axera_cmm_alloc_raw(bytes);
+                    dyn_ver[name] = axera_cmm_alloc(bytes);
                 }
             }
         }
@@ -13734,14 +13734,19 @@ void qwen4exp::gather_ngram(const int32_t * tokens, int T, int64_t c0, bool use_
         }
         (void) page_buf;
     });
-    if (direct_pages) {
+    if (direct_pages && nrows > 0) {
         const int first_page = page_base + row_begin / PREFILL_ROWS;
         const int last_page = page_base + (row_begin + nrows - 1) / PREFILL_ROWS;
+        const size_t page_bytes = (size_t) PREFILL_ROWS * ple_row_elems * sizeof(ggml_bf16_t);
         for (int page = first_page; page <= last_page; ++page) {
             axera_cmm * buf = ngram_page_bufs[(size_t) page];
-            const int rows = std::min(PREFILL_ROWS, T - page * PREFILL_ROWS);
+            const int page_row0 = (page - page_base) * PREFILL_ROWS;
+            const int rows = std::max(0, std::min(PREFILL_ROWS, T - page_row0));
             const size_t bytes = (size_t) rows * ple_row_elems * sizeof(ggml_bf16_t);
-            flush_range(*buf, (*buf)->vir, bytes);
+            if (bytes < page_bytes) {
+                std::memset((uint8_t *) (*buf)->vir + bytes, 0, page_bytes - bytes);
+            }
+            flush_range(*buf, (*buf)->vir, page_bytes);
         }
     }
     convert_timer.stop();
