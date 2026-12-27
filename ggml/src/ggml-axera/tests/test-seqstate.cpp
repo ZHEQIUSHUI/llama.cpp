@@ -503,13 +503,72 @@ void scenarios() {
             run_ext_prefill(32, 20);
             P.feed(52, 1, "decode after packed continuation");
 
-            // Case 3: c0=0, multi-page partial (T=37), followed by decode + slim checkpoint round-trip
-            run_ext_prefill(0, 37);
-            P.feed(37, 1, "decode after packed multi-page partial");
+            // Case 3: c0=0, multi-page partial (T=37) split at lastp=32 (Phase 1 full pages + Phase 2 partial tail)
+            // Mirrors run_prefill_packed two-phase wave: Turn 2 mid-page LCP rewind/replay MUST hit restart point (zero MISS)!
+            run_ext_prefill(0, 32);
+            REQUIRE(PS.current().cell == 32 && PS.current().rows == 0 && PS.current().prompt,
+                    "phase 1 must save restart point at page boundary 32");
+            run_ext_prefill(32, 5);
+            REQUIRE(PS.current().cell == 32 && PS.current().rows == 5 && PS.current().prompt,
+                    "phase 2 must record partial tail rows at page boundary 32");
+            // Decode across the next page boundary (37 -> 55, crossing cell 48), then rewind to Turn 1's mid-page LCP (cell 35)!
+            for (int i = 0; i < 18; ++i) {
+                P.feed(P.H.len(), 1, "decode after split packed multi-page");
+            }
+            P.feed(35, 6, "Turn-2 mid-page LCP rewind after packed multi-page");
+            REQUIRE(!strcmp(PS.path(), "rewind"), "Turn-2 mid-page LCP after packed prefill ran as '%s' instead of rewind", PS.path());
+
+            // Case 4: slim checkpoint round-trip after split packed multi-page (T=37 = 32 + 5) + mid-page rewind
+            run_ext_prefill(0, 32);
+            run_ext_prefill(32, 5);
             std::vector<uint8_t> pblob(PS.size(true));
             REQUIRE(pblob.size() > 0 && PS.write(pblob.data(), pblob.size(), true) == pblob.size(), "packed ckpt write");
+            for (int i = 0; i < 20; ++i) {
+                P.feed(P.H.len(), 1, "decode before packed ckpt restore");
+            }
             REQUIRE(PS.read(pblob.data(), pblob.size()) == pblob.size(), "packed ckpt read");
-            P.feed(38, 1, "decode after packed ckpt restore");
+            P.H.cut(37);
+            P.feed(37, 8, "Turn-2 continuation after packed slim ckpt restore");
+            REQUIRE(!strcmp(PS.path(), "replay"), "packed slim ckpt restore ran as '%s' instead of replay", PS.path());
+
+            // Case 5: tail_len == 1 edge case (T=33 = 32 + 1) + rewind to page boundary 32
+            run_ext_prefill(0, 32);
+            run_ext_prefill(32, 1);
+            REQUIRE(PS.current().cell == 32 && PS.current().rows == 1 && PS.current().prompt,
+                    "tail_len==1 must keep restart point at 32");
+            P.feed(33, 5, "Turn-2 replay after tail_len==1 packed prefill");
+            REQUIRE(!strcmp(PS.path(), "replay"), "tail_len==1 Turn-2 ran as '%s' instead of replay", PS.path());
+
+            // Case 6: explicit lastp_image snapshot passed directly to commit_external_prefill_done
+            {
+                const int64_t c0 = 0;
+                const int     T  = 37;
+                REQUIRE(PS.commit_external_prefill_prepare(c0, T), "direct snap prepare failed");
+                P.H.cut(0);
+                std::vector<uint16_t> ex((size_t) T * W);
+                std::vector<int32_t>  ep((size_t) T * 4);
+                for (int r = 0; r < T; ++r) {
+                    for (int w = 0; w < W; ++w) ex[(size_t) r * W + w] = (uint16_t) (r + w + 101);
+                    for (int a = 0; a < 4; ++a) ep[(size_t) r * 4 + a] = r;
+                }
+                std::vector<uint8_t> snap_img(sizeof(image));
+                seq_snap sn{};
+                sn.cell = 32;
+                sn.dst  = snap_img.data();
+                P.M.out.assign((size_t) T, 0);
+                REQUIRE(P.M.seq_run_pages(c0, T, ex.data(), ep.data(), 0, &sn), "direct snap run_pages failed");
+                if (sn.deferred) {
+                    REQUIRE(P.M.seq_snap_fetch(snap_img.data()), "direct snap fetch failed");
+                }
+                PS.commit_external_prefill_done(c0, T, ex.data(), ep.data(), snap_img.data());
+                for (int r = 0; r < T; ++r) {
+                    P.H.add(ex.data() + (size_t) r * W, ep.data() + (size_t) r * 4);
+                }
+                REQUIRE(PS.current().cell == 32 && PS.current().rows == 5 && PS.current().prompt,
+                        "explicit lastp_image must install restart point at 32");
+                P.feed(34, 7, "Turn-2 rewind after explicit lastp_image");
+                REQUIRE(!strcmp(PS.path(), "rewind"), "explicit lastp_image rewind ran as '%s'", PS.path());
+            }
         }
     }
 }

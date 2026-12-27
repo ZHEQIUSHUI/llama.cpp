@@ -713,8 +713,10 @@ bool seqstate::commit_external_prefill_prepare(int64_t c0, int T) {
     return true;
 }
 
-void seqstate::commit_external_prefill_done(int64_t c0, int T, const uint16_t * x, const int32_t * p4) {
+void seqstate::commit_external_prefill_done(int64_t c0, int T, const uint16_t * x, const int32_t * p4,
+                                            const uint8_t * lastp_image) {
     const int     PG      = caps.page;
+    const size_t  W       = (size_t) caps.width;
     const int64_t end     = c0 + T;
     const int64_t lastp   = end - end % PG;
     const bool    partial = end != lastp;
@@ -728,6 +730,17 @@ void seqstate::commit_external_prefill_done(int64_t c0, int T, const uint16_t * 
         begin_page(end, -1);
         cur.prompt = true;
     } else if (lastp == c0) {
+        cur.prompt = true;
+        state_cell = end;
+    } else if (lastp_image) {
+        retire_cur();
+        cur          = take();
+        cur.cell     = lastp;
+        cur.deferred = false;
+        cur.image.resize(caps.image_bytes);
+        memcpy(cur.image.data(), lastp_image, caps.image_bytes);
+        const int b = (int) (lastp - c0);
+        record(x ? x + (size_t) b * W : nullptr, p4 + (size_t) b * 4, b, (int) (end - lastp));
         cur.prompt = true;
         state_cell = end;
     } else {

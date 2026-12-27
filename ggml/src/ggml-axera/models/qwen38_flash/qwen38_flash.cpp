@@ -739,7 +739,8 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
                                          const int32_t * p4, bool mr, ggml_tensor * logits,
                                          const int * graph_to_out, multi_argmax_sink * sink);
     ggml_status run_prefill_packed(const std::vector<slot_run> & wave, ggml_tensor * logits,
-                                   const int * graph_to_out, multi_argmax_sink * sink);
+                                   const int * graph_to_out, multi_argmax_sink * sink,
+                                   const std::vector<int> * tail_rem_after = nullptr);
     size_t image_bytes() const { return GST->size + GQ->size + GK->size + GV->size + PST->size; }
 };
 
@@ -5981,7 +5982,8 @@ ggml_status qwen38_flash::run_df2_verify_4x8_chunk(const slot_run * chunk, int S
 }
 
 ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave, ggml_tensor * logits,
-                                             const int * graph_to_out, multi_argmax_sink * sink) {
+                                             const int * graph_to_out, multi_argmax_sink * sink,
+                                             const std::vector<int> * tail_rem_after) {
     GGML_ASSERT(packed_prefill_ready && wave.size() >= 2 && wave.size() <= (size_t) MAX_SLOTS);
     axera_timer tp("prefill packed");
 
@@ -6002,6 +6004,8 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
         int     p0      = 0;   // starting 256-row page offset inside ACT[0]/ACT[1]/EMB
         int     pages   = 0;
         int     out_dst = -1;  // graph output row for final token (len - 1), or -1
+        int64_t tail_rem      = 0;  // remaining rows of this prompt in split Phase 2 tail (0 if final piece)
+        int64_t saved_df2_rem = 0;  // original df2.prefill_rem_after preserved across split Phase 1 -> Phase 2
         int     tap_r0  = 0;
         int     tap_n   = 0;
         std::array<std::vector<uint16_t>, 5> tap_buf;
@@ -6067,15 +6071,19 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
         record_pos_hist(c0, rn.len, rp_base);
         rope_rows(c0, rn.len, rp_base);
 
+        const int64_t slot_tail_rem = (tail_rem_after && ii < (int) tail_rem_after->size())
+                                          ? (*tail_rem_after)[(size_t) ii] : 0;
         packed_slot ps;
-        ps.slot    = rn.slot;
-        ps.r0      = rn.r0;
-        ps.len     = rn.len;
-        ps.c0      = c0;
-        ps.e       = e;
-        ps.p0      = total_pages;
-        ps.pages   = (rn.len + PG - 1) / PG;
-        ps.out_dst = graph_to_out ? graph_to_out[rn.r0 + rn.len - 1] : -1;
+        ps.slot          = rn.slot;
+        ps.r0            = rn.r0;
+        ps.len           = rn.len;
+        ps.c0            = c0;
+        ps.e             = e;
+        ps.p0            = total_pages;
+        ps.pages         = (rn.len + PG - 1) / PG;
+        ps.tail_rem      = slot_tail_rem;
+        ps.saved_df2_rem = df2.prefill_rem_after;
+        ps.out_dst       = (slot_tail_rem > 0 || !graph_to_out) ? -1 : graph_to_out[rn.r0 + rn.len - 1];
         ps.p_gst   = GST.get();
         ps.p_gq    = GQ.get();
         ps.p_gk    = GK.get();
@@ -6140,8 +6148,8 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
         qi_ii[1] = (int32_t) ((e + PG - 1) / PG);
         pack_QIND->flush(qi_ii, AXERA_ALIGNMENT);
 
-        // DFlash2 5-layer tap window for this slot
-        df2.prompt_end_cell = e + df2.prefill_rem_after;
+        // DFlash2 5-layer tap window for this slot (include split tail_rem so taps cover exact final 2048 prompt cells)
+        df2.prompt_end_cell = e + ps.saved_df2_rem + ps.tail_rem;
         if (df2.active && !warmup_active() && !dummy_active() && df2.prompt_end_cell > 0) {
             const int64_t tap_lo = std::max<int64_t>(c0, df2.prompt_end_cell - q38fn_dflash2::DF2_KV_SLOTS);
             if (tap_lo < e) {
@@ -6367,7 +6375,7 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
                                           xb_buf.data() + (size_t) ps.r0 * XW,
                                           p4_buf.data() + (size_t) ps.r0 * 4);
         last_was_mrope        = false;
-        df2.prefill_rem_after = 0;
+        df2.prefill_rem_after = (ps.tail_rem > 0) ? ps.saved_df2_rem : 0;
         df2.prompt_end_cell   = -1;
     }
     return GGML_STATUS_SUCCESS;
@@ -6904,41 +6912,108 @@ ggml_status qwen38_flash::compute(ggml_cgraph * g) {
                 ++n_pack_elig;
             }
             if (n_pack_elig >= 2) {
+                // Split multi-page partial runs (len > PG && len % PG != 0) into:
+                //   Phase 1: full-page prefix [c0 .. lastp) -> saves exact page-boundary restart checkpoint at lastp
+                //   Phase 2: 1-page partial tail [lastp .. end) -> records tail rows into cur at lastp (100% LCP hit)
                 constexpr int MAX_PACK_PAGES = ROUND / PG;  // 16 pages = 4096 rows
-                std::vector<slot_run> leftover;
-                std::vector<slot_run> cur_wave;
+                struct pack_entry {
+                    slot_run orig;
+                    slot_run head;
+                    slot_run tail;
+                };
+                std::vector<slot_run>   leftover;
+                std::vector<pack_entry> cur_wave;
+                std::vector<slot_run>   phase2_tails;
                 int cur_pages = 0;
-                auto flush_wave = [&]() -> bool {
+                auto flush_phase1 = [&]() -> bool {
                     if (cur_wave.size() >= 2) {
-                        const ggml_status st = run_prefill_packed(cur_wave, logits, graph_to_out.data(), &sink);
+                        std::vector<slot_run> runs1;
+                        std::vector<int>      rem1;
+                        runs1.reserve(cur_wave.size());
+                        rem1.reserve(cur_wave.size());
+                        for (const auto & e : cur_wave) {
+                            runs1.push_back(e.head);
+                            rem1.push_back(e.tail.len);
+                        }
+                        const ggml_status st = run_prefill_packed(runs1, logits, graph_to_out.data(), &sink, &rem1);
+                        if (st == GGML_STATUS_SUCCESS) {
+                            for (const auto & e : cur_wave) {
+                                if (e.tail.len > 0) {
+                                    phase2_tails.push_back(e.tail);
+                                }
+                            }
+                        }
                         cur_wave.clear();
                         cur_pages = 0;
                         return st == GGML_STATUS_SUCCESS;
                     }
-                    for (const auto & x : cur_wave) {
-                        leftover.push_back(x);
+                    // Singleton cannot pack: push original unsplit run back to seq_queue (preserves seq_snap)
+                    for (const auto & e : cur_wave) {
+                        leftover.push_back(e.orig);
                     }
                     cur_wave.clear();
                     cur_pages = 0;
                     return true;
                 };
                 for (size_t i = 0; i < seq_queue.size() && ok; ++i) {
+                    const slot_run & rn = seq_queue[i];
                     if (!can_pack[i]) {
-                        leftover.push_back(seq_queue[i]);
+                        leftover.push_back(rn);
                         continue;
                     }
-                    const int rp = (seq_queue[i].len + PG - 1) / PG;
-                    if (cur_pages + rp > MAX_PACK_PAGES && !cur_wave.empty()) {
-                        if (!flush_wave()) {
+                    pack_entry pe;
+                    pe.orig = rn;
+                    if (rn.len > PG && (rn.len % PG) != 0) {
+                        const int full_len = (rn.len / PG) * PG;
+                        pe.head = { rn.slot, rn.r0, full_len };
+                        pe.tail = { rn.slot, rn.r0 + full_len, rn.len - full_len };
+                    } else {
+                        pe.head = rn;
+                        pe.tail = { rn.slot, 0, 0 };
+                    }
+                    const int hp = (pe.head.len + PG - 1) / PG;
+                    if (cur_pages + hp > MAX_PACK_PAGES && !cur_wave.empty()) {
+                        if (!flush_phase1()) {
                             ok = false;
                             break;
                         }
                     }
-                    cur_wave.push_back(seq_queue[i]);
-                    cur_pages += rp;
+                    cur_wave.push_back(pe);
+                    cur_pages += hp;
                 }
-                if (ok && !flush_wave()) {
+                if (ok && !flush_phase1()) {
                     ok = false;
+                }
+                if (ok && !phase2_tails.empty()) {
+                    std::vector<slot_run> t_wave;
+                    int t_pages = 0;
+                    auto flush_phase2 = [&]() -> bool {
+                        if (t_wave.size() >= 2) {
+                            const ggml_status st = run_prefill_packed(t_wave, logits, graph_to_out.data(), &sink, nullptr);
+                            t_wave.clear();
+                            t_pages = 0;
+                            return st == GGML_STATUS_SUCCESS;
+                        }
+                        for (const auto & x : t_wave) {
+                            leftover.push_back(x);
+                        }
+                        t_wave.clear();
+                        t_pages = 0;
+                        return true;
+                    };
+                    for (const auto & trn : phase2_tails) {
+                        if (t_pages + 1 > MAX_PACK_PAGES && !t_wave.empty()) {
+                            if (!flush_phase2()) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        t_wave.push_back(trn);
+                        t_pages += 1;
+                    }
+                    if (ok && !flush_phase2()) {
+                        ok = false;
+                    }
                 }
                 seq_queue.swap(leftover);
             }

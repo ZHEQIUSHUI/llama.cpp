@@ -124,7 +124,8 @@ class seqstate {
     void    commit_external_done(int64_t c0, int T, const uint16_t * x, const int32_t * p4, bool is_verify);
     // Multi-slot packed prefill helpers: keep seqstate cell & restart points consistent across packed page waves.
     bool    commit_external_prefill_prepare(int64_t c0, int T);
-    void    commit_external_prefill_done(int64_t c0, int T, const uint16_t * x, const int32_t * p4);
+    void    commit_external_prefill_done(int64_t c0, int T, const uint16_t * x, const int32_t * p4,
+                                         const uint8_t * lastp_image = nullptr);
 
     int64_t      cell() const { return state_cell; }       // the cell the state is before; -1: only restart points
     const char * path() const { return last_path; }        // how the last batch ran (logs, tests)
