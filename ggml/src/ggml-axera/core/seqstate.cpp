@@ -664,4 +664,82 @@ void seqstate::commit_external_done(int64_t c0, int T, const uint16_t * x, const
     check();
 }
 
+bool seqstate::commit_external_prefill_prepare(int64_t c0, int T) {
+    const int PG = caps.page;
+    if (T <= 0 || c0 < 0 || (c0 % PG) != 0 || c0 + T > caps.cells) {
+        return false;
+    }
+    if (ver_c0 >= 0) {
+        if (c0 != 0 && c0 >= ver_c0 + caps.verify_min_keep && c0 <= ver_c0 + ver_T) {
+            m.seq_verify_keep((int) (c0 - ver_c0));
+            state_cell = c0;
+            if (c0 < ver_c0 + ver_T) {
+                truncate_to(c0);
+            }
+        } else if (c0 != 0) {
+            state_cell = -1;
+        }
+        ver_c0 = -1;
+        ver_T  = 0;
+    }
+    if (c0 == 0) {
+        forget();
+        m.seq_state_load(nullptr);
+        m.seq_new_sequence();
+        state_cell = 0;
+    } else {
+        if (state_cell != c0) {
+            return false;
+        }
+        if (!materialize(cur)) {
+            state_cell = -1;
+            return false;
+        }
+        for (size_t i = 0; i < kept.size();) {
+            if (materialize(kept[i])) {
+                ++i;
+            } else {
+                give(std::move(kept[i]));
+                kept.erase(kept.begin() + (long) i);
+            }
+        }
+    }
+    const int64_t end     = c0 + T;
+    const int64_t lastp   = end - end % PG;
+    const bool    partial = end != lastp;
+    if (!(cur.cell == c0 && cur.rows == 0) && ((partial && lastp == c0) || c0 == 0)) {
+        begin_page(c0, -1);
+    }
+    return true;
+}
+
+void seqstate::commit_external_prefill_done(int64_t c0, int T, const uint16_t * x, const int32_t * p4) {
+    const int     PG      = caps.page;
+    const int64_t end     = c0 + T;
+    const int64_t lastp   = end - end % PG;
+    const bool    partial = end != lastp;
+    last_path             = "prefill_packed";
+    if (cur.cell == c0 && cur.rows == 0) {
+        const int fill = std::min(T, PG);
+        record(x, p4, 0, fill);
+    }
+    if (!partial) {
+        state_cell = end;
+        begin_page(end, -1);
+        cur.prompt = true;
+    } else if (lastp == c0) {
+        cur.prompt = true;
+        state_cell = end;
+    } else {
+        if (cur.cell >= 0) {
+            cur.prompt = true;
+            retire_cur();
+        }
+        state_cell = end;
+    }
+    ver_c0 = -1;
+    ver_T  = 0;
+    check();
+}
+
 }  // namespace axera

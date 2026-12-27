@@ -460,6 +460,57 @@ void scenarios() {
         F.feed(0, 40, "prompt before a forced miss");
         REQUIRE(FS.feed(10, 1, x.data(), p.data()) == SEQ_MISS, "GGML_AXERA_SEQ_FORCE_MISS did not miss");
         F.feed(0, 41, "after a forced miss");
+
+        // external packed prefill: c0==0 single partial, full pages, multi-page partial, and c0>0 continuation + decode
+        {
+            runner P;
+            P.rng.seed(7);
+            P.M.caps = { 16, W, sizeof(image), 4096, 4, 1, true };
+            P.M.kv.assign(4096, 0);
+            P.M.rng = &P.rng;
+            P.cfg   = { 2, 0, true, 0 };
+            seqstate PS(P.M, P.cfg);
+            P.S = &PS;
+
+            auto run_ext_prefill = [&](int64_t c0, int T) {
+                REQUIRE(PS.commit_external_prefill_prepare(c0, T), "ext prefill prepare failed at c0=%lld T=%d",
+                        (long long) c0, T);
+                if (c0 == 0) {
+                    P.H.cut(0);
+                }
+                std::vector<uint16_t> ex((size_t) T * W);
+                std::vector<int32_t>  ep((size_t) T * 4);
+                for (int r = 0; r < T; ++r) {
+                    for (int w = 0; w < W; ++w) ex[(size_t) r * W + w] = (uint16_t) (c0 + r + w + 1);
+                    for (int a = 0; a < 4; ++a) ep[(size_t) r * 4 + a] = (int32_t) (c0 + r);
+                }
+                P.M.out.assign((size_t) T, 0);
+                REQUIRE(P.M.seq_run_pages(c0, T, ex.data(), ep.data(), 0, nullptr), "ext prefill run_pages failed");
+                PS.commit_external_prefill_done(c0, T, ex.data(), ep.data());
+                REQUIRE(PS.cell() == c0 + T, "ext prefill cell mismatch");
+                for (int r = 0; r < T; ++r) {
+                    P.H.add(ex.data() + (size_t) r * W, ep.data() + (size_t) r * 4);
+                }
+            };
+
+            // Case 1: c0=0, partial within page 0 (T=10 < 16), followed by decode + rewind to cell 5
+            run_ext_prefill(0, 10);
+            P.feed(10, 1, "decode after packed partial");
+            P.feed(5, 1, "rewind inside page 0 after packed partial");
+
+            // Case 2: c0=0, exact full pages (T=32 = 2*16), followed by c0=32 continuation (T=20 > 16) + decode
+            run_ext_prefill(0, 32);
+            run_ext_prefill(32, 20);
+            P.feed(52, 1, "decode after packed continuation");
+
+            // Case 3: c0=0, multi-page partial (T=37), followed by decode + slim checkpoint round-trip
+            run_ext_prefill(0, 37);
+            P.feed(37, 1, "decode after packed multi-page partial");
+            std::vector<uint8_t> pblob(PS.size(true));
+            REQUIRE(pblob.size() > 0 && PS.write(pblob.data(), pblob.size(), true) == pblob.size(), "packed ckpt write");
+            REQUIRE(PS.read(pblob.data(), pblob.size()) == pblob.size(), "packed ckpt read");
+            P.feed(38, 1, "decode after packed ckpt restore");
+        }
     }
 }
 
