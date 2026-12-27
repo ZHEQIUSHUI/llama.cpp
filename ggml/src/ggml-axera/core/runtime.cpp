@@ -539,20 +539,31 @@ void axera_keep_mapped(const ggml_tensor * t) {
     madvise((void *) a, b - a, MADV_WILLNEED);
 }
 
-// CMM total / free from /proc/ax_proc/mem_cmm_info (sum over partitions)
+// CMM total / free from /proc/ax_proc/mem_cmm_info.
+// AX_SYS_MemAlloc / MemAllocCached allocate from the NAME="anonymous" partition;
+// dedicated partitions such as NAME="adaptive" (1 GiB on AX8860P) are unusable
+// by ordinary allocations and must not inflate reported free/total CMM.
 void axera_cmm_memory(size_t * free, size_t * total) {
     *free  = 0;
     *total = 0;
     std::ifstream f("/proc/ax_proc/mem_cmm_info");
     std::string   line;
+    size_t all_total  = 0, all_free  = 0;
+    size_t anon_total = 0, anon_free = 0;
+    bool   in_anon    = false;
     while (std::getline(f, line)) {
         size_t p = line.find("PARTITION:");
         if (p != std::string::npos) {
+            in_anon = line.find("NAME=\"anonymous\"", p) != std::string::npos;
             const size_t s = line.find("Size=", p);
             if (s != std::string::npos) {
-                const size_t kb = std::strtoull(line.c_str() + s + 5, nullptr, 10);
-                *total += kb * 1024;
-                *free += kb * 1024;
+                const size_t bytes = (size_t) std::strtoull(line.c_str() + s + 5, nullptr, 10) * 1024ULL;
+                all_total += bytes;
+                all_free  += bytes;
+                if (in_anon) {
+                    anon_total += bytes;
+                    anon_free  += bytes;
+                }
             }
             continue;
         }
@@ -560,9 +571,20 @@ void axera_cmm_memory(size_t * free, size_t * total) {
         if (p != std::string::npos) {
             const size_t c = line.find("Cur=", p);
             if (c != std::string::npos) {
-                *free -= std::min(*free, (size_t) std::strtoull(line.c_str() + c + 4, nullptr, 10));
+                const size_t cur = (size_t) std::strtoull(line.c_str() + c + 4, nullptr, 10);
+                all_free -= std::min(all_free, cur);
+                if (in_anon) {
+                    anon_free -= std::min(anon_free, cur);
+                }
             }
         }
+    }
+    if (anon_total > 0) {
+        *total = anon_total;
+        *free  = anon_free;
+    } else {
+        *total = all_total;
+        *free  = all_free;
     }
 }
 

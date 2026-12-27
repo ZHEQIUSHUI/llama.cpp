@@ -1271,7 +1271,9 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     const bool published = publish_argmax && axera::argmax_publish(pids.data(), pvals.data(), T, logits->data,
                                                                    (size_t) logits->nb[1]);
     const int full_rows = (T / R) * R;
-    if (published && axera::argmax_wanted()) {
+    // Skipping full-row invalidate is safe only after argmax_publish() succeeds AND llama_context
+    // will directly alias logits.data = t_logits->data (sole sorted ubatch with all tokens outputting).
+    if (published && axera::argmax_wanted() && axera::argmax_direct_alias_ok()) {
         // Greedy sampler only reads row[pids[r]] in argmax_take() to confirm freshness;
         // invalidating just that 64-byte cache line per row avoids an 8 MB full-logits invalidate.
         const uintptr_t base = (uintptr_t) dctx->vir;

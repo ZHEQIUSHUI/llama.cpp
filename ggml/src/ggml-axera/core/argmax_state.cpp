@@ -1,11 +1,14 @@
 #include "argmax_state.h"
-#include "../core/runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iterator>
 #include <mutex>
 #include <vector>
+
+// Provided by core/runtime.cpp (declared directly to keep argmax_state free of private SDK headers).
+extern std::atomic<uint64_t> axera_graph_epoch;
 
 namespace axera {
 namespace {
@@ -22,6 +25,8 @@ struct state {
     };
     mutable std::mutex   mu;
     bool                 enabled = false;
+    bool                 ubatch_publish_ok = true;
+    bool                 ubatch_direct_alias_ok = true;
     int32_t              R = 0;
     std::vector<publication> pubs;
     std::vector<int32_t> suppress;
@@ -347,7 +352,9 @@ int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
 void argmax_reset() {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
-    v.enabled = false;
+    v.enabled                = false;
+    v.ubatch_publish_ok      = true;
+    v.ubatch_direct_alias_ok = true;
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
@@ -374,6 +381,19 @@ void argmax_set_batch_mode(int mode) {
     }
 }
 
+void argmax_set_ubatch_mode(bool publish_ok, bool direct_alias_ok) {
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    v.ubatch_publish_ok      = publish_ok;
+    v.ubatch_direct_alias_ok = publish_ok && direct_alias_ok;
+}
+
+bool argmax_direct_alias_ok() {
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    return v.ubatch_direct_alias_ok;
+}
+
 bool argmax_has_suppress() {
     if (t_argmax_batch_mode == 1) {
         return false;
@@ -387,11 +407,14 @@ bool argmax_wanted() {
     if (!t_argmax_direct_ok || t_argmax_batch_mode == 0) {
         return false;
     }
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    if (!v.ubatch_publish_ok) {
+        return false;
+    }
     if (t_argmax_batch_mode == 1) {
         return true;
     }
-    state & v = s();
-    std::lock_guard<std::mutex> lk(v.mu);
     return v.enabled;
 }
 
@@ -401,7 +424,7 @@ bool argmax_can_publish(const int32_t * ids, int32_t rows) {
     }
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
-    if ((t_argmax_batch_mode < 0 && !v.enabled) || !ids || rows <= 0 || rows > v.R) {
+    if (!v.ubatch_publish_ok || (t_argmax_batch_mode < 0 && !v.enabled) || !ids || rows <= 0 || rows > v.R) {
         return false;
     }
     if (t_argmax_batch_mode != 1) {
@@ -426,6 +449,12 @@ bool argmax_publish(const int32_t * ids, const float * logits, int32_t rows, con
     auto drop_rows = [&]() {
         v.pubs.erase(std::remove_if(v.pubs.begin(), v.pubs.end(), same_rows), v.pubs.end());
     };
+    if (!v.ubatch_publish_ok) {
+        // Multi-ubatch or reordered logical batch: drop any stale publication for this logits buffer
+        // and force full-logits materialization instead of ubatch-local argmax publication.
+        drop_rows();
+        return false;
+    }
     if (t_argmax_batch_mode != 1) {
         for (int32_t r = 0; r < rows; ++r) {
             if (std::binary_search(v.suppress.begin(), v.suppress.end(), ids[r])) {

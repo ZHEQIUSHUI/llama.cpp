@@ -17,6 +17,8 @@ int  argmax_configure(bool enabled, const int32_t * ids, int32_t n);
 void argmax_reset();
 void argmax_set_direct_ok(bool ok);
 void argmax_set_batch_mode(int mode);
+void argmax_set_ubatch_mode(bool publish_ok, bool direct_alias_ok);
+bool argmax_direct_alias_ok();
 bool argmax_has_suppress();
 bool argmax_wanted();
 bool argmax_can_publish(const int32_t * ids, int32_t rows);

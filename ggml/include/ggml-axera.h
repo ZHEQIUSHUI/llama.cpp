@@ -88,6 +88,10 @@ typedef struct ggml_axera_argmax {
     // Optional hint for T=1 single-slot decode while DFlash2 is active: route directly to native dec_loop40
     // (avoiding Verify8 T=1 overhead during low-acceptance adaptive fallback).
     void (*dflash2_set_bypass_t1)(int bypass);
+    // per-ubatch hint from llama_context::decode:
+    //   publish_ok      = 1 iff this is the sole ubatch of the logical batch and output rows need no reorder swaps
+    //   direct_alias_ok = 1 iff publish_ok and llama_context aliases logits.data = t_logits->data (no host copy)
+    void (*set_ubatch_mode)(int publish_ok, int direct_alias_ok);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address

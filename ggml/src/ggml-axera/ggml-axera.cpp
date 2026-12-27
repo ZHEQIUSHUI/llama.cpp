@@ -632,6 +632,10 @@ static void argmax_dflash2_set_bypass_t1_c(int bypass) {
     axera::dflash2_set_bypass_t1(bypass != 0);
 }
 
+static void argmax_set_ubatch_mode_c(int publish_ok, int direct_alias_ok) {
+    axera::argmax_set_ubatch_mode(publish_ok != 0, direct_alias_ok != 0);
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -655,6 +659,7 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .dflash2_set_prefill_rem_seq = */ argmax_dflash2_set_prefill_rem_seq_c,
     /* .dflash2_has_8x4 = */ argmax_dflash2_has_8x4_c,
     /* .dflash2_set_bypass_t1 = */ argmax_dflash2_set_bypass_t1_c,
+    /* .set_ubatch_mode = */ argmax_set_ubatch_mode_c,
 };
 
 static int dflash_active_c() {
@@ -870,7 +875,7 @@ static int ggml_backend_axera_sched_reserve_outputs(void) {
 }
 
 static bool ggml_backend_axera_q4e_stub_ok(const void * anchor_data) {
-    return axera::qwen4exp_stub_ok(anchor_data);
+    return axera::qwen4exp_stub_ok(anchor_data) || axera::qwen38_flash_stub_ok(anchor_data);
 }
 
 static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const char * name) {
