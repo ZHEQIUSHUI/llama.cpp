@@ -60,13 +60,16 @@ struct gguf_file {
 };
 
 struct model_spec {
-    int               n_layers   = 40;
-    int               n_gdn      = 30;
-    int               n_qsa      = 10;
-    int               ple_layer  = 1;
-    int               hidden     = 2048;
-    int               branches   = 4;
-    int               vocab      = 248320;
+    int               n_layers     = 40;
+    int               n_gdn        = 30;
+    int               n_qsa        = 10;
+    int               ple_layer    = 1;
+    int               hidden       = 2048;
+    int               branches     = 4;
+    int               vocab        = 248320;
+    bool              qsa_nvfp4    = false;
+    bool              shared_nvfp4 = false;
+    bool              hc_nvfp4     = false;
     std::vector<bool> layer_qsa;  // size == n_layers
 };
 

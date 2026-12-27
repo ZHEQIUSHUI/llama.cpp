@@ -580,31 +580,48 @@ std::map<std::string, size_t> compute_main_bank_sizes(const std::map<std::string
     const main_geom g = derive_main_geom(t, spec);
     std::map<std::string, size_t> m;
     auto add = [&](const char * name, size_t bytes) { m[name] = bytes; };
+    auto add_nv = [&](const char * base, int64_t count, int64_t rows, int64_t K) {
+        m[base]                          = (size_t) count * (size_t) rows * (size_t) (K / 2);
+        m[std::string(base) + "_scale"]  = (size_t) count * (size_t) rows * (size_t) (K / 16);
+        m[std::string(base) + "_scale2"] = (size_t) count * 4;
+    };
 
     // Final HC & lm_head
     add("final_hc_norm",        (size_t) g.hc_dim * 4);
-    add("final_hc_down",        (size_t) g.hc_lr * g.hc_dim);
-    add("final_hc_down_scale",  (size_t) g.hc_lr * (g.hc_dim / 32));
-    add("final_hc_up",          (size_t) g.hc_dim * g.hc_lr);
-    add("final_hc_up_scale",    (size_t) g.hc_dim * (g.hc_lr / 32));
+    if (spec.hc_nvfp4) {
+        add_nv("final_hc_down", 1, g.hc_lr,  g.hc_dim);
+        add_nv("final_hc_up",   1, g.hc_dim, g.hc_lr);
+    } else {
+        add("final_hc_down",        (size_t) g.hc_lr * g.hc_dim);
+        add("final_hc_down_scale",  (size_t) g.hc_lr * (g.hc_dim / 32));
+        add("final_hc_up",          (size_t) g.hc_dim * g.hc_lr);
+        add("final_hc_up_scale",    (size_t) g.hc_dim * (g.hc_lr / 32));
+    }
     add("lm_head",              (size_t) g.V * g.H);
     add("lm_head_scale",        (size_t) g.V * (g.H / 32));
 
     // Per-layer HC (attn & ffn)
     add("hc_attn_norm",         (size_t) g.L * g.hc_dim * 4);
     add("hc_attn_inject",       (size_t) g.L * g.B * g.hc_dim * 2);
-    add("hc_attn_down",         (size_t) g.L * g.hc_lr * g.hc_dim);
-    add("hc_attn_down_scale",   (size_t) g.L * g.hc_lr * (g.hc_dim / 32));
-    add("hc_attn_up",           (size_t) g.L * g.hc_dim * g.hc_lr);
-    add("hc_attn_up_scale",     (size_t) g.L * g.hc_dim * (g.hc_lr / 32));
     add("hc_ffn_norm",          (size_t) g.L * g.hc_dim * 4);
     add("hc_ffn_inject",        (size_t) g.L * g.B * g.hc_dim * 2);
-    add("hc_ffn_down",          (size_t) g.L * g.hc_lr * g.hc_dim);
-    add("hc_ffn_down_scale",    (size_t) g.L * g.hc_lr * (g.hc_dim / 32));
-    add("hc_ffn_up",            (size_t) g.L * g.hc_dim * g.hc_lr);
-    add("hc_ffn_up_scale",      (size_t) g.L * g.hc_dim * (g.hc_lr / 32));
+    if (spec.hc_nvfp4) {
+        add_nv("hc_attn_down", g.L, g.hc_lr,  g.hc_dim);
+        add_nv("hc_attn_up",   g.L, g.hc_dim, g.hc_lr);
+        add_nv("hc_ffn_down",  g.L, g.hc_lr,  g.hc_dim);
+        add_nv("hc_ffn_up",    g.L, g.hc_dim, g.hc_lr);
+    } else {
+        add("hc_attn_down",         (size_t) g.L * g.hc_lr * g.hc_dim);
+        add("hc_attn_down_scale",   (size_t) g.L * g.hc_lr * (g.hc_dim / 32));
+        add("hc_attn_up",           (size_t) g.L * g.hc_dim * g.hc_lr);
+        add("hc_attn_up_scale",     (size_t) g.L * g.hc_dim * (g.hc_lr / 32));
+        add("hc_ffn_down",          (size_t) g.L * g.hc_lr * g.hc_dim);
+        add("hc_ffn_down_scale",    (size_t) g.L * g.hc_lr * (g.hc_dim / 32));
+        add("hc_ffn_up",            (size_t) g.L * g.hc_dim * g.hc_lr);
+        add("hc_ffn_up_scale",      (size_t) g.L * g.hc_dim * (g.hc_lr / 32));
+    }
 
-    // MoE routed experts (NVFP4) + route + shared expert (MXFP8)
+    // MoE routed experts (NVFP4) + route + shared expert (MXFP8 or NVFP4)
     add("moe_expert_down",           (size_t) g.L * g.E * g.H * (g.ff_exp / 2));
     add("moe_expert_down_scale",     (size_t) g.L * g.E * g.H * (g.ff_exp / 16));
     add("moe_expert_down_scale2",    (size_t) g.L * g.E * 4);
@@ -615,12 +632,18 @@ std::map<std::string, size_t> compute_main_bank_sizes(const std::map<std::string
     add("moe_route_scale",           (size_t) g.L * g.E * 4);
     add("moe_route_scale2",          (size_t) g.L * 4);
     add("moe_shared_gate",           (size_t) g.L * g.H * 2);
-    add("moe_shared_gate_proj",      (size_t) g.L * g.ff_shexp * g.H);
-    add("moe_shared_gate_proj_scale",(size_t) g.L * g.ff_shexp * (g.H / 32));
-    add("moe_shared_up_proj",        (size_t) g.L * g.ff_shexp * g.H);
-    add("moe_shared_up_proj_scale",  (size_t) g.L * g.ff_shexp * (g.H / 32));
-    add("moe_shared_down_proj",      (size_t) g.L * g.H * g.ff_shexp);
-    add("moe_shared_down_proj_scale",(size_t) g.L * g.H * (g.ff_shexp / 32));
+    if (spec.shared_nvfp4) {
+        add_nv("moe_shared_gate_proj", g.L, g.ff_shexp, g.H);
+        add_nv("moe_shared_up_proj",   g.L, g.ff_shexp, g.H);
+        add_nv("moe_shared_down_proj", g.L, g.H,        g.ff_shexp);
+    } else {
+        add("moe_shared_gate_proj",      (size_t) g.L * g.ff_shexp * g.H);
+        add("moe_shared_gate_proj_scale",(size_t) g.L * g.ff_shexp * (g.H / 32));
+        add("moe_shared_up_proj",        (size_t) g.L * g.ff_shexp * g.H);
+        add("moe_shared_up_proj_scale",  (size_t) g.L * g.ff_shexp * (g.H / 32));
+        add("moe_shared_down_proj",      (size_t) g.L * g.H * g.ff_shexp);
+        add("moe_shared_down_proj_scale",(size_t) g.L * g.H * (g.ff_shexp / 32));
+    }
 
     // GDN (30 layers)
     add("gdn_a_log",        (size_t) g.G * g.gdn_vh * 4);
@@ -652,14 +675,21 @@ std::map<std::string, size_t> compute_main_bank_sizes(const std::map<std::string
     add("qsa_k_norm",           (size_t) g.Q * g.qsa_hd * 4);
     add("qsa_index_q_norm",     (size_t) g.Q * g.qsa_idx_hd * 4);
     add("qsa_index_k_norm",     (size_t) g.Q * g.qsa_idx_hd * 4);
-    add("qsa_w_q",              (size_t) g.Q * g.qsa_q * g.H);
-    add("qsa_w_q_scale",        (size_t) g.Q * g.qsa_q * (g.H / 32));
-    add("qsa_w_k",              (size_t) g.Q * g.qsa_kv * g.H);
-    add("qsa_w_k_scale",        (size_t) g.Q * g.qsa_kv * (g.H / 32));
-    add("qsa_w_v",              (size_t) g.Q * g.qsa_kv * g.H);
-    add("qsa_w_v_scale",        (size_t) g.Q * g.qsa_kv * (g.H / 32));
-    add("qsa_w_o",              (size_t) g.Q * g.H * g.qsa_o_in);
-    add("qsa_w_o_scale",        (size_t) g.Q * g.H * (g.qsa_o_in / 32));
+    if (spec.qsa_nvfp4) {
+        add_nv("qsa_w_q", g.Q, g.qsa_q,  g.H);
+        add_nv("qsa_w_k", g.Q, g.qsa_kv, g.H);
+        add_nv("qsa_w_v", g.Q, g.qsa_kv, g.H);
+        add_nv("qsa_w_o", g.Q, g.H,      g.qsa_o_in);
+    } else {
+        add("qsa_w_q",              (size_t) g.Q * g.qsa_q * g.H);
+        add("qsa_w_q_scale",        (size_t) g.Q * g.qsa_q * (g.H / 32));
+        add("qsa_w_k",              (size_t) g.Q * g.qsa_kv * g.H);
+        add("qsa_w_k_scale",        (size_t) g.Q * g.qsa_kv * (g.H / 32));
+        add("qsa_w_v",              (size_t) g.Q * g.qsa_kv * g.H);
+        add("qsa_w_v_scale",        (size_t) g.Q * g.qsa_kv * (g.H / 32));
+        add("qsa_w_o",              (size_t) g.Q * g.H * g.qsa_o_in);
+        add("qsa_w_o_scale",        (size_t) g.Q * g.H * (g.qsa_o_in / 32));
+    }
     const int64_t iqk = g.qsa_idx_q + g.qsa_idx_k;
     add("qsa_w_index_qk",       (size_t) g.Q * iqk * g.H);
     add("qsa_w_index_qk_scale", (size_t) g.Q * iqk * (g.H / 32));
@@ -879,14 +909,27 @@ build_stats build_main_banks(const std::map<std::string, tensor_ref> & t,
                               B("hc_attn_inject") + (size_t) il * (size_t) g.B * (size_t) g.hc_dim * 2,
                               "hc_attn_inject");
             copy_norm_f32(t_norm, BF("hc_attn_norm") + (size_t) il * (size_t) g.hc_dim, -1.0f, "hc_attn_norm");
-            convert_bf16_to_mxfp8(t_dn,
-                                  B("hc_attn_down") + (size_t) il * (size_t) g.hc_lr * (size_t) g.hc_dim,
-                                  B("hc_attn_down_scale") + (size_t) il * (size_t) g.hc_lr * (size_t) (g.hc_dim / 32),
-                                  ops, "hc_attn_down");
-            convert_bf16_to_mxfp8(t_up,
-                                  B("hc_attn_up") + (size_t) il * (size_t) g.hc_dim * (size_t) g.hc_lr,
-                                  B("hc_attn_up_scale") + (size_t) il * (size_t) g.hc_dim * (size_t) (g.hc_lr / 32),
-                                  ops, "hc_attn_up");
+            if (spec.hc_nvfp4) {
+                BF("hc_attn_down_scale2")[il] = convert_bf16_tensor_to_nvfp4(
+                    t_dn,
+                    B("hc_attn_down") + (size_t) il * (size_t) g.hc_lr * (size_t) (g.hc_dim / 2),
+                    B("hc_attn_down_scale") + (size_t) il * (size_t) g.hc_lr * (size_t) (g.hc_dim / 16),
+                    nullptr, nullptr, gdn_buf, ops, "hc_attn_down");
+                BF("hc_attn_up_scale2")[il] = convert_bf16_tensor_to_nvfp4(
+                    t_up,
+                    B("hc_attn_up") + (size_t) il * (size_t) g.hc_dim * (size_t) (g.hc_lr / 2),
+                    B("hc_attn_up_scale") + (size_t) il * (size_t) g.hc_dim * (size_t) (g.hc_lr / 16),
+                    nullptr, nullptr, gdn_buf, ops, "hc_attn_up");
+            } else {
+                convert_bf16_to_mxfp8(t_dn,
+                                      B("hc_attn_down") + (size_t) il * (size_t) g.hc_lr * (size_t) g.hc_dim,
+                                      B("hc_attn_down_scale") + (size_t) il * (size_t) g.hc_lr * (size_t) (g.hc_dim / 32),
+                                      ops, "hc_attn_down");
+                convert_bf16_to_mxfp8(t_up,
+                                      B("hc_attn_up") + (size_t) il * (size_t) g.hc_dim * (size_t) g.hc_lr,
+                                      B("hc_attn_up_scale") + (size_t) il * (size_t) g.hc_dim * (size_t) (g.hc_lr / 32),
+                                      ops, "hc_attn_up");
+            }
         }
 
         // 2. Token mixer: GDN or QSA
@@ -1017,22 +1060,45 @@ build_stats build_main_banks(const std::map<std::string, tensor_ref> & t,
             copy_norm_f32(t_iqn, BF("qsa_index_q_norm") + (size_t) qi * (size_t) g.qsa_idx_hd, -1.0f, "qsa_index_q_norm");
             copy_norm_f32(t_ikn, BF("qsa_index_k_norm") + (size_t) qi * (size_t) g.qsa_idx_hd, -1.0f, "qsa_index_k_norm");
 
-            convert_bf16_to_mxfp8(t_q,
-                                  B("qsa_w_q") + (size_t) qi * (size_t) g.qsa_q * (size_t) g.H,
-                                  B("qsa_w_q_scale") + (size_t) qi * (size_t) g.qsa_q * (size_t) (g.H / 32),
-                                  ops, "qsa_w_q");
-            convert_bf16_to_mxfp8(t_k,
-                                  B("qsa_w_k") + (size_t) qi * (size_t) g.qsa_kv * (size_t) g.H,
-                                  B("qsa_w_k_scale") + (size_t) qi * (size_t) g.qsa_kv * (size_t) (g.H / 32),
-                                  ops, "qsa_w_k");
-            convert_bf16_to_mxfp8(t_v,
-                                  B("qsa_w_v") + (size_t) qi * (size_t) g.qsa_kv * (size_t) g.H,
-                                  B("qsa_w_v_scale") + (size_t) qi * (size_t) g.qsa_kv * (size_t) (g.H / 32),
-                                  ops, "qsa_w_v");
-            convert_bf16_to_mxfp8(t_o,
-                                  B("qsa_w_o") + (size_t) qi * (size_t) g.H * (size_t) g.qsa_o_in,
-                                  B("qsa_w_o_scale") + (size_t) qi * (size_t) g.H * (size_t) (g.qsa_o_in / 32),
-                                  ops, "qsa_w_o");
+            if (spec.qsa_nvfp4) {
+                BF("qsa_w_q_scale2")[qi] = convert_bf16_tensor_to_nvfp4(
+                    t_q,
+                    B("qsa_w_q") + (size_t) qi * (size_t) g.qsa_q * (size_t) (g.H / 2),
+                    B("qsa_w_q_scale") + (size_t) qi * (size_t) g.qsa_q * (size_t) (g.H / 16),
+                    nullptr, nullptr, gdn_buf, ops, "qsa_w_q");
+                BF("qsa_w_k_scale2")[qi] = convert_bf16_tensor_to_nvfp4(
+                    t_k,
+                    B("qsa_w_k") + (size_t) qi * (size_t) g.qsa_kv * (size_t) (g.H / 2),
+                    B("qsa_w_k_scale") + (size_t) qi * (size_t) g.qsa_kv * (size_t) (g.H / 16),
+                    nullptr, nullptr, gdn_buf, ops, "qsa_w_k");
+                BF("qsa_w_v_scale2")[qi] = convert_bf16_tensor_to_nvfp4(
+                    t_v,
+                    B("qsa_w_v") + (size_t) qi * (size_t) g.qsa_kv * (size_t) (g.H / 2),
+                    B("qsa_w_v_scale") + (size_t) qi * (size_t) g.qsa_kv * (size_t) (g.H / 16),
+                    nullptr, nullptr, gdn_buf, ops, "qsa_w_v");
+                BF("qsa_w_o_scale2")[qi] = convert_bf16_tensor_to_nvfp4(
+                    t_o,
+                    B("qsa_w_o") + (size_t) qi * (size_t) g.H * (size_t) (g.qsa_o_in / 2),
+                    B("qsa_w_o_scale") + (size_t) qi * (size_t) g.H * (size_t) (g.qsa_o_in / 16),
+                    nullptr, nullptr, gdn_buf, ops, "qsa_w_o");
+            } else {
+                convert_bf16_to_mxfp8(t_q,
+                                      B("qsa_w_q") + (size_t) qi * (size_t) g.qsa_q * (size_t) g.H,
+                                      B("qsa_w_q_scale") + (size_t) qi * (size_t) g.qsa_q * (size_t) (g.H / 32),
+                                      ops, "qsa_w_q");
+                convert_bf16_to_mxfp8(t_k,
+                                      B("qsa_w_k") + (size_t) qi * (size_t) g.qsa_kv * (size_t) g.H,
+                                      B("qsa_w_k_scale") + (size_t) qi * (size_t) g.qsa_kv * (size_t) (g.H / 32),
+                                      ops, "qsa_w_k");
+                convert_bf16_to_mxfp8(t_v,
+                                      B("qsa_w_v") + (size_t) qi * (size_t) g.qsa_kv * (size_t) g.H,
+                                      B("qsa_w_v_scale") + (size_t) qi * (size_t) g.qsa_kv * (size_t) (g.H / 32),
+                                      ops, "qsa_w_v");
+                convert_bf16_to_mxfp8(t_o,
+                                      B("qsa_w_o") + (size_t) qi * (size_t) g.H * (size_t) g.qsa_o_in,
+                                      B("qsa_w_o_scale") + (size_t) qi * (size_t) g.H * (size_t) (g.qsa_o_in / 32),
+                                      ops, "qsa_w_o");
+            }
             const size_t iqk_q_stride = (size_t) (g.qsa_idx_q + g.qsa_idx_k) * (size_t) g.H;
             const size_t iqk_s_stride = (size_t) (g.qsa_idx_q + g.qsa_idx_k) * (size_t) (g.H / 32);
             convert_bf16_to_mxfp8(t_iq,
@@ -1075,18 +1141,36 @@ build_stats build_main_banks(const std::map<std::string, tensor_ref> & t,
 
             copy_f32_to_bf16_rne(t_rt, BU("moe_route") + (size_t) il * (size_t) g.E * (size_t) g.H, "moe_route");
             copy_f32_to_bf16_rne(t_sg, BU("moe_shared_gate") + (size_t) il * (size_t) g.H, "moe_shared_gate");
-            convert_bf16_to_mxfp8(t_shg,
-                                  B("moe_shared_gate_proj") + (size_t) il * (size_t) g.ff_shexp * (size_t) g.H,
-                                  B("moe_shared_gate_proj_scale") + (size_t) il * (size_t) g.ff_shexp * (size_t) (g.H / 32),
-                                  ops, "moe_shared_gate_proj");
-            convert_bf16_to_mxfp8(t_shu,
-                                  B("moe_shared_up_proj") + (size_t) il * (size_t) g.ff_shexp * (size_t) g.H,
-                                  B("moe_shared_up_proj_scale") + (size_t) il * (size_t) g.ff_shexp * (size_t) (g.H / 32),
-                                  ops, "moe_shared_up_proj");
-            convert_bf16_to_mxfp8(t_shd,
-                                  B("moe_shared_down_proj") + (size_t) il * (size_t) g.H * (size_t) g.ff_shexp,
-                                  B("moe_shared_down_proj_scale") + (size_t) il * (size_t) g.H * (size_t) (g.ff_shexp / 32),
-                                  ops, "moe_shared_down_proj");
+            if (spec.shared_nvfp4) {
+                BF("moe_shared_gate_proj_scale2")[il] = convert_bf16_tensor_to_nvfp4(
+                    t_shg,
+                    B("moe_shared_gate_proj") + (size_t) il * (size_t) g.ff_shexp * (size_t) (g.H / 2),
+                    B("moe_shared_gate_proj_scale") + (size_t) il * (size_t) g.ff_shexp * (size_t) (g.H / 16),
+                    nullptr, nullptr, gdn_buf, ops, "moe_shared_gate_proj");
+                BF("moe_shared_up_proj_scale2")[il] = convert_bf16_tensor_to_nvfp4(
+                    t_shu,
+                    B("moe_shared_up_proj") + (size_t) il * (size_t) g.ff_shexp * (size_t) (g.H / 2),
+                    B("moe_shared_up_proj_scale") + (size_t) il * (size_t) g.ff_shexp * (size_t) (g.H / 16),
+                    nullptr, nullptr, gdn_buf, ops, "moe_shared_up_proj");
+                BF("moe_shared_down_proj_scale2")[il] = convert_bf16_tensor_to_nvfp4(
+                    t_shd,
+                    B("moe_shared_down_proj") + (size_t) il * (size_t) g.H * (size_t) (g.ff_shexp / 2),
+                    B("moe_shared_down_proj_scale") + (size_t) il * (size_t) g.H * (size_t) (g.ff_shexp / 16),
+                    nullptr, nullptr, gdn_buf, ops, "moe_shared_down_proj");
+            } else {
+                convert_bf16_to_mxfp8(t_shg,
+                                      B("moe_shared_gate_proj") + (size_t) il * (size_t) g.ff_shexp * (size_t) g.H,
+                                      B("moe_shared_gate_proj_scale") + (size_t) il * (size_t) g.ff_shexp * (size_t) (g.H / 32),
+                                      ops, "moe_shared_gate_proj");
+                convert_bf16_to_mxfp8(t_shu,
+                                      B("moe_shared_up_proj") + (size_t) il * (size_t) g.ff_shexp * (size_t) g.H,
+                                      B("moe_shared_up_proj_scale") + (size_t) il * (size_t) g.ff_shexp * (size_t) (g.H / 32),
+                                      ops, "moe_shared_up_proj");
+                convert_bf16_to_mxfp8(t_shd,
+                                      B("moe_shared_down_proj") + (size_t) il * (size_t) g.H * (size_t) g.ff_shexp,
+                                      B("moe_shared_down_proj_scale") + (size_t) il * (size_t) g.H * (size_t) (g.ff_shexp / 32),
+                                      ops, "moe_shared_down_proj");
+            }
         }
 
         // 5. HC FFN
@@ -1101,14 +1185,27 @@ build_stats build_main_banks(const std::map<std::string, tensor_ref> & t,
                               B("hc_ffn_inject") + (size_t) il * (size_t) g.B * (size_t) g.hc_dim * 2,
                               "hc_ffn_inject");
             copy_norm_f32(t_norm, BF("hc_ffn_norm") + (size_t) il * (size_t) g.hc_dim, -1.0f, "hc_ffn_norm");
-            convert_bf16_to_mxfp8(t_dn,
-                                  B("hc_ffn_down") + (size_t) il * (size_t) g.hc_lr * (size_t) g.hc_dim,
-                                  B("hc_ffn_down_scale") + (size_t) il * (size_t) g.hc_lr * (size_t) (g.hc_dim / 32),
-                                  ops, "hc_ffn_down");
-            convert_bf16_to_mxfp8(t_up,
-                                  B("hc_ffn_up") + (size_t) il * (size_t) g.hc_dim * (size_t) g.hc_lr,
-                                  B("hc_ffn_up_scale") + (size_t) il * (size_t) g.hc_dim * (size_t) (g.hc_lr / 32),
-                                  ops, "hc_ffn_up");
+            if (spec.hc_nvfp4) {
+                BF("hc_ffn_down_scale2")[il] = convert_bf16_tensor_to_nvfp4(
+                    t_dn,
+                    B("hc_ffn_down") + (size_t) il * (size_t) g.hc_lr * (size_t) (g.hc_dim / 2),
+                    B("hc_ffn_down_scale") + (size_t) il * (size_t) g.hc_lr * (size_t) (g.hc_dim / 16),
+                    nullptr, nullptr, gdn_buf, ops, "hc_ffn_down");
+                BF("hc_ffn_up_scale2")[il] = convert_bf16_tensor_to_nvfp4(
+                    t_up,
+                    B("hc_ffn_up") + (size_t) il * (size_t) g.hc_dim * (size_t) (g.hc_lr / 2),
+                    B("hc_ffn_up_scale") + (size_t) il * (size_t) g.hc_dim * (size_t) (g.hc_lr / 16),
+                    nullptr, nullptr, gdn_buf, ops, "hc_ffn_up");
+            } else {
+                convert_bf16_to_mxfp8(t_dn,
+                                      B("hc_ffn_down") + (size_t) il * (size_t) g.hc_lr * (size_t) g.hc_dim,
+                                      B("hc_ffn_down_scale") + (size_t) il * (size_t) g.hc_lr * (size_t) (g.hc_dim / 32),
+                                      ops, "hc_ffn_down");
+                convert_bf16_to_mxfp8(t_up,
+                                      B("hc_ffn_up") + (size_t) il * (size_t) g.hc_dim * (size_t) g.hc_lr,
+                                      B("hc_ffn_up_scale") + (size_t) il * (size_t) g.hc_dim * (size_t) (g.hc_lr / 32),
+                                      ops, "hc_ffn_up");
+            }
         }
 
         rng.drop(ops);
@@ -1126,8 +1223,15 @@ build_stats build_main_banks(const std::map<std::string, tensor_ref> & t,
 
         convert_bf16_to_mxfp8(t_out, B("lm_head"), B("lm_head_scale"), ops, "lm_head");
         copy_norm_f32(t_fhn, BF("final_hc_norm"), -1.0f, "final_hc_norm");
-        convert_bf16_to_mxfp8(t_fhd, B("final_hc_down"), B("final_hc_down_scale"), ops, "final_hc_down");
-        convert_bf16_to_mxfp8(t_fhu, B("final_hc_up"),   B("final_hc_up_scale"),   ops, "final_hc_up");
+        if (spec.hc_nvfp4) {
+            BF("final_hc_down_scale2")[0] = convert_bf16_tensor_to_nvfp4(
+                t_fhd, B("final_hc_down"), B("final_hc_down_scale"), nullptr, nullptr, gdn_buf, ops, "final_hc_down");
+            BF("final_hc_up_scale2")[0] = convert_bf16_tensor_to_nvfp4(
+                t_fhu, B("final_hc_up"), B("final_hc_up_scale"), nullptr, nullptr, gdn_buf, ops, "final_hc_up");
+        } else {
+            convert_bf16_to_mxfp8(t_fhd, B("final_hc_down"), B("final_hc_down_scale"), ops, "final_hc_down");
+            convert_bf16_to_mxfp8(t_fhu, B("final_hc_up"),   B("final_hc_up_scale"),   ops, "final_hc_up");
+        }
         rng.drop(ops);
     }
     const double t_lm1 = now_sec();
