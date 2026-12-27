@@ -254,7 +254,7 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
     // prefill
     axera_cmm ACT[2], TOKR, POSR, QO, GIND, KVL, QIND, EMB, GRWS, MMIX, MINJ, MBR, HSCR, HLOG, HTOK;
     // cross-slot packed prefill per-slot control arenas (allocated only when n_slots > 1 & W1 packed prefill enabled)
-    axera_cmm pack_TOKR, pack_POSR, pack_QO, pack_QIND;
+    axera_cmm pack_TOKR, pack_POSR, pack_QO, pack_GIND, pack_KVL, pack_QIND;
     bool      packed_prefill_ready = false;
 
     // CPU-only cached CMM hot-row cache for 54 GiB SSD-backed n-gram PLE table (stores pre-dequantized BF16 rows)
@@ -311,9 +311,11 @@ class qwen38_flash final : public model, public seq_model, kv_tail {
     std::map<int, call> embed_call;  // by round size
     call                ple_call;    // W1 single dynamic-qo_indptr PLE kernel (when has_w1_ple)
     int                 ple_slot_pst = -1;
-    bool                has_w1_qsa   = false;
-    bool                has_w1_ple   = false;
-    bool                has_w1_embed = false;
+    bool                has_w1_qsa       = false;
+    bool                has_w1_qsa_tuned = false;
+    bool                has_w1_qsa_pm_qo = false;
+    bool                has_w1_ple       = false;
+    bool                has_w1_embed     = false;
     call                head_call;
 
     // n-gram
@@ -1224,9 +1226,11 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
     const kernel & gk = man.get("gdn");
     const kernel & mk = man.get("moe_gdn");
     const kernel & hk = man.get("head");
-    has_w1_qsa   = man.has("qsa.dense") && man.has("qsa.sparse");
-    has_w1_ple   = man.has("ple") && man.get("ple").find_input("qo_indptr") >= 0;
-    has_w1_embed = man.has("embed") && man.get("embed").find_input("qo_indptr") >= 0;
+    has_w1_qsa       = man.has("qsa.dense") && man.has("qsa.sparse");
+    has_w1_qsa_tuned = man.has("qsa.tuned");
+    has_w1_qsa_pm_qo = man.has("qsa.pm.qo") && man.get("qsa.pm.qo").find_input("qo_indptr") >= 0;
+    has_w1_ple       = man.has("ple") && man.get("ple").find_input("qo_indptr") >= 0;
+    has_w1_embed     = man.has("embed") && man.get("embed").find_input("qo_indptr") >= 0;
     const bool packed_env_on = [] {
         const char * e = std::getenv("GGML_AXERA_Q38F_PACKED_PREFILL");
         return !e || !*e || std::atoi(e) != 0;
@@ -1247,6 +1251,8 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
         pack_TOKR = axera_cmm_alloc((size_t) MAX_SLOTS * ROUND * sizeof(int32_t));
         pack_POSR = axera_cmm_alloc((size_t) MAX_SLOTS * ROUND * sizeof(int32_t));
         pack_QO   = axera_cmm_alloc((size_t) MAX_SLOTS * AXERA_ALIGNMENT);
+        pack_GIND = axera_cmm_alloc((size_t) MAX_SLOTS * AXERA_ALIGNMENT);
+        pack_KVL  = axera_cmm_alloc((size_t) MAX_SLOTS * AXERA_ALIGNMENT);
         pack_QIND = axera_cmm_alloc((size_t) MAX_SLOTS * AXERA_ALIGNMENT);
     }
     if (gk.find_input("gr_mixed_workspace") >= 0) {
@@ -1353,9 +1359,10 @@ void qwen38_flash::init(const std::map<std::string, ggml_tensor *> & t) {
         ple_slot_pst = pk.find_input("conv_state");
         ple_call.out = { io(ACT[1], 0, ple_rows * ROW_B) };
     }
-    GGML_LOG_INFO("axera qwen38_flash: prefill dispatch=%s (w1_qsa=%d w1_ple=%d w1_embed=%d gdn_ws=%d packed=%d)\n",
+    GGML_LOG_INFO("axera qwen38_flash: prefill dispatch=%s (w1_qsa=%d qsa_tuned=%d qsa_pm_qo=%d w1_ple=%d w1_embed=%d gdn_ws=%d packed=%d)\n",
                   (has_w1_qsa || has_w1_ple || has_w1_embed) ? "w1" : "shipping",
-                  (int) has_w1_qsa, (int) has_w1_ple, (int) has_w1_embed, GRWS ? 1 : 0, (int) packed_prefill_ready);
+                  (int) has_w1_qsa, (int) has_w1_qsa_tuned, (int) has_w1_qsa_pm_qo,
+                  (int) has_w1_ple, (int) has_w1_embed, GRWS ? 1 : 0, (int) packed_prefill_ready);
     head_call.k = &hk;  // residual: the round's last row (bound per call)
     bind_weights("head", 0, hk, head_call.in,
                  { { "residual", io(ACT[1], 0, ROW_B) }, { "scratch", axera_io(HSCR) } });
@@ -2086,7 +2093,15 @@ void qwen38_flash::round(int64_t s, int rows_valid, int set, bool head, const ui
     std::string       qsa;
     const std::string pre = set == ROUND ? "" : "r" + std::to_string(set) + ".";
     if (has_w1_qsa) {
-        qsa = (e <= 2048) ? "qsa.dense" : "qsa.sparse";
+        if (e <= 2048) {
+            qsa = "qsa.dense";
+        } else if (has_w1_qsa_tuned && s == 0 && rows_valid == ROUND) {
+            qsa = "qsa.tuned";
+        } else if (has_w1_qsa_pm_qo && e < GATHER_MIN) {
+            qsa = "qsa.pm.qo";
+        } else {
+            qsa = "qsa.sparse";
+        }
     } else {
         const char * mode = e < GATHER_MIN ? "pm" : e <= 65536 ? "g256" : e <= 131072 ? "g512" : "g1024";
         if (set != ROUND) {
@@ -5093,6 +5108,10 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
         cmm_ptr p_gv    = nullptr;
         cmm_ptr p_pst   = nullptr;
         cmm_ptr p_pages = nullptr;
+        const std::vector<call> * gdn_calls = nullptr;
+        size_t  gdn_rows = ROUND;
+        int     g_x = -1, g_qo = -1, g_ind = -1, g_kvl = -1;
+        int     g_st = -1, g_q = -1, g_k = -1, g_v = -1;
     };
 
     const int K = (int) wave.size();
@@ -5160,9 +5179,33 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
         ps.p_gv    = GV.get();
         ps.p_pst   = PST.get();
         ps.p_pages = slots[(size_t) rn.slot].own_pages_cmm.get();
+        // Pick smallest available GDN bucket >= rn.len (avoids wasted GR Read on short packed slots!)
+        std::string g_role = "gdn";
+        for (const int z : SETS) {
+            if (z >= rn.len) {
+                const std::string cand = (z == ROUND) ? "gdn" : ("r" + std::to_string(z) + ".gdn");
+                if (calls.count(cand)) {
+                    g_role = cand;
+                    break;
+                }
+            }
+        }
+        ps.gdn_calls = &calls.at(g_role);
+        {
+            const kernel & gk_s = *(*ps.gdn_calls)[0].k;
+            ps.g_x    = gk_s.input("x");
+            ps.g_qo   = gk_s.input("qo_indptr");
+            ps.g_ind  = gk_s.find_input("indptr");
+            ps.g_kvl  = gk_s.find_input("kv_last_page_len");
+            ps.g_st   = gk_s.input("state_in");
+            ps.g_q    = gk_s.input("q_conv_state_in");
+            ps.g_k    = gk_s.input("k_conv_state_in");
+            ps.g_v    = gk_s.input("v_conv_state_in");
+            ps.gdn_rows = gk_s.desc->in.at((size_t) ps.g_x).bytes / ROW_B;
+        }
         total_pages += ps.pages;
 
-        // Per-slot token_ids [ROUND], positions [2048 or ROUND], qo_indptr [2], qsa indptr [2]
+        // Per-slot token_ids [ROUND], positions [2048 or ROUND], qo_indptr [2], gdn indptr/kvl, qsa indptr [2]
         int32_t * tok_ii = (int32_t *) ((char *) pack_TOKR->vir + (size_t) ii * ROUND * sizeof(int32_t));
         int32_t * pos_ii = (int32_t *) ((char *) pack_POSR->vir + (size_t) ii * ROUND * sizeof(int32_t));
         const int pos_rows = (e <= 2048) ? 2048 : ROUND;
@@ -5179,6 +5222,15 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
         qo_ii[0] = 0;
         qo_ii[1] = rn.len;
         pack_QO->flush(qo_ii, AXERA_ALIGNMENT);
+
+        int32_t * gind_ii = (int32_t *) ((char *) pack_GIND->vir + (size_t) ii * AXERA_ALIGNMENT);
+        gind_ii[0] = 0;
+        gind_ii[1] = ps.pages;
+        pack_GIND->flush(gind_ii, AXERA_ALIGNMENT);
+
+        int32_t * kvl_ii = (int32_t *) ((char *) pack_KVL->vir + (size_t) ii * AXERA_ALIGNMENT);
+        kvl_ii[0] = rn.len - PG * (ps.pages - 1);
+        pack_KVL->flush(kvl_ii, AXERA_ALIGNMENT);
 
         int32_t * qi_ii = (int32_t *) ((char *) pack_QIND->vir + (size_t) ii * AXERA_ALIGNMENT);
         qi_ii[0] = 0;
@@ -5218,18 +5270,20 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
         }
     }
     if (bucket_rows > total_rows) {
-        char * tail_p = (char *) ACT[0]->vir + (size_t) total_rows * ROW_B;
         const size_t tail_b = (size_t) (bucket_rows - total_rows) * ROW_B;
-        memset(tail_p, 0, tail_b);
-        ACT[0]->flush(tail_p, tail_b);
+        for (auto & act : ACT) {
+            char * tail_p = (char *) act->vir + (size_t) total_rows * ROW_B;
+            memset(tail_p, 0, tail_b);
+            act->flush(tail_p, tail_b);
+        }
     }
 
     const std::string moe_pre = (bucket_rows == ROUND) ? "" : "r" + std::to_string(bucket_rows) + ".";
     auto & cmg       = calls.at(moe_pre + "moe_gdn");
     auto & cmq       = calls.at(moe_pre + "moe_qsa");
-    auto & cg_base   = calls.at("gdn");
     auto & cq_dense  = calls.at("qsa.dense");
     auto & cq_sparse = calls.at("qsa.sparse");
+    const std::vector<call> * cq_pm_qo = has_w1_qsa_pm_qo ? &calls.at("qsa.pm.qo") : nullptr;
     const call & ec_base = embed_call.at(ROUND);
 
     // Pre-resolve IO port indices once
@@ -5241,27 +5295,23 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
     const int pl_pst = ple_call.k->input("conv_state");
     const int pl_qo  = ple_call.k->input("qo_indptr");
 
-    const kernel & gk0 = *cg_base[0].k;
-    const int g_x  = gk0.input("x");
-    const int g_qo = gk0.input("qo_indptr");
-    const int g_st = gk0.input("state_in");
-    const int g_q  = gk0.input("q_conv_state_in");
-    const int g_k  = gk0.input("k_conv_state_in");
-    const int g_v  = gk0.input("v_conv_state_in");
-
-    const kernel & qdk = *cq_dense[0].k;
-    const int qd_res = qdk.input("residual");
-    const int qd_pos = qdk.input("positions");
-    const int qd_pg  = qdk.input("pages");
-    const int qd_ind = qdk.input("indptr");
-    const int qd_qo  = qdk.find_input("qo_indptr");
-
-    const kernel & qsk = *cq_sparse[0].k;
-    const int qs_res = qsk.input("residual");
-    const int qs_pos = qsk.input("positions");
-    const int qs_pg  = qsk.input("pages");
-    const int qs_ind = qsk.input("indptr");
-    const int qs_qo  = qsk.find_input("qo_indptr");
+    struct qsa_ports {
+        int res = -1, pos = -1, pg = -1, ind = -1, qo = -1;
+        size_t rows = ROUND;
+    };
+    auto get_qsa_ports = [](const kernel & qk) -> qsa_ports {
+        qsa_ports qp;
+        qp.res  = qk.input("residual");
+        qp.pos  = qk.input("positions");
+        qp.pg   = qk.input("pages");
+        qp.ind  = qk.input("indptr");
+        qp.qo   = qk.find_input("qo_indptr");
+        qp.rows = qk.desc->in.at((size_t) qp.res).bytes / ROW_B;
+        return qp;
+    };
+    const qsa_ports qp_dense  = get_qsa_ports(*cq_dense[0].k);
+    const qsa_ports qp_sparse = get_qsa_ports(*cq_sparse[0].k);
+    const qsa_ports qp_pm_qo  = cq_pm_qo ? get_qsa_ports(*(*cq_pm_qo)[0].k) : qsa_ports{};
 
     // 2) Enqueue packed 48-layer pipeline asynchronously (deque preserves stable IO pointers until b.wait())
     std::deque<iov> ios;
@@ -5281,23 +5331,33 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
         b.add(*ec_base.k, in, out, "qwen38_flash embed_packed");
     }
 
+    auto add_gdn_slot = [&](int ii, int layer_idx, int src_act, int dst_act) {
+        const packed_slot & ps = items[(size_t) ii];
+        const call & cg        = (*ps.gdn_calls)[(size_t) layer_idx];
+        const size_t base_b    = (size_t) ps.p0 * PG * ROW_B;
+        iov & in = ios.emplace_back(cg.in);
+        in[(size_t) ps.g_x]  = io(ACT[src_act], base_b, ps.gdn_rows * ROW_B);
+        in[(size_t) ps.g_qo] = io(pack_QO, (size_t) ii * AXERA_ALIGNMENT, 2 * sizeof(int32_t));
+        if (ps.g_ind >= 0) {
+            in[(size_t) ps.g_ind] = io(pack_GIND, (size_t) ii * AXERA_ALIGNMENT, 2 * sizeof(int32_t));
+        }
+        if (ps.g_kvl >= 0) {
+            in[(size_t) ps.g_kvl] = io(pack_KVL, (size_t) ii * AXERA_ALIGNMENT, sizeof(int32_t));
+        }
+        in[(size_t) ps.g_st] = axera_io(ps.p_gst, (char *) ps.p_gst->vir + (size_t) layer_idx * gst_b, gst_b);
+        in[(size_t) ps.g_q]  = axera_io(ps.p_gq,  (char *) ps.p_gq->vir  + (size_t) layer_idx * gq_b,  gq_b);
+        in[(size_t) ps.g_k]  = axera_io(ps.p_gk,  (char *) ps.p_gk->vir  + (size_t) layer_idx * gk_b,  gk_b);
+        in[(size_t) ps.g_v]  = axera_io(ps.p_gv,  (char *) ps.p_gv->vir  + (size_t) layer_idx * gv_b,  gv_b);
+        iov & out = ios.emplace_back();
+        out.push_back(io(ACT[dst_act], base_b, ps.gdn_rows * ROW_B));
+        b.add(*cg.k, in, out, "qwen38_flash gdn_packed");
+    };
+
     // 2b) Layer 0: per-slot GDN[0] (ACT[0] -> ACT[1], ascending p0) + ONE shared moe_gdn[0] (ACT[1] -> ACT[0])
     int gi_l = 0, qi_l = 0;
     {
-        const call & c0_g = cg_base[(size_t) gi_l];
         for (int ii = 0; ii < K; ++ii) {
-            const packed_slot & ps = items[(size_t) ii];
-            const size_t base_b    = (size_t) ps.p0 * PG * ROW_B;
-            iov & in  = ios.emplace_back(c0_g.in);
-            in[(size_t) g_x]  = io(ACT[0], base_b, (size_t) ROUND * ROW_B);
-            in[(size_t) g_qo] = io(pack_QO, (size_t) ii * AXERA_ALIGNMENT, 2 * sizeof(int32_t));
-            in[(size_t) g_st] = axera_io(ps.p_gst, (char *) ps.p_gst->vir, gst_b);
-            in[(size_t) g_q]  = axera_io(ps.p_gq,  (char *) ps.p_gq->vir,  gq_b);
-            in[(size_t) g_k]  = axera_io(ps.p_gk,  (char *) ps.p_gk->vir,  gk_b);
-            in[(size_t) g_v]  = axera_io(ps.p_gv,  (char *) ps.p_gv->vir,  gv_b);
-            iov & out = ios.emplace_back();
-            out.push_back(io(ACT[1], base_b, (size_t) ROUND * ROW_B));
-            b.add(*c0_g.k, in, out, "qwen38_flash gdn_packed");
+            add_gdn_slot(ii, gi_l, 0, 1);
         }
         call & m0 = cmg[(size_t) gi_l++];
         b.add(*m0.k, m0.in, m0.out, "qwen38_flash moe_gdn_packed");
@@ -5334,43 +5394,28 @@ ggml_status qwen38_flash::run_prefill_packed(const std::vector<slot_run> & wave,
                 const packed_slot & ps = items[(size_t) ii];
                 const size_t base_b    = (size_t) ps.p0 * PG * ROW_B;
                 const bool use_dense   = (ps.e <= 2048);
-                const call & cq_base   = use_dense ? cq_dense[(size_t) qi_l] : cq_sparse[(size_t) qi_l];
-                const size_t q_rows    = use_dense ? 2048u : (size_t) ROUND;
-                const int i_res = use_dense ? qd_res : qs_res;
-                const int i_pos = use_dense ? qd_pos : qs_pos;
-                const int i_pg  = use_dense ? qd_pg  : qs_pg;
-                const int i_ind = use_dense ? qd_ind : qs_ind;
-                const int i_qo  = use_dense ? qd_qo  : qs_qo;
+                const bool use_pm_qo   = (!use_dense && cq_pm_qo && ps.e < GATHER_MIN);
+                const call & cq_base   = use_dense ? cq_dense[(size_t) qi_l]
+                                       : (use_pm_qo ? (*cq_pm_qo)[(size_t) qi_l] : cq_sparse[(size_t) qi_l]);
+                const qsa_ports & qp   = use_dense ? qp_dense : (use_pm_qo ? qp_pm_qo : qp_sparse);
 
                 iov & in = ios.emplace_back(cq_base.in);
-                in[(size_t) i_res] = io(ACT[1], base_b, q_rows * ROW_B);
-                in[(size_t) i_pos] = io(pack_POSR, (size_t) ii * ROUND * sizeof(int32_t), q_rows * sizeof(int32_t));
-                in[(size_t) i_pg]  = axera_io(ps.p_pages, ps.p_pages->vir, ps.p_pages->size);
-                in[(size_t) i_ind] = io(pack_QIND, (size_t) ii * AXERA_ALIGNMENT, 2 * sizeof(int32_t));
-                if (i_qo >= 0) {
-                    in[(size_t) i_qo] = io(pack_QO, (size_t) ii * AXERA_ALIGNMENT, 2 * sizeof(int32_t));
+                in[(size_t) qp.res] = io(ACT[1], base_b, qp.rows * ROW_B);
+                in[(size_t) qp.pos] = io(pack_POSR, (size_t) ii * ROUND * sizeof(int32_t), qp.rows * sizeof(int32_t));
+                in[(size_t) qp.pg]  = axera_io(ps.p_pages, ps.p_pages->vir, ps.p_pages->size);
+                in[(size_t) qp.ind] = io(pack_QIND, (size_t) ii * AXERA_ALIGNMENT, 2 * sizeof(int32_t));
+                if (qp.qo >= 0) {
+                    in[(size_t) qp.qo] = io(pack_QO, (size_t) ii * AXERA_ALIGNMENT, 2 * sizeof(int32_t));
                 }
                 iov & out = ios.emplace_back();
-                out.push_back(io(ACT[0], base_b, q_rows * ROW_B));
+                out.push_back(io(ACT[0], base_b, qp.rows * ROW_B));
                 b.add(*cq_base.k, in, out, "qwen38_flash qsa_packed");
             }
             call & m = cmq[(size_t) qi_l++];
             b.add(*m.k, m.in, m.out, "qwen38_flash moe_qsa_packed");
         } else {
-            const call & cg = cg_base[(size_t) gi_l];
             for (int ii = 0; ii < K; ++ii) {
-                const packed_slot & ps = items[(size_t) ii];
-                const size_t base_b    = (size_t) ps.p0 * PG * ROW_B;
-                iov & in = ios.emplace_back(cg.in);
-                in[(size_t) g_x]  = io(ACT[1], base_b, (size_t) ROUND * ROW_B);
-                in[(size_t) g_qo] = io(pack_QO, (size_t) ii * AXERA_ALIGNMENT, 2 * sizeof(int32_t));
-                in[(size_t) g_st] = axera_io(ps.p_gst, (char *) ps.p_gst->vir + (size_t) gi_l * gst_b, gst_b);
-                in[(size_t) g_q]  = axera_io(ps.p_gq,  (char *) ps.p_gq->vir  + (size_t) gi_l * gq_b,  gq_b);
-                in[(size_t) g_k]  = axera_io(ps.p_gk,  (char *) ps.p_gk->vir  + (size_t) gi_l * gk_b,  gk_b);
-                in[(size_t) g_v]  = axera_io(ps.p_gv,  (char *) ps.p_gv->vir  + (size_t) gi_l * gv_b,  gv_b);
-                iov & out = ios.emplace_back();
-                out.push_back(io(ACT[0], base_b, (size_t) ROUND * ROW_B));
-                b.add(*cg.k, in, out, "qwen38_flash gdn_packed");
+                add_gdn_slot(ii, gi_l, 1, 0);
             }
             call & m = cmg[(size_t) gi_l++];
             b.add(*m.k, m.in, m.out, "qwen38_flash moe_gdn_packed");
