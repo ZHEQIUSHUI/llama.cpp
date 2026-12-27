@@ -32,6 +32,7 @@ struct model {
     virtual void memory_seq_cp(int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, int32_t p1) { (void) seq_id_src; (void) seq_id_dst; (void) p0; (void) p1; }
     virtual void state_flush() {}  // every deferred state_write is complete on return (any thread)
     virtual void state_commit(int64_t n_cells) { (void) n_cells; }
+    virtual void state_seq_commit(int32_t seq_id, int64_t n_cells) { (void) seq_id; state_commit(n_cells); }
     // The state machine's result for the graph that just failed (axera::seq_status; 0: no miss). llama.cpp turns a
     // seq miss into a retryable decode result so the server can discard the stale prompt and replay from cell 0.
     virtual int last_state_status() const { return 0; }

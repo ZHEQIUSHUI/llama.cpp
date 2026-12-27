@@ -113,8 +113,8 @@ struct ggml_backend_axera_buffer_context {
                 std::free(vir);
             } else {
                 if (!nc && size) {  // no dirty line of ours may reach the memory after its next owner (the engine) writes it
-                    AX_SYS_MflushCache(phy, vir, (AX_U32) size);
-                    AX_SYS_MinvalidateCache(phy, vir, (AX_U32) size);
+                    flush(vir, size);
+                    invalidate(vir, size);
                 }
                 axera_mem_trace("free", nc ? "nc" : "c", phy, size);
                 AX_SYS_MemFree(phy, vir);
@@ -126,13 +126,27 @@ struct ggml_backend_axera_buffer_context {
 
     void flush(void * p, size_t n) const {
         if (n && !nc && !host_alloc) {
-            AX_SYS_MflushCache(phy_of(p), p, (AX_U32) n);
+            constexpr size_t CH = (size_t) 1 << 30;  // AX_SYS_MflushCache takes AX_U32 (< 4 GiB)
+            char * cur = (char *) p;
+            for (size_t rem = n; rem > 0;) {
+                const size_t step = rem < CH ? rem : CH;
+                AX_SYS_MflushCache(phy_of(cur), cur, (AX_U32) step);
+                cur += step;
+                rem -= step;
+            }
         }
     }
 
     void invalidate(void * p, size_t n) const {
         if (n && !nc && !host_alloc) {
-            AX_SYS_MinvalidateCache(phy_of(p), p, (AX_U32) n);
+            constexpr size_t CH = (size_t) 1 << 30;  // AX_SYS_MinvalidateCache takes AX_U32 (< 4 GiB)
+            char * cur = (char *) p;
+            for (size_t rem = n; rem > 0;) {
+                const size_t step = rem < CH ? rem : CH;
+                AX_SYS_MinvalidateCache(phy_of(cur), cur, (AX_U32) step);
+                cur += step;
+                rem -= step;
+            }
         }
     }
 
@@ -239,6 +253,7 @@ class axera_pool {
             }
             return;
         }
+        std::unique_lock<std::mutex> caller_lock(run_mu);
         {
             std::unique_lock<std::mutex> l(mu);
             idle.wait(l, [&] { return active == 0; });  // (a worker woken late for the last job, still in it)
@@ -295,6 +310,7 @@ class axera_pool {
 
     static inline thread_local bool      in_job = false;  // this thread is running a job's items
     std::vector<std::thread>             workers;
+    std::mutex                           run_mu;
     std::mutex                           mu;
     std::condition_variable              cv, done, idle;
     const std::function<void(int64_t)> * job = nullptr;

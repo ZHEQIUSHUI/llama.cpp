@@ -1443,6 +1443,18 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
             tk.stop();
         } else if (r_live == R) {
             void * chunk_dst = (char *) logits->data + (size_t) r0 * logits->nb[1];
+            // Flush any CPU-dirty cache lines before the NPU writes directly into host-visible logits.
+            static const bool par_flush = [] {
+                const char * e = std::getenv("GGML_AXERA_PAR_INVALIDATE");
+                return !e || std::atoi(e) != 0;
+            }();
+            if (par_flush && r_live >= 2) {
+                axera_host_pool().run(r_live, [&](int64_t r) {
+                    dctx->flush((char *) chunk_dst + (size_t) r * logits->nb[1], (size_t) logits->nb[1]);
+                });
+            } else {
+                dctx->flush(chunk_dst, (size_t) r_live * logits->nb[1]);
+            }
             h4.out[h4.k->output("out")] = axera_io(dctx, chunk_dst, (size_t) R * N * sizeof(float));
             {
                 axera_timer tk("lm_head (combined verify)");
@@ -1518,6 +1530,7 @@ void output_head::run_fused(ggml_cgraph * g, const graph_names & names, const ax
     }
     auto * dctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
     float * o   = (float *) logits->data;
+    dctx->flush(o, (size_t) N * sizeof(float));
     fin[fk->input("a")]         = axera_io(xb, (size_t) K * sizeof(ggml_bf16_t));
     fout[fk->output("output")] = axera_io(dctx, o, (size_t) N * sizeof(float));
     ts.stop();

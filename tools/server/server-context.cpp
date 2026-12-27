@@ -587,6 +587,7 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_draft_q.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -5997,26 +5998,47 @@ private:
 
                 if (ret == LLAMA_DECODE_RET_SEQ_MISS) {
                     SRV_WRN("%s", "the model lost the sequence state for this batch; clearing the slot cache and replaying the prompt\n");
-                    bool has_prompt_slot = false;
-                    for (int i = off; i < off + batch.view.size(); ++i) {
+                    std::vector<llama_pos> slot_pos_min(slots.size(), std::numeric_limits<llama_pos>::max());
+                    for (int i = off; i < batch.size(); ++i) {
                         const int id_slot = batch.tokens[i].id_slot;
-                        if (id_slot >= 0 && (size_t) id_slot < slots.size() &&
-                            slots[id_slot].state != SLOT_STATE_GENERATING) {
-                            has_prompt_slot = true;
+                        if (id_slot < 0 || (size_t) id_slot >= slots.size()) {
+                            continue;
+                        }
+                        slot_pos_min[id_slot] = std::min(slot_pos_min[id_slot], batch.tokens[i].pos[0]);
+                    }
+                    bool has_resumed_prompt_slot = false;
+                    for (size_t s = 0; s < slots.size(); ++s) {
+                        if (slot_pos_min[s] != std::numeric_limits<llama_pos>::max() &&
+                            slots[s].state != SLOT_STATE_GENERATING && slot_pos_min[s] > 0) {
+                            has_resumed_prompt_slot = true;
                             break;
                         }
                     }
-                    std::vector<bool> cleared(slots.size(), false);
-                    for (int i = off; i < off + batch.view.size(); ++i) {
-                        const int id_slot = batch.tokens[i].id_slot;
-                        if (id_slot < 0 || (size_t) id_slot >= slots.size() || cleared[id_slot]) {
+                    llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+                    for (size_t s = 0; s < slots.size(); ++s) {
+                        if (slot_pos_min[s] == std::numeric_limits<llama_pos>::max()) {
                             continue;
                         }
-                        cleared[id_slot] = true;
-                        server_slot & slot = slots[id_slot];
-                        if (has_prompt_slot && slot.state == SLOT_STATE_GENERATING) {
+                        server_slot & slot = slots[s];
+                        const llama_pos pmin = slot_pos_min[s];
+                        if (has_resumed_prompt_slot && slot.state == SLOT_STATE_GENERATING &&
+                            (!mem_tgt || llama_memory_seq_pos_max(mem_tgt, slot.id) < pmin)) {
+                            const size_t keep_n = pmin > 0 ? slot.prompt.tokens.size_up_to_pos(pmin) : 0;
+                            if (keep_n < slot.prompt.tokens.size()) {
+                                slot.prompt.tokens.keep_first(keep_n);
+                            }
+                            if (slot.ctx_dft) {
+                                llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, pmin, -1);
+                            }
                             slot.i_batch = -1;
                             slot.spec_i_batch.clear();
+                            if (!slot.spec_draft.empty()) {
+                                const int32_t drop = (int32_t) slot.spec_draft.size();
+                                slot.stats.n_draft_tokens = std::max<int32_t>(0, slot.stats.n_draft_tokens - drop);
+                            }
+                            slot.spec_draft.clear();
+                            slot.spec_draft_q.clear();
+                            slot.spec_is_replay = false;
                             continue;
                         }
                         slot.prompt_clear();
@@ -6028,6 +6050,7 @@ private:
                         slot.spec_draft_q.clear();
                         slot.spec_i_batch.clear();
                         slot.spec_prompt.clear();
+                        slot.spec_is_replay = false;
                     }
                     return decode_result::replay; // rebuild the batch from the tasks' full prompts
                 }

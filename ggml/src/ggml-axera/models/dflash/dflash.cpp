@@ -1102,6 +1102,13 @@ struct dflash_model final : model {
     }
 
     void bridge_seq_rm(int32_t seq_id, int32_t pos_from) {
+        if (seq_id < 0) {
+            bridge_seq_rm(0, pos_from);
+            for (int32_t s = 1; s < (int32_t) slots.size(); ++s) {
+                bridge_seq_rm(s, pos_from);
+            }
+            return;
+        }
         auto & kvl  = s_kv_len(seq_id);
         auto & pn   = s_pend_n(seq_id);
         auto & pcmm = s_pend_cmm(seq_id);
@@ -3073,9 +3080,19 @@ struct dflash_model final : model {
         return lo;
     }
 
+    void memory_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) override {
+        if (p1 < 0) {
+            bridge_seq_rm(seq_id, p0 < 0 ? 0 : p0);
+        }
+    }
+
     void state_commit(int64_t n_cells) override {
-        if (axera_n_seq_max() <= 1 && n_cells >= 0) {
-            bridge_seq_rm(0, (int32_t) n_cells);
+        state_seq_commit(0, n_cells);
+    }
+
+    void state_seq_commit(int32_t seq_id, int64_t n_cells) override {
+        if (n_cells >= 0) {
+            bridge_seq_rm(seq_id < 0 ? 0 : seq_id, (int32_t) n_cells);
         }
     }
 

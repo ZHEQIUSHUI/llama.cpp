@@ -2547,10 +2547,39 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // Snapshot recurrent allocator metadata before process_ubatch() calls mctx->apply() so a SEQ_MISS
+        // abort (before any backend mutates recurrent state) can restore hybrid memory cleanly even when
+        // rollback > n_rs_seq (e.g. an 8-token DFlash2 verify ubatch with n_rs_seq == 7).
+        auto * mem_hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+        auto * mem_recr   = mem_hybrid ? mem_hybrid->get_mem_recr() : nullptr;
+        std::vector<llama_memory_recurrent::mem_cell> recr_cells;
+        std::vector<uint32_t>                         recr_rs_idx;
+        uint32_t recr_head = 0, recr_used = 0, recr_n = 0;
+        int32_t  recr_rs_z = -1;
+        if (mem_recr) {
+            recr_cells  = mem_recr->cells;
+            recr_rs_idx = mem_recr->rs_idx;
+            recr_head   = mem_recr->head;
+            recr_used   = mem_recr->used;
+            recr_n      = mem_recr->n;
+            recr_rs_z   = mem_recr->rs_z;
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         dp_t6 = dprof && dp_t0 && n_tokens_all == 1 ? ggml_time_us() : 0;
 
         if (!res) {
+            constexpr int seq_status_miss = 1;
+            bool is_seq_miss = false;
+            if (status == GGML_STATUS_FAILED) {
+                for (auto & backend : backends) {
+                    if (llama_backend_state_status(backend.get()) == seq_status_miss) {
+                        is_seq_miss = true;
+                        break;
+                    }
+                }
+            }
+
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2563,29 +2592,43 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
             }
 
-            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
-                if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
-                    continue;
+            if (is_seq_miss && mem_hybrid && mem_recr) {
+                auto * mem_hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem_hybrid);
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                        continue;
+                    }
+
+                    LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+
+                    if (mem_hybrid_idx) {
+                        mem_hybrid_idx->seq_rm_attn_idx(s, pos_min[s], -1);
+                    } else {
+                        mem_hybrid->get_mem_attn()->seq_rm(s, pos_min[s], -1);
+                    }
                 }
+                mem_recr->cells  = std::move(recr_cells);
+                mem_recr->rs_idx = std::move(recr_rs_idx);
+                mem_recr->head   = recr_head;
+                mem_recr->used   = recr_used;
+                mem_recr->n      = recr_n;
+                mem_recr->rs_z   = recr_rs_z;
+            } else {
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                        continue;
+                    }
 
-                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                    LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                    memory->seq_rm(s, pos_min[s], -1);
+                }
             }
 
             switch (status) {
                 case GGML_STATUS_ABORTED:      return  2;
                 case GGML_STATUS_ALLOC_FAILED: return -2;
-                case GGML_STATUS_FAILED: {
-                    // axera::SEQ_MISS: the adapter has no page-start image for this batch
-                    constexpr int seq_status_miss = 1;
-                    for (auto & backend : backends) {
-                        if (llama_backend_state_status(backend.get()) == seq_status_miss) {
-                            return LLAMA_DECODE_RET_SEQ_MISS;
-                        }
-                    }
-                    return -3;
-                }
+                case GGML_STATUS_FAILED:       return is_seq_miss ? LLAMA_DECODE_RET_SEQ_MISS : -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
         }
@@ -4345,9 +4388,9 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
         if (pmax >= 0) {
             const int64_t live_cells = (int64_t) pmax + 1;
             for (auto & backend : backends) {
-                auto * commit_fn = (void (*)(ggml_backend_t, int64_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_commit");
+                auto * commit_fn = (void (*)(ggml_backend_t, int32_t, int64_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_commit");
                 if (commit_fn) {
-                    commit_fn(backend.get(), live_cells);
+                    commit_fn(backend.get(), (int32_t) seq_id, live_cells);
                 }
             }
         }
