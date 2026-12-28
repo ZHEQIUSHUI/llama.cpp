@@ -1773,6 +1773,9 @@ void qwen38_27b::slot_commit_verify(int slot, int64_t target_cell) {
         app.k->run(app.in, app.out, "slot gdn apply");
     }
     slot_restore_conv(slot, acc);
+    if (sv.ver_t0 >= 0) {
+        slot_last_t[(size_t) slot] = sv.ver_t0 + acc - 1;
+    }
     sv.ver_c0                = -1;
     sv.ver_n                 = 0;
     sv.ver_stride            = 0;
