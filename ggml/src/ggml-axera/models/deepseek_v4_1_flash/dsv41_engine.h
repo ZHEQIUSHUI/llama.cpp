@@ -190,6 +190,8 @@ struct dsv41_layer_kv_entry {
     bool      owns_swa  = true;
     mc_buffer swa;
     mc_buffer swa_scale;
+    mc_buffer swa_start;        // U32[2] CMM physical address descriptor base for swa
+    mc_buffer swa_scale_start;  // U32[2] CMM physical address descriptor base for swa_scale
     mc_buffer carry;
     mc_buffer carry_pool;
     bool      owns_main = false;
@@ -197,14 +199,19 @@ struct dsv41_layer_kv_entry {
     mc_buffer main_scale;
     mc_buffer index;
     mc_buffer index_scale;
+    mc_buffer main_start;        // U32[2] CMM physical address descriptor base for main (aliased on reuse)
+    mc_buffer main_scale_start;  // U32[2] CMM physical address descriptor base for main_scale
+    mc_buffer index_start;       // U32[2] CMM physical address descriptor base for index
+    mc_buffer index_scale_start; // U32[2] CMM physical address descriptor base for index_scale
 };
 
 struct dsv41_persistent_kv_pool {
-    int                                            context_len   = 0;
-    int                                            max_bucket    = 32;
-    int                                            total_slots   = 1;
-    bool                                           has_trash_row = false;
-    bool                                           allocated     = false;
+    int                                            context_len         = 0;
+    int                                            max_bucket          = 32;
+    int                                            total_slots         = 1;
+    bool                                           has_trash_row       = false;
+    bool                                           uses_kv_descriptors = false;
+    bool                                           allocated           = false;
     std::array<dsv41_layer_kv_entry, DSV41_LAYERS> layers{};
     std::array<mc_buffer, 12>                      sb_swa{};
     std::array<mc_buffer, 12>                      sb_swa_scale{};
@@ -644,6 +651,15 @@ class dsv41_rank_engine {
         dsv41_kernel_call                             c2c_r3_to_all{};
         dsv41_kernel_call                             emb_bcast4{};
     };
+    bool                              alloc_layer_swa_pool(int rank, int layer, int group_idx, int idx_in_group,
+                                                           size_t swa_rows_a, dsv41_persistent_kv_pool & ka,
+                                                           const std::vector<uint8_t> & init_swa_scale);
+    bool                              alloc_layer_main_pool(int rank, int layer, int eff_cap_ctx, int max_bucket,
+                                                            int pool_slots, bool use_trash,
+                                                            dsv41_persistent_kv_pool & ka);
+    void                              attach_sb_kv_inputs(const dsv41_persistent_kv_pool & ka, int group_idx,
+                                                          int base_layer,
+                                                          std::map<std::string, mc_io_tensor> & in_s) const;
     bool                              ensure_sp4_2048_resources();
     bool                              build_sp4_exec_plan_impl(int macro_rows, std::vector<sp4_2048_rank_plan> & plans);
     bool                              build_sp4_2048_exec_plan();

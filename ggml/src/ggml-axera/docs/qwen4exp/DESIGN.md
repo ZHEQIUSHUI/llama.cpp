@@ -28,7 +28,7 @@
 
 ## 配置与权重
 
-权重目录 `/data/junda/hf/Qwen3.8-Flash-Next`，131 个 safetensors 分片，
+权重目录 `<CHECKPOINT_DIR>/Qwen3.8-Flash-Next`，131 个 safetensors 分片，
 1658 个张量。
 
 | 项目 | 数值 |

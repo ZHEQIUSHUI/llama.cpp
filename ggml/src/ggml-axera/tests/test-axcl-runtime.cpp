@@ -385,6 +385,25 @@ void test_neulink_set_imm_patching_56_sites_dual_buffer() {
     std::printf("[PASS] test_neulink_set_imm_patching_56_sites_dual_buffer\n");
 }
 
+
+static void test_dev_pa_and_u64_addr_u32_descriptor() {
+    axera::mc_device_runtime rt;
+    assert(rt.init(1, /*prefer_axcl=*/false));
+    axera::mc_buffer target = rt.alloc(0, 4096);
+    assert(target.ptr != nullptr);
+    const uint64_t pa = rt.get_dev_pa(0, target.ptr);
+    assert(pa == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target.ptr)));
+    axera::mc_buffer desc = rt.alloc_u64_addr_u32(0, target.ptr);
+    assert(desc.ptr != nullptr && desc.bytes == 8u);
+    uint32_t words[2] = { 0, 0 };
+    assert(rt.memcpy_d2h(0, words, desc.ptr, sizeof(words), false));
+    assert((static_cast<uint64_t>(words[1]) << 32 | static_cast<uint64_t>(words[0])) == pa);
+    assert(rt.get_dev_pa(0, nullptr) == 0);
+    rt.free(desc);
+    rt.free(target);
+    std::printf("[PASS] test_dev_pa_and_u64_addr_u32_descriptor\n");
+}
+
 int main() {
     test_ccl_inplace_d2d_staging_call_order();
     test_ccl_inplace_auto_fallback_to_shm_on_0x80305b04();
@@ -392,6 +411,7 @@ int main() {
     test_neulink_set_imm_patching_56_sites_dual_buffer();
     test_1hop_c2c_ring_discovery();
     test_shmem_mutual_exclusion_and_host_sim_lifecycle();
+    test_dev_pa_and_u64_addr_u32_descriptor();
     std::printf("test-axcl-runtime: ALL PASS\n");
     return 0;
 }
