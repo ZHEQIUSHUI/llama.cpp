@@ -120,6 +120,10 @@ class mc_device_runtime {
     // Per-rank device memory management (128-byte aligned in both backends).
     mc_buffer alloc(int rank, size_t bytes);
     void      free(mc_buffer & buf);
+    // Translate an AXCL device token VA to its real 32B-aligned CMM physical address
+    // (HOST_SIM returns the raw pointer value) and pack a U32[2] descriptor base in CMM.
+    uint64_t  get_dev_pa(int rank, const void * dev_ptr) const;
+    mc_buffer alloc_u64_addr_u32(int rank, const void * target_dev_ptr);
 
     bool memcpy_h2d(int rank, void * dst_dev, const void * src_host, size_t bytes, bool async = false);
     bool memcpy_d2h(int rank, void * dst_host, const void * src_dev, size_t bytes, bool async = false);
@@ -190,7 +194,7 @@ class mc_device_runtime {
     const neulink_patch_addrs & shmem_patch_addrs(bool is_moe_slot) const {
         return is_moe_slot ? shmem_moe_addrs_ : shmem_attn_addrs_;
     }
-    // Wave-9 P13: Hardware C2C DMA half-AllGather on comm_stream (overlaps sub0 AG with sub1 NPU Attn).
+    // Hardware C2C DMA half-AllGather on comm_stream (overlaps sub0 AG with sub1 NPU Attn).
     bool shmem_comm_overlap_ready() const;
     bool shmem_sp4_allgather_half_on_comm(int rank, int global_rank, int layer_idx, int half_idx, bool reset_odd_npu_sigs);
     bool shmem_clear_all_signals();

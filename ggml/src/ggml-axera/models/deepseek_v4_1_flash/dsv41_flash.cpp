@@ -419,6 +419,9 @@ struct dsv41_flash_model final : model {
         const int max_bucket = std::max(engine.max_loaded_bucket_rows(0),
                                         engine.max_batched_bucket_rows(/*need_tails=*/false, /*require_carry=*/true));
         engine.init_persistent_kv_pool(context_len, max_bucket, max_slots);
+        if (engine.kv_context_len() > 0) {
+            context_len = engine.kv_context_len();
+        }
         if (ckpt_index.loaded()) {
             engine.load_checkpoint_weights(ckpt_index, /*force_in_sim=*/false);
         }

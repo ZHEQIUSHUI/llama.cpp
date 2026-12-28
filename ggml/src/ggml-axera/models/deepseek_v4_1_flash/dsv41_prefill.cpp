@@ -2,13 +2,39 @@
 
 namespace axera {
 
+namespace {
+
+size_t kernel_input_bytes(const mc_kernel_handle * kh, const char * name) {
+    if (!kh) return 0;
+    for (size_t i = 0; i < kh->input_names.size() && i < kh->input_bytes.size(); ++i) {
+        if (kh->input_names[i] == name) return kh->input_bytes[i];
+    }
+    return 0;
+}
+
+}  // namespace
+
 bool dsv41_rank_engine::sp4_prefill_2048_ready() const {
+    if (const char * sp4_env = std::getenv("GGML_AXERA_DSV41_SP4_PREFILL"); sp4_env && sp4_env[0] == '0') {
+        return false;
+    }
     if (!ready_ || resolved_.empty() || !rt_.shmem_active() || shard_world() != 4) return false;
     const auto & rk = resolved_[0];
     if (!rk.moe_macro_2048_sp4 || !rk.neulink_add_even_2048 ||
         !rk.sp4_kv_append_swa || !rk.sp4_kv_append_full || !rk.sp4_kv_append_publish ||
         !rk.sp4_c2c_shift || !rk.sp4_c2c_ag_320k) {
         return false;
+    }
+    // Auto-disable static SP4 prefill when the dynamic KV pool is smaller than compiled SP4 KV tensor sizes.
+    if (!kv_all_.empty() && kv_all_[0].allocated && kv_all_[0].uses_kv_descriptors) {
+        const size_t need_swa  = kernel_input_bytes(rk.sp4_attn_rep[0], "swa");
+        const size_t need_main = kernel_input_bytes(rk.sp4_kv_append_full, "main");
+        const size_t need_idx  = kernel_input_bytes(rk.sp4_kv_append_full, "index");
+        if ((need_swa  > 0 && kv_all_[0].layers[0].swa.bytes   < need_swa) ||
+            (need_main > 0 && kv_all_[0].layers[2].main.bytes  < need_main) ||
+            (need_idx  > 0 && kv_all_[0].layers[2].index.bytes < need_idx)) {
+            return false;
+        }
     }
     for (int l = 0; l < DSV41_LAYERS; ++l) {
         const mc_kernel_handle * k_at = rk.sp4_attn_rep[(size_t) l];

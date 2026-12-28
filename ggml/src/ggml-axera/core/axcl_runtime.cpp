@@ -292,6 +292,7 @@ struct mc_device_runtime::axcl_api {
     int32_t (*free_host)(void *)                                                       = nullptr;
     int32_t (*malloc_dev)(void **, size_t, int32_t)                                    = nullptr;
     int32_t (*free_dev)(void *)                                                        = nullptr;
+    int32_t (*mem_get_dev_addr)(const void *, uint64_t, void *)                        = nullptr;
     int32_t (*memcpy_sync)(void *, const void *, size_t, int32_t)                      = nullptr;
     int32_t (*memcpy_async)(void *, const void *, size_t, int32_t, void *)             = nullptr;
     int32_t (*engine_init)(int32_t)                                                    = nullptr;
@@ -418,6 +419,7 @@ bool mc_device_runtime::load_axcl_symbols() {
     (void) sym(api_->enable_peer_access,   "axclrtDeviceEnablePeerAccess");
     (void) sym(api_->engine_load_host_mem, "axclrtEngineLoadFromHostMem");
     (void) sym(api_->engine_exec_async_v2, "axclrtEngineExecuteAsyncV2");
+    (void) sym(api_->mem_get_dev_addr,     "axclrtMemGetDevAddr");
 
     if (!ok) {
         api_.reset();
@@ -692,6 +694,51 @@ mc_buffer mc_device_runtime::alloc(int rank, size_t bytes) {
         b.ptr = p;
     }
     return b;
+}
+
+uint64_t mc_device_runtime::get_dev_pa(int rank, const void * dev_ptr) const {
+    if (!dev_ptr) return 0;
+    if (kind_ == mc_backend_kind::HOST_SIM) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dev_ptr));
+    }
+    if (!initialized_ || !api_ || !api_->mem_get_dev_addr || rank < 0 || rank >= world_) {
+        return 0;
+    }
+    if (!bind_thread(rank)) return 0;
+    // Exact 32-byte ABI of axclrtDevMemDesc (axcl_rt_memory.h:72-78): device_pa at offset 8.
+    struct axcl_dev_mem_desc_abi {
+        int32_t  device_id;
+        uint32_t flags;
+        uint64_t device_pa;
+        uint64_t device_va;
+        uint64_t size;
+    } desc{};
+    static_assert(sizeof(axcl_dev_mem_desc_abi) == 32, "axclrtDevMemDesc ABI mismatch");
+    const int32_t rc = api_->mem_get_dev_addr(dev_ptr, /*access_size=*/0ull, &desc);
+    if (rc != 0 || desc.device_pa == 0 || (desc.device_pa % 32u) != 0) {
+        std::fprintf(stderr,
+                     "[axcl-rt] ERROR: axclrtMemGetDevAddr failed rank=%d ptr=%p rc=0x%x pa=0x%llx\n",
+                     rank, dev_ptr, (unsigned) rc, (unsigned long long) desc.device_pa);
+        std::fflush(stderr);
+        return 0;
+    }
+    return desc.device_pa;
+}
+
+mc_buffer mc_device_runtime::alloc_u64_addr_u32(int rank, const void * target_dev_ptr) {
+    const uint64_t pa = get_dev_pa(rank, target_dev_ptr);
+    if (pa == 0) return {};
+    mc_buffer buf = alloc(rank, 2u * sizeof(uint32_t));
+    if (!buf.ptr) return {};
+    const uint32_t words[2] = {
+        static_cast<uint32_t>(pa & 0xffffffffull),
+        static_cast<uint32_t>((pa >> 32) & 0xffffffffull),
+    };
+    if (!memcpy_h2d(rank, buf.ptr, words, sizeof(words), /*async=*/false)) {
+        free(buf);
+        return {};
+    }
+    return buf;
 }
 
 void mc_device_runtime::free(mc_buffer & buf) {
@@ -1462,7 +1509,7 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
             sym(api_->shmem_signal_free,        "axShmemSignalFree") &&
             sym(api_->shmem_signal_clear_local, "axShmemSignalClearLocal") &&
             sym(api_->shmem_signal_ptr,         "axShmemSignalPtr");
-        // Optional stream-ordered RMA symbols (Wave-9 P13 dual-stream AG/Attn overlap)
+        // Optional stream-ordered RMA symbols (dual-stream AG/Attn overlap)
         (void) sym(api_->shmem_put_on_stream,           "axShmemPutOnStream");
         (void) sym(api_->shmem_put_signal_on_stream,    "axShmemPutSignalOnStream");
         (void) sym(api_->shmem_signal_update_on_stream, "axShmemSignalUpdateOnStream");
