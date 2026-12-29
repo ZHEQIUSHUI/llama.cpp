@@ -3,6 +3,7 @@
 
 #include "../../core/axcl_runtime.h"
 #include "dsv41_plan.h"
+#include "dsv41_spec_opt.h"
 
 #include <array>
 #include <map>
@@ -373,7 +374,9 @@ class dsv41_rank_engine {
                                         float *                         shm_lb_row,
                                         vocab_shard_top1 *              shm_best_row,
                                         const std::function<void()> &   barrier,
-                                        int32_t *                       out_drafts);
+                                        int32_t *                       out_drafts,
+                                        dsv41_mtp_beam_rank_slot        shm_beam[2][4][DSV41_MTP_BEAM_WIDTH] = nullptr,
+                                        bool                            allow_t6       = true);
     bool run_batched_mega_mp(int                                           bank,
                              const uint16_t *                              emb_bf16,
                              int                                           bucket_rows,
@@ -397,7 +400,8 @@ class dsv41_rank_engine {
                                       const int32_t *                           anchor_pos,
                                       const int *                               n_max_per_seq,
                                       int32_t * const *                         out_drafts,
-                                      int32_t *                                 out_n_drafts);
+                                      int32_t *                                 out_n_drafts,
+                                      bool                                      allow_t6       = true);
     bool commit_dspark_main_x_host_mp_worker(int                           slot_id,
                                              const uint16_t *              main_x_bf16,
                                              int                           n_acc,
@@ -430,7 +434,9 @@ class dsv41_rank_engine {
                                               int32_t                         out_drafts[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS],
                                               int32_t *                       out_n_drafts,
                                               bool *                          out_early_stopped = nullptr,
-                                              bool                            use_t7_solo       = false);
+                                              bool                            use_t7_solo       = false,
+                                              dsv41_mtp_beam_rank_slot        shm_beam[2][4][DSV41_MTP_BEAM_WIDTH] = nullptr,
+                                              bool                            allow_t6          = true);
 
     mc_device_runtime &       runtime() { return rt_; }
     const mc_device_runtime & runtime() const { return rt_; }
