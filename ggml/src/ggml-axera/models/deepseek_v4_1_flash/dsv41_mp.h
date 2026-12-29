@@ -105,8 +105,10 @@ struct dsv41_mp_shm {
     int32_t          mtp_nmax[DSV41_MAX_SLOTS]                          = {};
     int32_t          mtp_got[DSV41_MAX_SLOTS]                           = {};
     int32_t          mtp_drafts[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS] = {};
-    float            mtp_lb[DSV41_MAX_SLOTS][DSV41_MP_MAX_RANKS]        = {};
-    vocab_shard_top1 mtp_best[DSV41_MAX_SLOTS][DSV41_MP_MAX_RANKS]      = {};
+    float                     mtp_lb[DSV41_MAX_SLOTS][DSV41_MP_MAX_RANKS]            = {};
+    vocab_shard_top1          mtp_best[DSV41_MAX_SLOTS][DSV41_MP_MAX_RANKS]          = {};
+    uint8_t                   mtp_allow_t6                                           = 1;
+    dsv41_mtp_beam_rank_slot  mtp_beam_shm[2][DSV41_MP_MAX_RANKS][DSV41_MTP_BEAM_WIDTH] = {};
     float            mtp_commit_kv[(size_t) DSV41_DSPARK_MTP_STAGES * (size_t) DSV41_MP_MAX_SEED_ROWS * 512u] = {};
 
     // Per-rank LM-Head Top-1 + On-Chip Top-256 outputs & Radix KV transfer descriptors.
@@ -159,7 +161,8 @@ public:
                           int start_sb_group = 0, int tail_slice_off = 0);
     bool commit_and_propose_dspark(const std::vector<dsv41_mp_commit_desc> & commits, int n_propose,
                                    const int * slot_ids, const int32_t * anchor_tokens, const int32_t * anchor_pos,
-                                   const int * n_max_per_seq, int32_t * const * out_drafts, int32_t * out_n_drafts);
+                                   const int * n_max_per_seq, int32_t * const * out_drafts, int32_t * out_n_drafts,
+                                   bool allow_t6 = true);
     void reset_slot(int slot_id, int pos_from, bool reset_carry);
     bool dump_slot_kv_chunk(int slot_id, int swa_rows, const int src_rows[4], size_t byte_off,
                             void * dst, size_t nbytes, bool * out_carry_valid, int * out_carry_committed);

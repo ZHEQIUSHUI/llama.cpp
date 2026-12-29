@@ -399,6 +399,57 @@ bool dsv41_rank_engine::dspark_proj_has_rope(int rank) const {
 
 static constexpr float kMtpConfExitThresh = 0.32f;
 
+// Solo (n_batch==1) Expected-Prefix-Length Markov Beam-4 + Cumulative-Survival Optimal Bucket Gate.
+// Double-buffered on (di & 1) so each slot requires only 1 barrier across the 4 ranks.
+static int run_mtp_beam_top256_solo(const uint16_t *              vals_bf16,
+                                    const int32_t *               gids_i32,
+                                    int                           bsz,
+                                    int32_t                       anchor_token,
+                                    int                           rank,
+                                    int                           world,
+                                    int                           vocab_size,
+                                    int                           vocab_shard,
+                                    int                           mrank,
+                                    const float *                 emb_tb,
+                                    const float *                 head_w,
+                                    bool                          allow_t6,
+                                    dsv41_mtp_beam_rank_slot      shm_beam[2][4][DSV41_MTP_BEAM_WIDTH],
+                                    const std::function<void()> & barrier,
+                                    int32_t *                     out_drafts,
+                                    bool *                        out_early_stopped) {
+    const int v_off   = rank * vocab_shard;
+    const int n_steps = std::clamp(bsz, 1, DSV41_SPEC_MAX_K);
+
+    dsv41_mtp_beam_state state;
+    state.init(std::clamp(anchor_token, 0, std::max(0, vocab_size - 1)));
+    float scores[256]{};
+
+    for (int di = 0; di < n_steps; ++di) {
+        const uint16_t * row_v  = vals_bf16 + (size_t) di * 256u;
+        const int32_t *  row_g  = gids_i32 + (size_t) di * 256u;
+        const int        slot_i = di & 1;
+
+        for (int b = 0; b < state.n_beams; ++b) {
+            const float * prev_emb = emb_tb + (size_t) state.beams[(size_t) b].prev_tok * (size_t) mrank;
+            for (int i = 0; i < 256; ++i) {
+                const int loc = std::clamp(row_g[i] - v_off, 0, vocab_shard - 1);
+                scores[i] = bf16_to_f32(row_v[i]) +
+                            dsv41_dot_f32(head_w + (size_t) loc * (size_t) mrank, prev_emb, mrank);
+            }
+            dsv41_beam_local_topk(scores, row_g, 256, DSV41_MTP_BEAM_WIDTH, v_off, shm_beam[slot_i][rank][b]);
+        }
+        barrier();
+        dsv41_beam_step_reduce(state, di, DSV41_MTP_BEAM_WIDTH, world, vocab_size, shm_beam[slot_i]);
+    }
+
+    const int final_k = dsv41_select_optimal_draft_k(state.beams[0].probs, n_steps, allow_t6);
+    if (out_early_stopped && final_k < n_steps) *out_early_stopped = true;
+    if (rank == 0 && out_drafts) {
+        for (int i = 0; i < final_k; ++i) out_drafts[i] = state.beams[0].toks[(size_t) i];
+    }
+    return final_k;
+}
+
 static vocab_shard_top1 dsv41_markov_shard_argmax_from_top256(const uint16_t * vals_bf16,
                                                               const int32_t *  gids_i32,
                                                               const float *    head_f32,
@@ -587,10 +638,11 @@ bool dsv41_rank_engine::commit_and_propose_dspark_mp(const std::vector<dsv41_mp_
                                                      const int32_t *                           anchor_pos,
                                                      const int *                               n_max_per_seq,
                                                      int32_t * const *                         out_drafts,
-                                                     int32_t *                                 out_n_drafts) {
+                                                     int32_t *                                 out_n_drafts,
+                                                     bool                                      allow_t6) {
     if (!mp_active()) return false;
     return mp_->commit_and_propose_dspark(commits, n_propose, slot_ids, anchor_tokens, anchor_pos,
-                                          n_max_per_seq, out_drafts, out_n_drafts);
+                                          n_max_per_seq, out_drafts, out_n_drafts, allow_t6);
 }
 
 // Shared RMSNorm + RoPE scatter into one slot's 128-entry MTP sliding window KV ring.
@@ -793,7 +845,9 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
                                                       float *                         shm_lb_row,
                                                       vocab_shard_top1 *              shm_best_row,
                                                       const std::function<void()> &   barrier,
-                                                      int32_t *                       out_drafts) {
+                                                      int32_t *                       out_drafts,
+                                                      dsv41_mtp_beam_rank_slot        shm_beam[2][4][DSV41_MTP_BEAM_WIDTH],
+                                                      bool                            allow_t6) {
     if (!out_drafts || n_max <= 0) return 0;
     float   local_lb[DSV41_MAX_SLOTS][4]{};
     float (*lb_ptr)[4]  = shm_lb_row ? reinterpret_cast<float (*)[4]>(shm_lb_row) : local_lb;
@@ -806,7 +860,8 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
         if (!propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anchor_token, &anchor_pos, &t7_lim,
                                                   comm, sched, lb_ptr,
                                                   reinterpret_cast<vocab_shard_top1 (*)[4]>(shm_best_row),
-                                                  barrier, drafts_buf, &n_out, &early, /*use_t7_solo=*/true)) {
+                                                  barrier, drafts_buf, &n_out, &early, /*use_t7_solo=*/true,
+                                                  shm_beam, allow_t6)) {
             return 0;
         }
         if (shard_rank(0) == 0 && n_out > 0) {
@@ -822,7 +877,8 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
     if (!propose_dspark_draft_batch_mp_worker(1, &slot_id, idx, &anchor_token, &anchor_pos, &pass1_lim,
                                               comm, sched, lb_ptr,
                                               reinterpret_cast<vocab_shard_top1 (*)[4]>(shm_best_row),
-                                              barrier, drafts_buf, &n_out, &early_p1, /*use_t7_solo=*/false)) {
+                                              barrier, drafts_buf, &n_out, &early_p1, /*use_t7_solo=*/false,
+                                              shm_beam, allow_t6)) {
         return 0;
     }
     if (shard_rank(0) == 0 && n_out > 0) {
@@ -867,7 +923,9 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
                                                              int32_t                         out_drafts[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS],
                                                              int32_t *                       out_n_drafts,
                                                              bool *                          out_early_stopped,
-                                                             bool                            use_t7_solo) {
+                                                             bool                            use_t7_solo,
+                                                             dsv41_mtp_beam_rank_slot        shm_beam[2][4][DSV41_MTP_BEAM_WIDTH],
+                                                             bool                            allow_t6) {
     (void) comm;
     (void) sched;
     if (out_early_stopped) *out_early_stopped = false;
@@ -996,6 +1054,13 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
     const float * head_w    = mtp_aux_.markov_head_shard_f32[0].data();
     const int     topk_rank = std::max(32, (1024 + sh_w - 1) / std::max(1, sh_w));
 
+    if (n_batch == 1 && mb.uses_top256 && shm_beam != nullptr && barrier) {
+        out_n_drafts[0] = run_mtp_beam_top256_solo(
+            mtp_top256_val_host_.data(), mtp_top256_idx_host_.data(), block_sizes[0], anchor_tokens[0],
+            gr, sh_w, mtp_aux_.vocab_size, v_sh, mrank, emb_tb, head_w,
+            allow_t6, shm_beam, barrier, out_drafts[0], out_early_stopped);
+        return true;
+    }
     const float conf_exit = (n_batch == 1 && mb.uses_top256 && shm_lb != nullptr)
         ? kMtpConfExitThresh : 0.0f;
     int max_bsz = 0;
