@@ -500,19 +500,29 @@ void dsv41_rank_engine::release() {
         for (int l = DSV41_LAYERS - 1; l >= 0; --l) {
             auto & e = kp.layers[l];
             if (e.owns_main) {
+                rt_.free(e.index_scale_start);
+                rt_.free(e.index_start);
+                rt_.free(e.main_scale_start);
+                rt_.free(e.main_start);
                 rt_.free(e.index_scale);
                 rt_.free(e.index);
                 rt_.free(e.main_scale);
                 rt_.free(e.main);
                 rt_.free(e.carry_pool);
             } else {
-                e.index_scale = {};
-                e.index       = {};
-                e.main_scale  = {};
-                e.main        = {};
-                e.carry_pool  = {};
+                e.index_scale_start = {};
+                e.index_start       = {};
+                e.main_scale_start  = {};
+                e.main_start        = {};
+                e.index_scale       = {};
+                e.index             = {};
+                e.main_scale        = {};
+                e.main              = {};
+                e.carry_pool        = {};
             }
             rt_.free(e.carry);
+            rt_.free(e.swa_scale_start);
+            rt_.free(e.swa_start);
             if (e.owns_swa) {
                 rt_.free(e.swa_scale);
                 rt_.free(e.swa);
@@ -1098,29 +1108,196 @@ bool dsv41_bind_named_io(const mc_kernel_handle &                    k,
 }
 
 
+
+bool dsv41_rank_engine::alloc_layer_swa_pool(int rank, int layer, int group_idx, int idx_in_group,
+                                             size_t swa_rows_a, dsv41_persistent_kv_pool & ka,
+                                             const std::vector<uint8_t> & init_swa_scale) {
+    auto &       e            = ka.layers[layer];
+    const size_t swa_layer_b  = swa_rows_a * 512u;
+    const size_t swas_layer_b = swa_rows_a * 16u;
+    if (ka.uses_kv_descriptors) {
+        // Per-layer 4KB-aligned allocations guarantee 32B PA alignment and eliminate swa_scale_shadow.
+        e.owns_swa  = true;
+        e.swa       = rt_.alloc(rank, swa_layer_b);
+        e.swa_scale = rt_.alloc(rank, swas_layer_b);
+        if (!e.swa.ptr || !e.swa_scale.ptr) return false;
+        e.swa_start       = rt_.alloc_u64_addr_u32(rank, e.swa.ptr);
+        e.swa_scale_start = rt_.alloc_u64_addr_u32(rank, e.swa_scale.ptr);
+        if (!e.swa_start.ptr || !e.swa_scale_start.ptr) return false;
+    } else {
+        e.owns_swa = false;
+        e.swa = { rank, static_cast<uint8_t *>(ka.sb_swa[(size_t) group_idx].ptr) + (size_t) idx_in_group * swa_layer_b,
+                  swa_layer_b };
+        if (idx_in_group > 0 && (swas_layer_b % 128u) != 0u) {
+            e.swa_scale = rt_.alloc(rank, swas_layer_b);
+            if (!e.swa_scale.ptr) return false;
+        } else {
+            e.swa_scale = { rank,
+                            static_cast<uint8_t *>(ka.sb_swa_scale[(size_t) group_idx].ptr) +
+                                (size_t) idx_in_group * swas_layer_b,
+                            swas_layer_b };
+        }
+    }
+    if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+        std::memset(e.swa.ptr, 0, swa_layer_b);
+        std::memset(e.swa_scale.ptr, 127, swas_layer_b);
+        return true;
+    }
+    const std::vector<uint8_t> init_swa_zero(swa_layer_b, 0u);
+    rt_.memcpy_h2d(rank, e.swa.ptr, init_swa_zero.data(), init_swa_zero.size());
+    rt_.memcpy_h2d(rank, e.swa_scale.ptr, init_swa_scale.data(), init_swa_scale.size());
+    if (!ka.uses_kv_descriptors) {
+        uint8_t * packed_p = static_cast<uint8_t *>(ka.sb_swa_scale[(size_t) group_idx].ptr) +
+                             (size_t) idx_in_group * swas_layer_b;
+        if (packed_p != e.swa_scale.ptr) {
+            rt_.memcpy_h2d(rank, packed_p, init_swa_scale.data(), init_swa_scale.size());
+        }
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::alloc_layer_main_pool(int rank, int layer, int eff_cap_ctx, int max_bucket,
+                                              int pool_slots, bool use_trash, dsv41_persistent_kv_pool & ka) {
+    const dsv41_layer_spec spec = dsv41_describe_layer(layer);
+    auto &                 e    = ka.layers[layer];
+    if (spec.mode == dsv41_layer_mode::REINDEX || spec.mode == dsv41_layer_mode::REUSE_R2 ||
+        spec.mode == dsv41_layer_mode::REUSE_R1) {
+        if (spec.kv_source < 0) return true;
+        const auto & src    = ka.layers[spec.kv_source];
+        e.owns_main         = false;
+        e.main              = src.main;
+        e.main_scale        = src.main_scale;
+        e.index             = src.index;
+        e.index_scale       = src.index_scale;
+        e.main_start        = src.main_start;
+        e.main_scale_start  = src.main_scale_start;
+        e.index_start       = src.index_start;
+        e.index_scale_start = src.index_scale_start;
+        return true;
+    }
+    if (spec.mode != dsv41_layer_mode::FULL && spec.mode != dsv41_layer_mode::PUBLISH) {
+        return true;
+    }
+    const size_t cap       = (size_t) dsv41_kv_pool_capacity(eff_cap_ctx, max_bucket, spec.ratio);
+    const size_t main_rows = (size_t) pool_slots * cap + (use_trash ? 1u : 0u);
+    e.owns_main            = true;
+    e.main                 = rt_.alloc(rank, main_rows * 256u);
+    e.main_scale           = rt_.alloc(rank, main_rows * 32u);
+    e.index                = rt_.alloc(rank, main_rows * 64u);
+    e.index_scale          = rt_.alloc(rank, main_rows * 4u);
+    if (!e.main.ptr || !e.main_scale.ptr || !e.index.ptr || !e.index_scale.ptr) return false;
+    if (ka.uses_kv_descriptors) {
+        e.main_start        = rt_.alloc_u64_addr_u32(rank, e.main.ptr);
+        e.main_scale_start  = rt_.alloc_u64_addr_u32(rank, e.main_scale.ptr);
+        e.index_start       = rt_.alloc_u64_addr_u32(rank, e.index.ptr);
+        e.index_scale_start = rt_.alloc_u64_addr_u32(rank, e.index_scale.ptr);
+        if (!e.main_start.ptr || !e.main_scale_start.ptr ||
+            !e.index_start.ptr || !e.index_scale_start.ptr) return false;
+    }
+    if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+        std::memset(e.main.ptr, 0, main_rows * 256u);
+        std::memset(e.main_scale.ptr, 127, main_rows * 32u);
+        std::memset(e.index.ptr, 0, main_rows * 64u);
+        std::memset(e.index_scale.ptr, 127, main_rows * 4u);
+    } else if (use_trash) {
+        const size_t               trash = main_rows - 1u;
+        const std::vector<uint8_t> z256(256u, 0u);
+        const std::vector<uint8_t> s32(32u, 127u);
+        rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main.ptr) + trash * 256u, z256.data(), 256u);
+        rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main_scale.ptr) + trash * 32u, s32.data(), 32u);
+        rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index.ptr) + trash * 64u, z256.data(), 64u);
+        rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index_scale.ptr) + trash * 4u, s32.data(), 4u);
+        if (spec.mode == dsv41_layer_mode::FULL && spec.ratio == 2) {
+            for (int sl = 0; sl < pool_slots; ++sl) {
+                const size_t r0 = (size_t) sl * cap;
+                rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main.ptr) + r0 * 256u, z256.data(), 256u);
+                rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main_scale.ptr) + r0 * 32u, s32.data(), 32u);
+                rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index.ptr) + r0 * 64u, z256.data(), 64u);
+                rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index_scale.ptr) + r0 * 4u, s32.data(), 4u);
+            }
+        }
+    }
+    if (spec.mode == dsv41_layer_mode::FULL && use_trash) {
+        // Keep >= 8-slot carry_pool floor (32 KB) so dynamic pool_slots < 8 fits compiled carry_pool input.
+        const int    carry_slots = std::max(pool_slots, 8);
+        const size_t cp_bytes    = (size_t) carry_slots * DSV41_CARRY_ROW_BYTES;
+        e.carry_pool             = rt_.alloc(rank, cp_bytes);
+        if (!e.carry_pool.ptr) return false;
+        if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+            std::memset(e.carry_pool.ptr, 0, cp_bytes);
+        } else {
+            const std::vector<uint8_t> zcp(cp_bytes, 0u);
+            rt_.memcpy_h2d(rank, e.carry_pool.ptr, zcp.data(), zcp.size());
+        }
+    }
+    return true;
+}
+
+void dsv41_rank_engine::attach_sb_kv_inputs(const dsv41_persistent_kv_pool & ka, int group_idx, int base_layer,
+                                            std::map<std::string, mc_io_tensor> & in_s) const {
+    const auto & gd = kDsv41SbGroups[group_idx];
+    if (ka.uses_kv_descriptors) {
+        for (int li = 0; li < gd.k; ++li) {
+            const auto &      le  = ka.layers[base_layer + li];
+            const std::string sfx = std::to_string(li);
+            in_s["swa_" + sfx]             = { le.swa.ptr, le.swa.bytes };
+            in_s["swa_scale_" + sfx]       = { le.swa_scale.ptr, le.swa_scale.bytes };
+            in_s["swa_start_" + sfx]       = { le.swa_start.ptr, le.swa_start.bytes };
+            in_s["swa_scale_start_" + sfx] = { le.swa_scale_start.ptr, le.swa_scale_start.bytes };
+        }
+    } else {
+        in_s["swa_b"]       = { ka.sb_swa[(size_t) group_idx].ptr, ka.sb_swa[(size_t) group_idx].bytes };
+        in_s["swa_scale_b"] = { ka.sb_swa_scale[(size_t) group_idx].ptr, ka.sb_swa_scale[(size_t) group_idx].bytes };
+    }
+    const auto & lead = ka.layers[base_layer];
+    if (ka.uses_kv_descriptors && lead.main.ptr && lead.main_start.ptr) {
+        in_s["main_start_addr"]       = { lead.main_start.ptr, lead.main_start.bytes };
+        in_s["main_scale_start_addr"] = { lead.main_scale_start.ptr, lead.main_scale_start.bytes };
+    }
+    if (ka.uses_kv_descriptors && lead.index.ptr && lead.index_start.ptr) {
+        in_s["index_start_addr"]       = { lead.index_start.ptr, lead.index_start.bytes };
+        in_s["index_scale_start_addr"] = { lead.index_scale_start.ptr, lead.index_scale_start.bytes };
+    }
+}
+
 bool dsv41_rank_engine::init_persistent_kv_pool(int context_len, int max_bucket, int max_slots) {
     if (mp_active()) return mp_->init_persistent_kv_pool(context_len, max_bucket, max_slots);
     if (!ready_ || context_len <= 0 || max_bucket <= 0) {
         return false;
     }
-    const int n_slots = std::clamp(max_slots, 1, DSV41_MAX_SLOTS);
-    max_kv_slots_     = n_slots;
-    kv_slots_cap_     = std::max(kv_slots_cap_, dsv41_kv_pool_capacity(context_len, max_bucket, 1));
+    int kv_ctx = context_len;
+    if (const char * env_ctx = std::getenv("GGML_AXERA_DSV41_KV_CTX"); env_ctx && env_ctx[0]) {
+        const int v = std::atoi(env_ctx);
+        if (v >= 1024) kv_ctx = v;
+    }
 
     bool has_batched_attn = false;
+    bool uses_kv_desc     = false;
     if (!resolved_.empty()) {
         for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
-            if (resolved_[0].attn_batched_bucket[bi][0] != nullptr ||
-                resolved_[0].attn_batched_carry_full[bi] != nullptr ||
-                resolved_[0].sb_bucket[(size_t) bi][0] != nullptr) {
+            const mc_kernel_handle * sb0 = resolved_[0].sb_bucket[(size_t) bi][0];
+            if (sb0) {
                 has_batched_attn = true;
+                if (std::find(sb0->input_names.begin(), sb0->input_names.end(), "swa_start_0") != sb0->input_names.end()) {
+                    uses_kv_desc = true;
+                }
                 break;
+            }
+            if (resolved_[0].attn_batched_bucket[bi][0] != nullptr ||
+                resolved_[0].attn_batched_carry_full[bi] != nullptr) {
+                has_batched_attn = true;
             }
         }
     }
-    const bool   use_trash  = (n_slots >= 2) || has_batched_attn;
-    int          detected_ps = (n_slots > 8) ? DSV41_MAX_SLOTS : 8;
-    if (!resolved_.empty()) {
+
+    const int n_slots     = std::clamp(max_slots, 1, DSV41_MAX_SLOTS);
+    max_kv_slots_         = n_slots;
+    const int eff_cap_ctx = uses_kv_desc ? kv_ctx : context_len;
+    kv_slots_cap_         = std::max(kv_slots_cap_, dsv41_kv_pool_capacity(eff_cap_ctx, max_bucket, 1));
+
+    const bool use_trash   = (n_slots >= 2) || has_batched_attn;
+    int        detected_ps = (n_slots > 8) ? DSV41_MAX_SLOTS : 8;
+    if (!uses_kv_desc && !resolved_.empty()) {
         for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
             const mc_kernel_handle * kh = resolved_[0].sb_bucket[(size_t) bi][0];
             if (!kh) kh = resolved_[0].attn_batched_bucket[bi][0];
@@ -1138,7 +1315,18 @@ bool dsv41_rank_engine::init_persistent_kv_pool(int context_len, int max_bucket,
             break;
         }
     }
-    const int    pool_slots = use_trash ? std::clamp(detected_ps, 8, DSV41_MAX_SLOTS) : 1;
+
+    int pool_slots = use_trash ? std::clamp(detected_ps, 8, DSV41_MAX_SLOTS) : 1;
+    if (uses_kv_desc) {
+        if (const char * env_sl = std::getenv("GGML_AXERA_DSV41_KV_SLOTS"); env_sl && env_sl[0]) {
+            pool_slots = std::clamp(std::atoi(env_sl), 1, DSV41_MAX_SLOTS);
+        } else if (eff_cap_ctx < 262144) {
+            // Dynamic context < 262K cannot use static 262K SP4 prefill; shrink slots to -np for max CMM savings.
+            pool_slots = n_slots;
+        } else {
+            pool_slots = std::max(8, n_slots);
+        }
+    }
     const size_t swa_rows_1 = (size_t) DSV41_SWA_RING_SLOTS;
     const size_t swa_rows_a = (size_t) pool_slots * swa_rows_1 + (use_trash ? 1u : 0u);
     const size_t swa_b1     = swa_rows_1 * 512u;
@@ -1155,99 +1343,28 @@ bool dsv41_rank_engine::init_persistent_kv_pool(int context_len, int max_bucket,
     for (int r = 0; r < cfg_.world; ++r) {
         auto & ka = kv_all_[(size_t) r];
         if (!ka.allocated) {
-            ka.context_len   = context_len;
-            ka.max_bucket    = max_bucket;
-            ka.total_slots   = pool_slots;
-            ka.has_trash_row = use_trash;
+            ka.context_len         = eff_cap_ctx;
+            ka.max_bucket          = max_bucket;
+            ka.total_slots         = pool_slots;
+            ka.has_trash_row       = use_trash;
+            ka.uses_kv_descriptors = uses_kv_desc;
             const std::vector<uint8_t> init_swa_scale(swa_rows_a * 16u, 127u);
 
             const size_t swa_layer_b  = swa_rows_a * 512u;
             const size_t swas_layer_b = swa_rows_a * 16u;
-            for (int g = 0; g < 12; ++g) {
-                const int k = kDsv41SbGroups[g].k;
-                ka.sb_swa[(size_t) g]       = rt_.alloc(r, (size_t) k * swa_layer_b);
-                ka.sb_swa_scale[(size_t) g] = rt_.alloc(r, (size_t) k * swas_layer_b);
-                if (!ka.sb_swa[(size_t) g].ptr || !ka.sb_swa_scale[(size_t) g].ptr) return false;
+            if (!uses_kv_desc) {
+                for (int g = 0; g < 12; ++g) {
+                    const int k = kDsv41SbGroups[g].k;
+                    ka.sb_swa[(size_t) g]       = rt_.alloc(r, (size_t) k * swa_layer_b);
+                    ka.sb_swa_scale[(size_t) g] = rt_.alloc(r, (size_t) k * swas_layer_b);
+                    if (!ka.sb_swa[(size_t) g].ptr || !ka.sb_swa_scale[(size_t) g].ptr) return false;
+                }
             }
             for (int l = 0; l < DSV41_LAYERS; ++l) {
-                const dsv41_layer_spec spec = dsv41_describe_layer(l);
-                auto &                 e    = ka.layers[l];
-                int                    idx_in = 0;
-                const int              g      = dsv41_find_sb_group(l, idx_in);
-                e.owns_swa  = false;
-                e.swa       = { r, static_cast<uint8_t *>(ka.sb_swa[(size_t) g].ptr) + (size_t) idx_in * swa_layer_b, swa_layer_b };
-                if (idx_in > 0 && (swas_layer_b % 128u) != 0u) {
-                    // Standalone 128B-aligned shadow for single-layer prefill kernels (896 KiB total)
-                    e.swa_scale = rt_.alloc(r, swas_layer_b);
-                    if (!e.swa_scale.ptr) return false;
-                } else {
-                    e.swa_scale = { r, static_cast<uint8_t *>(ka.sb_swa_scale[(size_t) g].ptr) + (size_t) idx_in * swas_layer_b, swas_layer_b };
-                }
-                if (rt_.kind() == mc_backend_kind::HOST_SIM) {
-                    std::memset(e.swa.ptr, 0, swa_rows_a * 512u);
-                    std::memset(e.swa_scale.ptr, 127, swa_rows_a * 16u);
-                } else {
-                    const std::vector<uint8_t> init_swa_zero(swa_rows_a * 512u, 0u);
-                    rt_.memcpy_h2d(r, e.swa.ptr, init_swa_zero.data(), init_swa_zero.size());
-                    rt_.memcpy_h2d(r, e.swa_scale.ptr, init_swa_scale.data(), init_swa_scale.size());
-                    uint8_t * packed_p = static_cast<uint8_t *>(ka.sb_swa_scale[(size_t) g].ptr) + (size_t) idx_in * swas_layer_b;
-                    if (packed_p != e.swa_scale.ptr) {
-                        rt_.memcpy_h2d(r, packed_p, init_swa_scale.data(), init_swa_scale.size());
-                    }
-                }
-                if (spec.mode == dsv41_layer_mode::FULL || spec.mode == dsv41_layer_mode::PUBLISH) {
-                    const size_t cap       = (size_t) dsv41_kv_pool_capacity(context_len, max_bucket, spec.ratio);
-                    const size_t main_rows = (size_t) pool_slots * cap + (use_trash ? 1u : 0u);
-                    e.owns_main            = true;
-                    e.main                 = rt_.alloc(r, main_rows * 256u);
-                    e.main_scale           = rt_.alloc(r, main_rows * 32u);
-                    e.index                = rt_.alloc(r, main_rows * 64u);
-                    e.index_scale          = rt_.alloc(r, main_rows * 4u);
-                    if (!e.main.ptr || !e.main_scale.ptr || !e.index.ptr || !e.index_scale.ptr) return false;
-                    if (rt_.kind() == mc_backend_kind::HOST_SIM) {
-                        std::memset(e.main.ptr, 0, main_rows * 256u);
-                        std::memset(e.main_scale.ptr, 127, main_rows * 32u);
-                        std::memset(e.index.ptr, 0, main_rows * 64u);
-                        std::memset(e.index_scale.ptr, 127, main_rows * 4u);
-                    } else {
-                        std::vector<uint8_t> init_main_scale(main_rows * 32u, 127u);
-                        std::vector<uint8_t> init_idx_scale(main_rows * 4u, 127u);
-                        rt_.memcpy_h2d(r, e.main_scale.ptr, init_main_scale.data(), init_main_scale.size());
-                        rt_.memcpy_h2d(r, e.index_scale.ptr, init_idx_scale.data(), init_idx_scale.size());
-                        // Zero small 4K main/index pools (<= 64 MiB/layer); skip giant 256K main bulk zero to preserve fast startup.
-                        if (main_rows <= 32768u) {
-                            std::vector<uint8_t> init_main_zero(main_rows * 256u, 0u);
-                            std::vector<uint8_t> init_idx_zero(main_rows * 64u, 0u);
-                            rt_.memcpy_h2d(r, e.main.ptr, init_main_zero.data(), init_main_zero.size());
-                            rt_.memcpy_h2d(r, e.index.ptr, init_idx_zero.data(), init_idx_zero.size());
-                        }
-                    }
-                    if (spec.mode == dsv41_layer_mode::FULL && use_trash) {
-                        const size_t cp_bytes = (size_t) pool_slots * DSV41_CARRY_ROW_BYTES;
-                        e.carry_pool          = rt_.alloc(r, cp_bytes);
-                        if (!e.carry_pool.ptr) return false;
-                        if (rt_.kind() == mc_backend_kind::HOST_SIM) {
-                            std::memset(e.carry_pool.ptr, 0, cp_bytes);
-                        } else {
-                            std::vector<uint8_t> z(cp_bytes, 0u);
-                            rt_.memcpy_h2d(r, e.carry_pool.ptr, z.data(), z.size());
-                        }
-                    }
-                } else if (spec.mode == dsv41_layer_mode::REINDEX && spec.kv_source >= 0) {
-                    const auto & src = ka.layers[spec.kv_source];
-                    e.owns_main      = false;
-                    e.main           = src.main;
-                    e.main_scale     = src.main_scale;
-                    e.index          = src.index;
-                    e.index_scale    = src.index_scale;
-                } else if ((spec.mode == dsv41_layer_mode::REUSE_R2 || spec.mode == dsv41_layer_mode::REUSE_R1) && spec.kv_source >= 0) {
-                    const auto & src = ka.layers[spec.kv_source];
-                    e.owns_main      = false;
-                    e.main           = src.main;
-                    e.main_scale     = src.main_scale;
-                    e.index          = src.index;
-                    e.index_scale    = src.index_scale;
-                }
+                int       idx_in = 0;
+                const int g      = dsv41_find_sb_group(l, idx_in);
+                if (!alloc_layer_swa_pool(r, l, g, idx_in, swa_rows_a, ka, init_swa_scale)) return false;
+                if (!alloc_layer_main_pool(r, l, eff_cap_ctx, max_bucket, pool_slots, use_trash, ka)) return false;
             }
             if (use_trash) {
                 for (int sl = 0; sl < pool_slots; ++sl) {
@@ -1277,7 +1394,7 @@ bool dsv41_rank_engine::init_persistent_kv_pool(int context_len, int max_bucket,
             if (kp.allocated) {
                 continue;
             }
-            kp.context_len   = context_len;
+            kp.context_len   = eff_cap_ctx;
             kp.max_bucket    = max_bucket;
             kp.total_slots   = 1;
             kp.has_trash_row = false;
@@ -1294,12 +1411,12 @@ bool dsv41_rank_engine::init_persistent_kv_pool(int context_len, int max_bucket,
                     if (!e.carry.ptr) return false;
                 }
                 if (all.main.ptr) {
-                    const size_t cap = (size_t) dsv41_kv_pool_capacity(context_len, max_bucket, spec.ratio);
+                    const size_t cap = (size_t) dsv41_kv_pool_capacity(eff_cap_ctx, max_bucket, spec.ratio);
                     e.main       = { r, static_cast<uint8_t *>(all.main.ptr) + (size_t) sl * cap * 256u, cap * 256u };
                     e.main_scale = { r, static_cast<uint8_t *>(all.main_scale.ptr) + (size_t) sl * cap * 32u, cap * 32u };
                 }
                 if (all.index.ptr) {
-                    const size_t cap = (size_t) dsv41_kv_pool_capacity(context_len, max_bucket, spec.ratio);
+                    const size_t cap = (size_t) dsv41_kv_pool_capacity(eff_cap_ctx, max_bucket, spec.ratio);
                     e.index       = { r, static_cast<uint8_t *>(all.index.ptr) + (size_t) sl * cap * 64u, cap * 64u };
                     e.index_scale = { r, static_cast<uint8_t *>(all.index_scale.ptr) + (size_t) sl * cap * 4u, cap * 4u };
                 }
@@ -1314,7 +1431,7 @@ bool dsv41_rank_engine::batched_attn_ready(int bucket_idx) const {
     if (mp_active()) return bucket_idx >= 0 && bucket_idx < DSV41_NUM_BUCKETS && mp_->caps().batched_attn_ready[bucket_idx] != 0;
     if (!ready_ || bucket_idx < 0 || bucket_idx >= DSV41_NUM_BUCKETS || resolved_.empty()) return false;
     if (kv_all_.empty() || !kv_all_[0].allocated || !kv_all_[0].has_trash_row ||
-        kv_all_[0].total_slots < 8) {
+        (!kv_all_[0].uses_kv_descriptors && kv_all_[0].total_slots < 8)) {
         return false;
     }
     const int rows = DSV41_BUCKET_ROWS[bucket_idx];
@@ -1342,7 +1459,8 @@ bool dsv41_rank_engine::batched_attn_carry_ready(int bucket_idx) const {
     if (mp_active()) return bucket_idx >= 0 && bucket_idx < DSV41_NUM_BUCKETS && mp_->caps().batched_attn_carry_ready[bucket_idx] != 0;
     if (!ready_ || bucket_idx < 0 || bucket_idx >= DSV41_NUM_BUCKETS || resolved_.empty()) return false;
     if (kv_all_.empty() || !kv_all_[0].allocated || !kv_all_[0].has_trash_row ||
-        kv_all_[0].total_slots < 8 || !kv_all_[0].layers[2].carry_pool.ptr) {
+        (!kv_all_[0].uses_kv_descriptors && kv_all_[0].total_slots < 8) ||
+        !kv_all_[0].layers[2].carry_pool.ptr) {
         return false;
     }
     const int rows = DSV41_BUCKET_ROWS[bucket_idx];
@@ -1413,8 +1531,8 @@ bool dsv41_rank_engine::build_batched_exec_plan(int bucket_idx, bool enable_dspa
         const bool use_ms  = (b.meta_slab.ptr != nullptr && b.meta_slab.bytes >= ml.total_bytes);
         const bool use_l0i = (b.init_branch.ptr != nullptr && b.init_pre.ptr != nullptr &&
                               b.init_post.ptr != nullptr && b.init_comb.ptr != nullptr);
-        // Stage 2 P4 Super-Block: collapse 40 layers -> 12 Super-Block calls when superblock kernels are present.
-        bool can_use_sb = can_use_fused && rw != nullptr && ka_p.sb_swa[0].ptr != nullptr;
+        // Super-Block Backbone: collapse 40 layers -> 12 Super-Block calls when superblock kernels are present.
+        bool can_use_sb = can_use_fused && rw != nullptr && (ka_p.uses_kv_descriptors || ka_p.sb_swa[0].ptr != nullptr);
         if (can_use_sb) {
             for (int g = 0; g < 12; ++g) {
                 const auto & gd  = kDsv41SbGroups[g];
@@ -1472,8 +1590,6 @@ bool dsv41_rank_engine::build_batched_exec_plan(int bucket_idx, bool enable_dspa
                     { "sin",            { p_sin, rot_bytes } },
                     { "swa_base",       { p_swab, i32_bytes } },
                     { "swa_write_dest", { p_swaw, i32_bytes } },
-                    { "swa_b",          { ka_p.sb_swa[(size_t) g].ptr, ka_p.sb_swa[(size_t) g].bytes } },
-                    { "swa_scale_b",    { ka_p.sb_swa_scale[(size_t) g].ptr, ka_p.sb_swa_scale[(size_t) g].bytes } },
                     { "main_base",      { p_mainb, i32_bytes } },
                     { "pair_a_idx",     { p_paira, i32_bytes } },
                     { "pair_b_idx",     { p_pairb, i32_bytes } },
@@ -1482,6 +1598,7 @@ bool dsv41_rank_engine::build_batched_exec_plan(int bucket_idx, bool enable_dspa
                     { "csin",           { p_csin, rot_bytes } },
                     { "valid",          { p_valid, (size_t) rows } },
                 };
+                attach_sb_kv_inputs(ka_p, g, l, in_s);
                 if (ka_p.layers[l].main.ptr) {
                     in_s["main"]          = { ka_p.layers[l].main.ptr, ka_p.layers[l].main.bytes };
                     in_s["main_scale"]    = { ka_p.layers[l].main_scale.ptr, ka_p.layers[l].main_scale.bytes };

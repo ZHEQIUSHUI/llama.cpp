@@ -429,7 +429,7 @@ bool dsv41_mp_coordinator::commit_and_propose_dspark(const std::vector<dsv41_mp_
                                                      int n_propose, const int * slot_ids,
                                                      const int32_t * anchor_tokens, const int32_t * anchor_pos,
                                                      const int * n_max_per_seq, int32_t * const * out_drafts,
-                                                     int32_t * out_n_drafts) {
+                                                     int32_t * out_n_drafts, bool allow_t6) {
     if (!shm_) return false;
     if (commits.empty() && n_propose <= 0) return true;
     if (n_propose > DSV41_MAX_SLOTS) return false;
@@ -437,7 +437,8 @@ bool dsv41_mp_coordinator::commit_and_propose_dspark(const std::vector<dsv41_mp_
     shm_->n_commits = std::min<int>((int) commits.size(), DSV41_MAX_SLOTS);
     for (int i = 0; i < shm_->n_commits; ++i) shm_->commits[i] = commits[(size_t) i];
 
-    shm_->mtp_n_batch = std::max(0, n_propose);
+    shm_->mtp_n_batch    = std::max(0, n_propose);
+    shm_->mtp_allow_t6   = allow_t6 ? 1u : 0u;
     for (int i = 0; i < shm_->mtp_n_batch; ++i) {
         shm_->mtp_slots[i]   = slot_ids[i];
         shm_->mtp_anchors[i] = anchor_tokens[i];
@@ -705,7 +706,8 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 if (ok && shm->mtp_n_batch == 1) {
                     const int got = eng.propose_dspark_draft_mp_worker(
                         shm->mtp_slots[0], ckpt_idx, shm->mtp_anchors[0], shm->mtp_pos[0], shm->mtp_nmax[0],
-                        local_comm, local_sched, shm->mtp_lb[0], shm->mtp_best[0], barrier_fn, shm->mtp_drafts[0]);
+                        local_comm, local_sched, shm->mtp_lb[0], shm->mtp_best[0], barrier_fn, shm->mtp_drafts[0],
+                        shm->mtp_beam_shm, shm->mtp_allow_t6 != 0);
                     if (rank == 0) shm->mtp_got[0] = got;
                 } else if (ok && shm->mtp_n_batch >= 2) {
                     ok = eng.propose_dspark_draft_batch_mp_worker(
