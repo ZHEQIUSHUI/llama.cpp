@@ -78,12 +78,36 @@ std::string blk_name(int il, const char * suffix) {
     return "blk." + std::to_string(il) + "." + suffix;
 }
 
-// Parallel pread of a BF16 tensor + fused per-chunk amax calculation while L2-hot!
+// Parallel pread (or fast /dev/nvme_cmm bulk_read) of a BF16 tensor + fused per-chunk amax calculation while L2-hot!
 float read_bf16_and_amax(const tensor_ref & tr, std::vector<uint8_t> & buf, const build_ops & ops, const char * what) {
     if (tr.type != TTYPE_BF16) {
         throw std::runtime_error(std::string("q4e_gguf: expected BF16 for ") + what);
     }
     buf.resize(tr.nbytes);
+    if (tr.fd >= 0 && ops.bulk_read && tr.nbytes >= (4u << 20)) {
+        const size_t row_b = (size_t) tr.ne[0] * 2;
+        float amax = 0.0f;
+        const bool ok = ops.bulk_read(tr.fd, tr.foff, tr.nbytes, row_b,
+            [&](size_t r0, const uint8_t * data, size_t nr) {
+                const size_t off = r0 * row_b;
+                const size_t bytes = nr * row_b;
+                constexpr size_t SLICE = 2u << 20;
+                const int64_t ns = std::max<int64_t>(1, (int64_t) ((bytes + SLICE - 1) / SLICE));
+                std::vector<float> cmx((size_t) ns, 0.0f);
+                auto work = [&](int64_t si) {
+                    const size_t o = (size_t) si * SLICE;
+                    const size_t k = std::min(SLICE, bytes - o);
+                    memcpy(buf.data() + off + o, data + o, k);
+                    cmx[(size_t) si] = axera_bf16_amax_fast((const uint16_t *) (data + o), (int64_t) (k / 2));
+                };
+                if (ns > 1 && ops.parallel_for) ops.parallel_for(ns, work);
+                else work(0);
+                for (float v : cmx) amax = std::fmax(amax, v);
+            });
+        if (ok) {
+            return amax;
+        }
+    }
     constexpr size_t CHUNK = 2u << 20;  // even multiple of 2 bytes
     const int64_t    nc    = std::max<int64_t>(1, (int64_t) ((tr.nbytes + CHUNK - 1) / CHUNK));
     std::vector<float> cmx((size_t) nc, 0.0f);
@@ -110,7 +134,7 @@ float read_bf16_and_amax(const tensor_ref & tr, std::vector<uint8_t> & buf, cons
 }
 
 // Stream a BF16 [rows, K] tensor -> MXFP8 codes [rows, K] + E8M0 scales [rows, K/32]
-// using L2-hot thread_local row chunks (no full-tensor staging buffer!).
+// using L2-hot thread_local row chunks (or double-buffered /dev/nvme_cmm staging when available).
 void convert_bf16_to_mxfp8(const tensor_ref & tr, uint8_t * dst_q, uint8_t * dst_s,
                            const build_ops & ops, const char * what) {
     if (tr.type != TTYPE_BF16) {
@@ -123,6 +147,29 @@ void convert_bf16_to_mxfp8(const tensor_ref & tr, uint8_t * dst_q, uint8_t * dst
     }
     const size_t row_b = (size_t) K * 2;
     const size_t s_row = (size_t) (K / AXERA_MX_GROUP);
+
+    if (tr.fd >= 0 && ops.bulk_read && tr.nbytes >= (4u << 20)) {
+        const bool ok = ops.bulk_read(tr.fd, tr.foff, (size_t) R * row_b, row_b,
+            [&](size_t r0, const uint8_t * data, size_t nr) {
+                const int64_t step = std::max<int64_t>(1, std::min<int64_t>((int64_t) nr, 256));
+                const int64_t nt   = ((int64_t) nr + step - 1) / step;
+                auto work = [&](int64_t ti) {
+                    const int64_t b0 = ti * step;
+                    const int64_t b1 = std::min<int64_t>((int64_t) nr, b0 + step);
+                    for (int64_t r = b0; r < b1; ++r) {
+                        axera_quantize_row_mxfp8_bf16(
+                            (const uint16_t *) (data + (size_t) r * row_b),
+                            dst_q + (r0 + (size_t) r) * (size_t) K,
+                            dst_s + (r0 + (size_t) r) * s_row, K);
+                    }
+                };
+                if (nt > 1 && ops.parallel_for) ops.parallel_for(nt, work);
+                else for (int64_t ti = 0; ti < nt; ++ti) work(ti);
+            });
+        if (ok) {
+            return;
+        }
+    }
 
     // Choose chunk height targeting ~2 MiB per task (fits comfortably in L2/L3 while saturating NVMe).
     const int64_t target_bytes = (tr.nbytes >= (64u << 20)) ? (4 << 20) : (1 << 20);
@@ -770,40 +817,59 @@ build_stats build_main_banks(const std::map<std::string, tensor_ref> & t,
             }
 
             layer_range_tracker rng;
-            rng.add(wd);
             rng.add(wds);
-            rng.add(wg);
             rng.add(wgs);
 
             // Down experts (256 experts x 576 KiB = 144 MiB)
             uint8_t * dq_layer = B("moe_expert_down") + (size_t) il * down_layer_q;
             uint8_t * ds_layer = B("moe_expert_down_scale") + (size_t) il * down_layer_s;
-            ops.parallel_for(g.E, [&](int64_t e) {
-                uint8_t * dq = dq_layer + (size_t) e * down_exp_q;
-                uint8_t * ds = ds_layer + (size_t) e * down_exp_s;
-                if (wd.fd >= 0) {
-                    thread_local std::vector<uint8_t> ebuf;
-                    if (ebuf.size() < down_exp_src) {
-                        ebuf.resize(down_exp_src);
+            bool down_used_bulk = false;
+            if (wd.fd >= 0 && ops.bulk_read) {
+                down_used_bulk = ops.bulk_read(wd.fd, wd.foff, (size_t) g.E * down_exp_src, down_exp_src,
+                    [&](size_t e0, const uint8_t * data, size_t n_e) {
+                        ops.parallel_for((int64_t) n_e, [&](int64_t ei) {
+                            const size_t e = e0 + (size_t) ei;
+                            uint8_t * dq = dq_layer + e * down_exp_q;
+                            uint8_t * ds = ds_layer + e * down_exp_s;
+                            const uint8_t * src = data + (size_t) ei * down_exp_src;
+                            for (int64_t r = 0; r < g.H; ++r) {
+                                axera_unpack_nvfp4_row_fast(src + (size_t) r * (size_t) (g.ff_exp / 64) * 36,
+                                                            g.ff_exp,
+                                                            dq + (size_t) r * (size_t) (g.ff_exp / 2),
+                                                            ds + (size_t) r * (size_t) (g.ff_exp / 16));
+                            }
+                        });
+                    });
+            }
+            if (!down_used_bulk) {
+                rng.add(wd);
+                ops.parallel_for(g.E, [&](int64_t e) {
+                    uint8_t * dq = dq_layer + (size_t) e * down_exp_q;
+                    uint8_t * ds = ds_layer + (size_t) e * down_exp_s;
+                    if (wd.fd >= 0) {
+                        thread_local std::vector<uint8_t> ebuf;
+                        if (ebuf.size() < down_exp_src) {
+                            ebuf.resize(down_exp_src);
+                        }
+                        pread_exact(wd.fd, ebuf.data(), down_exp_src, wd.foff + (off_t) ((size_t) e * down_exp_src),
+                                    "ffn_down_exps");
+                        for (int64_t r = 0; r < g.H; ++r) {
+                            axera_unpack_nvfp4_row_fast(ebuf.data() + (size_t) r * (size_t) (g.ff_exp / 64) * 36,
+                                                        g.ff_exp,
+                                                        dq + (size_t) r * (size_t) (g.ff_exp / 2),
+                                                        ds + (size_t) r * (size_t) (g.ff_exp / 16));
+                        }
+                    } else {
+                        const uint8_t * src = wd.ptr + (size_t) e * down_exp_src;
+                        for (int64_t r = 0; r < g.H; ++r) {
+                            axera_unpack_nvfp4_row_fast(src + (size_t) r * (size_t) (g.ff_exp / 64) * 36,
+                                                        g.ff_exp,
+                                                        dq + (size_t) r * (size_t) (g.ff_exp / 2),
+                                                        ds + (size_t) r * (size_t) (g.ff_exp / 16));
+                        }
                     }
-                    pread_exact(wd.fd, ebuf.data(), down_exp_src, wd.foff + (off_t) ((size_t) e * down_exp_src),
-                                "ffn_down_exps");
-                    for (int64_t r = 0; r < g.H; ++r) {
-                        axera_unpack_nvfp4_row_fast(ebuf.data() + (size_t) r * (size_t) (g.ff_exp / 64) * 36,
-                                                    g.ff_exp,
-                                                    dq + (size_t) r * (size_t) (g.ff_exp / 2),
-                                                    ds + (size_t) r * (size_t) (g.ff_exp / 16));
-                    }
-                } else {
-                    const uint8_t * src = wd.ptr + (size_t) e * down_exp_src;
-                    for (int64_t r = 0; r < g.H; ++r) {
-                        axera_unpack_nvfp4_row_fast(src + (size_t) r * (size_t) (g.ff_exp / 64) * 36,
-                                                    g.ff_exp,
-                                                    dq + (size_t) r * (size_t) (g.ff_exp / 2),
-                                                    ds + (size_t) r * (size_t) (g.ff_exp / 16));
-                    }
-                }
-            });
+                });
+            }
             read_tensor_range(wds, 0, (size_t) g.E * sizeof(float),
                               BF("moe_expert_down_scale2") + (size_t) il * (size_t) g.E, "ffn_down_exps.scale");
             if (ops.flush_slice) {
@@ -814,32 +880,53 @@ build_stats build_main_banks(const std::map<std::string, tensor_ref> & t,
             // Gate-Up experts (256 experts x 1152 KiB = 288 MiB)
             uint8_t * gq_layer = B("moe_expert_gate_up") + (size_t) il * gu_layer_q;
             uint8_t * gs_layer = B("moe_expert_gate_up_scale") + (size_t) il * gu_layer_s;
-            ops.parallel_for(g.E, [&](int64_t e) {
-                uint8_t * dq = gq_layer + (size_t) e * gu_exp_q;
-                uint8_t * ds = gs_layer + (size_t) e * gu_exp_s;
-                if (wg.fd >= 0) {
-                    thread_local std::vector<uint8_t> ebuf;
-                    if (ebuf.size() < gu_exp_src) {
-                        ebuf.resize(gu_exp_src);
+            bool gu_used_bulk = false;
+            if (wg.fd >= 0 && ops.bulk_read) {
+                gu_used_bulk = ops.bulk_read(wg.fd, wg.foff, (size_t) g.E * gu_exp_src, gu_exp_src,
+                    [&](size_t e0, const uint8_t * data, size_t n_e) {
+                        ops.parallel_for((int64_t) n_e, [&](int64_t ei) {
+                            const size_t e = e0 + (size_t) ei;
+                            uint8_t * dq = gq_layer + e * gu_exp_q;
+                            uint8_t * ds = gs_layer + e * gu_exp_s;
+                            const uint8_t * src = data + (size_t) ei * gu_exp_src;
+                            for (int64_t r = 0; r < 2 * g.ff_exp; ++r) {
+                                axera_unpack_nvfp4_row_fast(src + (size_t) r * (size_t) (g.H / 64) * 36,
+                                                            g.H,
+                                                            dq + (size_t) r * (size_t) (g.H / 2),
+                                                            ds + (size_t) r * (size_t) (g.H / 16));
+                            }
+                        });
+                    });
+            }
+            if (!gu_used_bulk) {
+                rng.add(wg);
+                ops.parallel_for(g.E, [&](int64_t e) {
+                    uint8_t * dq = gq_layer + (size_t) e * gu_exp_q;
+                    uint8_t * ds = gs_layer + (size_t) e * gu_exp_s;
+                    if (wg.fd >= 0) {
+                        thread_local std::vector<uint8_t> ebuf;
+                        if (ebuf.size() < gu_exp_src) {
+                            ebuf.resize(gu_exp_src);
+                        }
+                        pread_exact(wg.fd, ebuf.data(), gu_exp_src, wg.foff + (off_t) ((size_t) e * gu_exp_src),
+                                    "ffn_gate_up_exps");
+                        for (int64_t r = 0; r < 2 * g.ff_exp; ++r) {
+                            axera_unpack_nvfp4_row_fast(ebuf.data() + (size_t) r * (size_t) (g.H / 64) * 36,
+                                                        g.H,
+                                                        dq + (size_t) r * (size_t) (g.H / 2),
+                                                        ds + (size_t) r * (size_t) (g.H / 16));
+                        }
+                    } else {
+                        const uint8_t * src = wg.ptr + (size_t) e * gu_exp_src;
+                        for (int64_t r = 0; r < 2 * g.ff_exp; ++r) {
+                            axera_unpack_nvfp4_row_fast(src + (size_t) r * (size_t) (g.H / 64) * 36,
+                                                        g.H,
+                                                        dq + (size_t) r * (size_t) (g.H / 2),
+                                                        ds + (size_t) r * (size_t) (g.H / 16));
+                        }
                     }
-                    pread_exact(wg.fd, ebuf.data(), gu_exp_src, wg.foff + (off_t) ((size_t) e * gu_exp_src),
-                                "ffn_gate_up_exps");
-                    for (int64_t r = 0; r < 2 * g.ff_exp; ++r) {
-                        axera_unpack_nvfp4_row_fast(ebuf.data() + (size_t) r * (size_t) (g.H / 64) * 36,
-                                                    g.H,
-                                                    dq + (size_t) r * (size_t) (g.H / 2),
-                                                    ds + (size_t) r * (size_t) (g.H / 16));
-                    }
-                } else {
-                    const uint8_t * src = wg.ptr + (size_t) e * gu_exp_src;
-                    for (int64_t r = 0; r < 2 * g.ff_exp; ++r) {
-                        axera_unpack_nvfp4_row_fast(src + (size_t) r * (size_t) (g.H / 64) * 36,
-                                                    g.H,
-                                                    dq + (size_t) r * (size_t) (g.H / 2),
-                                                    ds + (size_t) r * (size_t) (g.H / 16));
-                    }
-                }
-            });
+                });
+            }
             std::vector<float> gu_sc((size_t) g.E);
             read_tensor_range(wgs, 0, (size_t) g.E * sizeof(float), gu_sc.data(), "ffn_gate_up_exps.scale");
             float * gu_s2_dst = BF("moe_expert_gate_up_scale2") + (size_t) il * (size_t) g.E * 2;

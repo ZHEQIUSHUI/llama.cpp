@@ -6,10 +6,10 @@
 #include "model.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
-
-#include <cstring>
+#include <vector>
 
 namespace axera {
 namespace {
@@ -122,6 +122,12 @@ struct composite final : model {
         }
     }
 
+    void release_seq(int32_t seq_id) override {
+        if (llm) {
+            llm->release_seq(seq_id);
+        }
+    }
+
     void state_commit(int64_t n_cells) override {
         if (llm) {
             llm->state_commit(n_cells);
@@ -218,18 +224,37 @@ static std::shared_ptr<model> make_model_of(const manifest & m) {
     return c;
 }
 
+static std::mutex                                           g_made_mu;
+static std::map<const manifest *, std::weak_ptr<model>>     g_made;
+
 // one adapter per kernel directory in the process: every backend (llama.cpp's contexts of the model, e.g. a
 // speculative draft context next to the target, mtmd's) shares its weights, state and kernels
 std::shared_ptr<model> make_model(const manifest & m) {
-    static std::mutex                                           mu;
-    static std::map<const manifest *, std::weak_ptr<model>> made;
-    std::lock_guard<std::mutex>                                 lock(mu);
-    std::shared_ptr<model>                                      p = made[&m].lock();
+    std::lock_guard<std::mutex> lock(g_made_mu);
+    std::shared_ptr<model>      p = g_made[&m].lock();
     if (!p) {
-        p        = make_model_of(m);
-        made[&m] = p;
+        p          = make_model_of(m);
+        g_made[&m] = p;
     }
     return p;
+}
+
+void release_seq_all(int32_t seq_id) {
+    std::vector<std::shared_ptr<model>> live;
+    {
+        std::lock_guard<std::mutex> lock(g_made_mu);
+        for (auto it = g_made.begin(); it != g_made.end(); ) {
+            if (auto p = it->second.lock()) {
+                live.push_back(std::move(p));
+                ++it;
+            } else {
+                it = g_made.erase(it);
+            }
+        }
+    }
+    for (auto & p : live) {
+        p->release_seq(seq_id);
+    }
 }
 
 model_caps model_caps_of(const manifest & m) {

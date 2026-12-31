@@ -35,7 +35,8 @@ state & s() {
 static thread_local bool t_draft = false;
 static thread_local int  t_chain = 0;
 static thread_local bool t_argmax_direct_ok = true;
-static thread_local int  t_argmax_batch_mode = -1;  // -1: default (v.enabled), 0: force off, 1: force on (all slots greedy, no suppress)
+static thread_local int  t_argmax_batch_mode = -1;  // -1: default (v.enabled), 0: force off, 1: force on (all slots greedy, suppress checked per-batch)
+static thread_local std::vector<int32_t> t_argmax_batch_suppress;
 static std::mutex        g_chain_mu;
 static bool              g_chain_available = false;
 static std::vector<int32_t>   g_chain_ids;
@@ -164,6 +165,39 @@ int dflash2_has_8x4() {
     {
         std::lock_guard<std::mutex> lk(g_chain_mu);
         fn   = g_df2_hooks.has_8x4;
+        user = g_df2_hooks.user;
+    }
+    return fn ? fn(user) : 0;
+}
+
+int dflash2_has_8x8() {
+    dflash2_has_8x8_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.has_8x8;
+        user = g_df2_hooks.user;
+    }
+    return fn ? fn(user) : 0;
+}
+
+int dflash2_has_16x4() {
+    dflash2_has_16x4_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.has_16x4;
+        user = g_df2_hooks.user;
+    }
+    return fn ? fn(user) : 0;
+}
+
+int dflash2_has_16x8() {
+    dflash2_has_16x8_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_df2_hooks.has_16x8;
         user = g_df2_hooks.user;
     }
     return fn ? fn(user) : 0;
@@ -326,7 +360,7 @@ int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 64;
+    v.R = 128;
     v.pubs.clear();
     v.suppress.clear();
     if (ids && n > 0) {
@@ -339,7 +373,7 @@ int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     }
     // A sampler is configured before the adapter loads the manifest. Request the fast path now; the combined head
     // publishes rows once it runs, and a manifest without one simply never publishes (the caller then falls back to
-    // the full logits). Four is the largest head the model code binds, including MTP verify.
+    // the full logits). Up to 128 rows (16x8 multi-slot DFlash2 verify).
     v.enabled = true;
     return v.R;
 }
@@ -351,7 +385,7 @@ void argmax_reset() {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 64;
+    v.R = 128;
     v.pubs.clear();
     v.suppress.clear();
 }
@@ -367,6 +401,9 @@ void argmax_set_direct_ok(bool ok) {
 
 void argmax_set_batch_mode(int mode) {
     t_argmax_batch_mode = mode;
+    if (mode != 1) {
+        t_argmax_batch_suppress.clear();
+    }
     if (mode == 0 && !t_draft) {
         state & v = s();
         std::lock_guard<std::mutex> lk(v.mu);
@@ -374,9 +411,20 @@ void argmax_set_batch_mode(int mode) {
     }
 }
 
+void argmax_set_batch_suppress(const int32_t * ids, int32_t n) {
+    t_argmax_batch_suppress.clear();
+    if (ids && n > 0) {
+        t_argmax_batch_suppress.assign(ids, ids + n);
+        std::sort(t_argmax_batch_suppress.begin(), t_argmax_batch_suppress.end());
+        t_argmax_batch_suppress.erase(
+            std::unique(t_argmax_batch_suppress.begin(), t_argmax_batch_suppress.end()),
+            t_argmax_batch_suppress.end());
+    }
+}
+
 bool argmax_has_suppress() {
     if (t_argmax_batch_mode == 1) {
-        return false;
+        return !t_argmax_batch_suppress.empty();
     }
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
@@ -404,7 +452,15 @@ bool argmax_can_publish(const int32_t * ids, int32_t rows) {
     if ((t_argmax_batch_mode < 0 && !v.enabled) || !ids || rows <= 0 || rows > v.R) {
         return false;
     }
-    if (t_argmax_batch_mode != 1) {
+    if (t_argmax_batch_mode == 1) {
+        if (!t_argmax_batch_suppress.empty()) {
+            for (int32_t r = 0; r < rows; ++r) {
+                if (std::binary_search(t_argmax_batch_suppress.begin(), t_argmax_batch_suppress.end(), ids[r])) {
+                    return false;
+                }
+            }
+        }
+    } else {
         for (int32_t r = 0; r < rows; ++r) {
             if (std::binary_search(v.suppress.begin(), v.suppress.end(), ids[r])) {
                 return false;
@@ -426,7 +482,16 @@ bool argmax_publish(const int32_t * ids, const float * logits, int32_t rows, con
     auto drop_rows = [&]() {
         v.pubs.erase(std::remove_if(v.pubs.begin(), v.pubs.end(), same_rows), v.pubs.end());
     };
-    if (t_argmax_batch_mode != 1) {
+    if (t_argmax_batch_mode == 1) {
+        if (!t_argmax_batch_suppress.empty()) {
+            for (int32_t r = 0; r < rows; ++r) {
+                if (std::binary_search(t_argmax_batch_suppress.begin(), t_argmax_batch_suppress.end(), ids[r])) {
+                    drop_rows();
+                    return false;
+                }
+            }
+        }
+    } else {
         for (int32_t r = 0; r < rows; ++r) {
             if (std::binary_search(v.suppress.begin(), v.suppress.end(), ids[r])) {
                 drop_rows();
@@ -436,7 +501,7 @@ bool argmax_publish(const int32_t * ids, const float * logits, int32_t rows, con
     }
     auto it = std::find_if(v.pubs.begin(), v.pubs.end(), same_rows);
     if (it == v.pubs.end()) {
-        if (v.pubs.size() >= 8) {
+        if (v.pubs.size() >= 16) {
             v.pubs.erase(v.pubs.begin());
         }
         v.pubs.emplace_back();

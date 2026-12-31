@@ -17,6 +17,7 @@ int  argmax_configure(bool enabled, const int32_t * ids, int32_t n);
 void argmax_reset();
 void argmax_set_direct_ok(bool ok);
 void argmax_set_batch_mode(int mode);
+void argmax_set_batch_suppress(const int32_t * ids, int32_t n);
 bool argmax_has_suppress();
 bool argmax_wanted();
 bool argmax_can_publish(const int32_t * ids, int32_t rows);
@@ -58,6 +59,12 @@ using dflash2_set_prefill_rem_fn   = void (*)(int64_t rem_after, void * user);
 using dflash2_set_prefill_rem_seq_fn = void (*)(int32_t seq_id, int64_t rem_after, void * user);
 // Returns 0=off, 1=8x4 for np>=5 (Qwen4), 2=8x4 for np>=2 (Q38FN)
 using dflash2_has_8x4_fn             = int  (*)(void * user);
+// Returns 0=off/absent, 1=auto (adaptive 8x8<->8x4<->batch8), 2=forced 8x8
+using dflash2_has_8x8_fn             = int  (*)(void * user);
+// Returns 0=off/absent, 1=ready (NP=9..16)
+using dflash2_has_16x4_fn            = int  (*)(void * user);
+// Returns 0=off/absent, 1=auto (adaptive 16x4<->16x8<->batch16), 2=forced 16x8 (NP=9..16)
+using dflash2_has_16x8_fn            = int  (*)(void * user);
 using dflash2_set_bypass_t1_fn       = void (*)(bool bypass, void * user);
 
 struct dflash2_hooks {
@@ -71,6 +78,9 @@ struct dflash2_hooks {
     dflash2_set_prefill_rem_fn     set_prefill_rem     = nullptr;
     dflash2_set_prefill_rem_seq_fn set_prefill_rem_seq = nullptr;
     dflash2_has_8x4_fn             has_8x4             = nullptr;
+    dflash2_has_8x8_fn             has_8x8             = nullptr;
+    dflash2_has_16x4_fn            has_16x4            = nullptr;
+    dflash2_has_16x8_fn            has_16x8            = nullptr;
     dflash2_set_bypass_t1_fn       set_bypass_t1       = nullptr;
     void *                         user                = nullptr;
 };
@@ -90,6 +100,9 @@ void dflash2_notify_reset_seq(int32_t seq_id, int32_t pos_from);
 void dflash2_set_prefill_rem(int64_t rem_after);
 void dflash2_set_prefill_rem_seq(int32_t seq_id, int64_t rem_after);
 int  dflash2_has_8x4();
+int  dflash2_has_8x8();
+int  dflash2_has_16x4();
+int  dflash2_has_16x8();
 void dflash2_set_bypass_t1(bool bypass);
 
 }  // namespace axera

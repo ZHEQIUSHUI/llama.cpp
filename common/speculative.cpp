@@ -185,6 +185,21 @@ int common_speculative_dflash2_has_8x4() {
     return (api && api->dflash2_has_8x4) ? api->dflash2_has_8x4() : 0;
 }
 
+int common_speculative_dflash2_has_8x8() {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return (api && api->dflash2_has_8x8) ? api->dflash2_has_8x8() : 0;
+}
+
+int common_speculative_dflash2_has_16x4() {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return (api && api->dflash2_has_16x4) ? api->dflash2_has_16x4() : 0;
+}
+
+int common_speculative_dflash2_has_16x8() {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return (api && api->dflash2_has_16x8) ? api->dflash2_has_16x8() : 0;
+}
+
 void common_speculative_dflash2_set_bypass_t1(bool bypass) {
     const ggml_axera_argmax * api = spec_axera_api();
     if (api && api->dflash2_set_bypass_t1) {

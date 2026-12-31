@@ -146,6 +146,15 @@ void common_speculative_dflash2_set_prefill_rem(int64_t rem_after, int32_t seq_i
 // Multi-slot 8x4 direct NPU DFlash2 mode: 0=off, 1=np>=5 (Qwen4), 2=np>=2 (Q38FN).
 int common_speculative_dflash2_has_8x4();
 
+// Multi-slot 8x8 direct NPU DFlash2 mode: 0=off/absent, 1=auto (adaptive 8x8<->8x4<->batch8), 2=forced 8x8.
+int common_speculative_dflash2_has_8x8();
+
+// Multi-slot 16x4 direct NPU DFlash2 mode (NP=9..16): 0=off/absent, 1=ready.
+int common_speculative_dflash2_has_16x4();
+
+// Multi-slot 16x8 direct NPU DFlash2 mode (NP=9..16): 0=off/absent, 1=auto (adaptive 16x4<->16x8<->batch16), 2=forced 16x8.
+int common_speculative_dflash2_has_16x8();
+
 // Optional hint for T=1 single-slot decode while direct NPU DFlash2 is active:
 // when true, route T=1 decode directly to native dec_loop40 instead of Verify8 T=1.
 void common_speculative_dflash2_set_bypass_t1(bool bypass);

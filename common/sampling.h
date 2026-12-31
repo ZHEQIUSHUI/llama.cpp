@@ -98,6 +98,8 @@ bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
 // returns true if this sampler is configured to consume fused NPU greedy argmax directly
 bool common_sampler_uses_npu_argmax(const struct common_sampler * gsmpl);
+// appends any -INFINITY suppress-only token IDs for this sampler (used by multi-slot fused argmax guard)
+void common_sampler_npu_suppress_ids(const struct common_sampler * gsmpl, std::vector<int32_t> & out);
 
 // helpers
 

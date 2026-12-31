@@ -114,8 +114,8 @@ struct ggml_backend_axera_buffer_context {
     ~ggml_backend_axera_buffer_context() {
         if (vir && !view) {
             if (!nc && size) {  // no dirty line of ours may reach the memory after its next owner (the engine) writes it
-                AX_SYS_MflushCache(phy, vir, (AX_U32) size);
-                AX_SYS_MinvalidateCache(phy, vir, (AX_U32) size);
+                flush();
+                invalidate();
             }
             axera_mem_trace("free", nc ? "nc" : "c", phy, size);
             AX_SYS_MemFree(phy, vir);
@@ -160,6 +160,8 @@ axera_cmm axera_cmm_alloc(size_t size);     // cached, zeroed
 axera_cmm axera_cmm_alloc_bank(size_t size);  // zeroed on the host pool, not flushed (the caller fills and flushes)
 axera_cmm axera_cmm_alloc_raw(size_t size); // cached, no zero / cache flush (the caller zeroes it)
 axera_cmm axera_cmm_try_alloc_raw(size_t size); // same as alloc_raw, returns nullptr on CMM OOM/fragmentation
+axera_cmm axera_cmm_try_alloc_raw_aligned(size_t size, size_t align); // cached, raw, explicit physical alignment (e.g. 4096 for /dev/nvme_cmm)
+axera_cmm axera_cmm_alloc_raw_aligned(size_t size, size_t align);     // aborts on OOM
 axera_cmm axera_cmm_alloc_nc(size_t size);  // non-cacheable (host writes only)
 // bytes off .. off + size of b as a buffer of its own (b outlives it)
 axera_cmm axera_cmm_view(const ggml_backend_axera_buffer_context * b, size_t off, size_t size);

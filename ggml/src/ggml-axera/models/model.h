@@ -27,6 +27,8 @@ struct model {
     virtual size_t state_read(const void * src, size_t size, uint32_t flags) { (void) src; (void) size; (void) flags; return 0; }
     virtual void state_flush() {}  // every deferred state_write is complete on return (any thread)
     virtual void state_commit(int64_t n_cells) { (void) n_cells; }
+    // Release backend-owned per-sequence resources (e.g. paged QSA physical pages) when a slot is cleared.
+    virtual void release_seq(int32_t seq_id) { (void) seq_id; }
     // The state machine's result for the graph that just failed (axera::seq_status; 0: no miss). llama.cpp turns a
     // seq miss into a retryable decode result so the server can discard the stale prompt and replay from cell 0.
     virtual int last_state_status() const { return 0; }
@@ -39,6 +41,8 @@ struct model {
 
 // the adapter of the manifest's model; aborts for a model this backend has no adapter for
 std::shared_ptr<model> make_model(const manifest & m);
+// Notify all currently instantiated adapters that sequence `seq_id` has been cleared (no-op if none exist).
+void release_seq_all(int32_t seq_id);
 // What llama.cpp may assume about the manifest's language-model adapter, known without making it (an adapter's
 // constructor may allocate CMM):
 //   owns_kv_cache  it keeps the KV cache in its own CMM pools, llama.cpp's cache tensors are unused (lazy host memory)

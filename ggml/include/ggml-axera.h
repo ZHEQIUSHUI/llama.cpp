@@ -88,6 +88,12 @@ typedef struct ggml_axera_argmax {
     // Optional hint for T=1 single-slot decode while DFlash2 is active: route directly to native dec_loop40
     // (avoiding Verify8 T=1 overhead during low-acceptance adaptive fallback).
     void (*dflash2_set_bypass_t1)(int bypass);
+    // Multi-slot 8x8 direct NPU DFlash2 mode: 0=off/absent, 1=auto (adaptive 8x8<->8x4<->batch8), 2=forced 8x8.
+    int  (*dflash2_has_8x8)(void);
+    // Multi-slot 16x4 direct NPU DFlash2 mode (NP=9..16): 0=off/absent, 1=ready.
+    int  (*dflash2_has_16x4)(void);
+    // Multi-slot 16x8 direct NPU DFlash2 mode (NP=9..16): 0=off/absent, 1=auto (adaptive 16x4<->16x8<->batch16), 2=forced 16x8.
+    int  (*dflash2_has_16x8)(void);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address
@@ -127,6 +133,10 @@ GGML_BACKEND_API bool ggml_backend_axera_vit_fixed_geometry(int32_t * width, int
 // The frames of the next vision compute (thread-local; the caller clears with n = 0).
 GGML_BACKEND_API void ggml_backend_axera_set_raw_frames(const ggml_axera_raw_frame * frames, int32_t n);
 GGML_BACKEND_API const ggml_axera_raw_frame * ggml_backend_axera_raw_frames(int32_t * n);
+
+// Release backend-owned per-sequence resources (e.g. multi-slot paged QSA physical pages and transient DFlash2 state)
+// when a sequence slot is cleared (safe no-op if no multi-slot adapter is active).
+GGML_BACKEND_API void ggml_backend_axera_release_seq(int32_t seq_id);
 
 #ifdef  __cplusplus
 }

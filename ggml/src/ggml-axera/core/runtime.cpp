@@ -644,14 +644,27 @@ axera_cmm axera_cmm_alloc_raw(size_t size) {
     return b;
 }
 
-axera_cmm axera_cmm_try_alloc_raw(size_t size) {
+axera_cmm axera_cmm_try_alloc_raw_aligned(size_t size, size_t align) {
+    const size_t eff_align = std::max<size_t>(align, AXERA_ALIGNMENT);
     auto b  = std::make_unique<ggml_backend_axera_buffer_context>();
-    b->size = GGML_PAD(std::max<size_t>(size, 1), AXERA_ALIGNMENT);
-    if (axera_sys_alloc(&b->phy, &b->vir, b->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml-axera", true) != 0) {
+    b->size = GGML_PAD(std::max<size_t>(size, 1), eff_align);
+    if (axera_sys_alloc(&b->phy, &b->vir, b->size, (AX_U32) eff_align, (const AX_S8 *) "ggml-axera", true) != 0) {
         return nullptr;
     }
     axera_mem_trace("alloc", "raw", b->phy, b->size);
     return b;
+}
+
+axera_cmm axera_cmm_alloc_raw_aligned(size_t size, size_t align) {
+    auto b = axera_cmm_try_alloc_raw_aligned(size, align);
+    if (!b) {
+        GGML_ABORT("%s: failed to allocate %zu bytes (align %zu) of CMM\n", __func__, size, align);
+    }
+    return b;
+}
+
+axera_cmm axera_cmm_try_alloc_raw(size_t size) {
+    return axera_cmm_try_alloc_raw_aligned(size, AXERA_ALIGNMENT);
 }
 
 // a weight bank: zeroed on the host pool and not flushed, for a caller that fills it and flushes it once. (alloc's

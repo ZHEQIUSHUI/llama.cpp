@@ -82,6 +82,11 @@ struct build_ops {
     std::function<void(int fd, off_t off, off_t len)> fadvise_dontneed;
     // Parallel for over [0, n).
     std::function<void(int64_t n, const std::function<void(int64_t)> & fn)> parallel_for;
+    // Optional: fast bulk chunked reader (e.g. /dev/nvme_cmm double-buffered CMM staging, zero page cache).
+    // Streams [foff, foff + total_bytes) in chunks that are exact multiples of `unit_bytes`, calling
+    // `on_chunk(unit_off, data, n_units)` sequentially. Returns true if handled, false to fall back to pread.
+    std::function<bool(int fd, off_t foff, size_t total_bytes, size_t unit_bytes,
+                       const std::function<void(size_t unit_off, const uint8_t * data, size_t n_units)> & on_chunk)> bulk_read;
     // Optional progress / diagnostic logger.
     std::function<void(const std::string & msg)> log_info;
     // Optional expected byte sizes (e.g. from compiled kernel IO descriptors) checked before allocation.

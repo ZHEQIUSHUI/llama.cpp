@@ -898,7 +898,18 @@ struct common_sampler * common_sampler_init(
 }
 
 bool common_sampler_uses_npu_argmax(const struct common_sampler * gsmpl) {
-    return gsmpl && gsmpl->npu_argmax && gsmpl->fast_bias.empty();
+    // npu_argmax is already gated on suppress_only (-INFINITY logit biases only);
+    // multi-slot callers pass the union of suppress IDs via common_sampler_npu_suppress_ids().
+    return gsmpl && gsmpl->npu_argmax;
+}
+
+void common_sampler_npu_suppress_ids(const struct common_sampler * gsmpl, std::vector<int32_t> & out) {
+    if (!gsmpl || gsmpl->fast_bias.empty()) {
+        return;
+    }
+    for (const auto & b : gsmpl->fast_bias) {
+        out.push_back(b.token);
+    }
 }
 
 void common_sampler_free(struct common_sampler * gsmpl) {

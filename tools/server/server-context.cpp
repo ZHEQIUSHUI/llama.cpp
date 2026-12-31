@@ -478,6 +478,8 @@ struct server_slot {
         bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+            // Keep slot.prompt.tokens strictly in sync with backend/KV memory after a mid-restore failure.
+            prompt_clear();
         }
 
         return res;
@@ -487,6 +489,14 @@ struct server_slot {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
+
+        static auto * axera_release_seq = []() -> void (*)(int32_t) {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+            return reg ? (void (*)(int32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_release_seq") : nullptr;
+        }();
+        if (axera_release_seq) {
+            axera_release_seq(id);
+        }
 
         prompt.clear();
     }
@@ -558,6 +568,20 @@ struct server_slot {
     int   spec_retry_at = 0;
     bool  spec_retry_one = false;
     bool  spec_gate_locked_by_mu = false;
+    bool  spec_mu_use_8x8        = false;  // adaptive 8x4 <-> 8x8 tier for 5..8 users (false=8x4, true=8x8)
+    bool  spec_mu_use_16x8       = false;  // adaptive 16x4 <-> 16x8 tier for 9..16 slot pool (false=16x4, true=16x8)
+    int   spec_mu_tier_cooldown  = 0;      // hysteresis cooldown rounds before step-up
+
+    static bool mu_8x8_start_enabled() {
+        static const bool v = getenv("LLAMA_DFLASH_MU_8X8_START") != nullptr &&
+                              atoi(getenv("LLAMA_DFLASH_MU_8X8_START")) != 0;
+        return v;
+    }
+    static bool mu_16x8_start_enabled() {
+        static const bool v = getenv("LLAMA_DFLASH_MU_16X8_START") != nullptr &&
+                              atoi(getenv("LLAMA_DFLASH_MU_16X8_START")) != 0;
+        return v;
+    }
     int   spec_su_retry_rem = 0;
     int   spec_su_retry_acc = 0;
     int   spec_su_retry_gap = 0;
@@ -645,6 +669,9 @@ struct server_slot {
         spec_retry_at           = 0;
         spec_retry_one          = false;
         spec_gate_locked_by_mu  = false;
+        spec_mu_use_8x8         = mu_8x8_start_enabled();
+        spec_mu_use_16x8        = mu_16x8_start_enabled();
+        spec_mu_tier_cooldown   = 0;
         spec_su_retry_rem       = 0;
         spec_su_retry_acc       = 0;
         spec_su_retry_gap       = 0;
@@ -1033,12 +1060,37 @@ struct server_slot {
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        // Single-pass 8x4 DFlash2 mode: cap draft length to 3 (1 anchor + 3 draft = 4 rows/slot).
-        // Mode 1 (Qwen4): activates for n_active_gen >= 5 (np=2..4 uses verify_4x8).
-        // Mode 2 (Q38FN): activates for all n_active_gen >= 2 (single verify_8x4 serves 2..8 users).
-        const int df_8x4_mode = spec_dflash_direct ? common_speculative_dflash2_has_8x4() : 0;
-        if (df_8x4_mode > 0 && n_active_gen >= (df_8x4_mode >= 2 ? 2 : 5)) {
-            n_draft_max = std::min(n_draft_max, 3);
+        // Single-pass 16x8 / 16x4 (NP=9..16) and 8x8 / 8x4 (NP=2..8) DFlash2 mode for multi-slot serving:
+        //  - 16-slot pool (NP=9..16): start in fast 16x4 (K=3, T=4) in auto mode and promote to 16x8 (K=7, T=8)
+        //    on high-accept waves (or force 16x8 when df_16x8_mode == 2).
+        //  - 8-slot pool (NP=2..8): unchanged Phase A 4x8 / 8x4 / 8x8 behavior!
+        const int df_16x4_mode = spec_dflash_direct ? common_speculative_dflash2_has_16x4() : 0;
+        const int df_16x8_mode = spec_dflash_direct ? common_speculative_dflash2_has_16x8() : 0;
+        if (df_16x4_mode > 0 || df_16x8_mode > 0) {
+            if (n_active_gen <= 1) {
+                spec_mu_use_16x8      = mu_16x8_start_enabled();
+                spec_mu_tier_cooldown = 0;
+            } else if (df_16x8_mode > 0) {
+                if (df_16x8_mode == 1 && df_16x4_mode > 0 && !spec_mu_use_16x8) {
+                    n_draft_max = std::min(n_draft_max, 3);
+                }
+            } else if (df_16x4_mode > 0) {
+                n_draft_max = std::min(n_draft_max, 3);
+            }
+        } else {
+            const int df_8x4_mode = spec_dflash_direct ? common_speculative_dflash2_has_8x4() : 0;
+            const int df_8x8_mode = spec_dflash_direct ? common_speculative_dflash2_has_8x8() : 0;
+            if (n_active_gen <= 4) {
+                spec_mu_use_8x8       = mu_8x8_start_enabled();
+                spec_mu_tier_cooldown = 0;
+            }
+            if (n_active_gen >= 5 && df_8x8_mode > 0) {
+                if (df_8x8_mode == 1 && df_8x4_mode > 0 && !spec_mu_use_8x8) {
+                    n_draft_max = std::min(n_draft_max, 3);
+                }
+            } else if (df_8x4_mode > 0 && n_active_gen >= (df_8x4_mode >= 2 ? 2 : 5)) {
+                n_draft_max = std::min(n_draft_max, 3);
+            }
         }
 
         // Keep fixed T=8 verify shape at the tail for DFlash (process_token stops at exact n_predict),
@@ -1082,6 +1134,9 @@ struct server_slot {
                     spec_window_all_draft   += n_draft;
                     spec_window_pos = (spec_window_pos + 1) % spec_window_cap;
                     spec_window_rounds++;
+                    if (spec_mu_tier_cooldown > 0) {
+                        --spec_mu_tier_cooldown;
+                    }
                 }
                 return;
             }
@@ -1946,6 +2001,8 @@ private:
     common_speculative_ptr spec;
     bool spec_dflash_direct = false;
     bool spec_adaptive = true;
+    bool mu_group_use_8x8  = server_slot::mu_8x8_start_enabled();
+    bool mu_group_use_16x8 = server_slot::mu_16x8_start_enabled();
 
     // only used by SERVER_TASK_TYPE_TTS, on the main loop thread
     std::unique_ptr<mtmd_helper::gen_audio> tts_gen;
@@ -4918,100 +4975,318 @@ private:
         }
         const int n_active_gen_now = (int) active_gen_slots.size();
 
-        // Group-level adaptive DFlash2-MU <-> dec_loop40_batch8 gate:
-        // Switches the whole 2..4 slot group atomically to batch8 when mean accepted tokens/round
-        // drops below the batch8 break-even, avoiding stranding a len=1 slot inside a 60ms verify_4x8.
-        if (spec && spec_dflash_direct && params_base.n_parallel > 1 && n_active_gen_now >= 2) {
-            static const bool df_mu_adapt = getenv("LLAMA_DFLASH_MU_ADAPTIVE") == nullptr ||
-                                            atoi(getenv("LLAMA_DFLASH_MU_ADAPTIVE")) != 0;
-            if (df_mu_adapt) {
-                const int  df_8x4_mode = common_speculative_dflash2_has_8x4();
-                const bool has_8x4     = df_8x4_mode > 0;
-                const float close_tau_4 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")
-                    ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")) : (df_8x4_mode >= 2 ? 2.15f : 2.50f);
-                const float close_tau_8 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")
-                    ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU8"))
-                    : (df_8x4_mode >= 2 ? 2.15f : (has_8x4 ? 1.85f : 2.85f));
-                static const int min_rounds = getenv("LLAMA_DFLASH_MU_MIN_ROUNDS")
-                    ? std::max(3, atoi(getenv("LLAMA_DFLASH_MU_MIN_ROUNDS"))) : 6;
+        // Group-level adaptive DFlash2-MU gate:
+        //   - NP=9..16 (16-slot pool): 16x4 <-> 16x8 <-> dec_loop40_batch16
+        //   - NP=2..8  (8-slot pool):  4x8 / 8x4 <-> 8x8 <-> dec_loop40_batch8 (unchanged Phase A!)
+        if (spec && spec_dflash_direct && params_base.n_parallel > 1) {
+            const int  df_16x4_mode = common_speculative_dflash2_has_16x4();
+            const int  df_16x8_mode = common_speculative_dflash2_has_16x8();
+            const bool has_16x4     = df_16x4_mode > 0;
+            const bool has_16x8     = df_16x8_mode > 0;
+            if (has_16x4 || has_16x8) {
+                if (n_active_gen_now < 2) {
+                    mu_group_use_16x8 = server_slot::mu_16x8_start_enabled();
+                    for (server_slot * sl : active_gen_slots) {
+                        sl->spec_mu_use_16x8      = mu_group_use_16x8;
+                        sl->spec_mu_tier_cooldown = 0;
+                    }
+                } else {
+                    static const bool df_mu_adapt = getenv("LLAMA_DFLASH_MU_ADAPTIVE") == nullptr ||
+                                                    atoi(getenv("LLAMA_DFLASH_MU_ADAPTIVE")) != 0;
+                    std::vector<server_slot *> unlocked;
+                    for (server_slot * sl : active_gen_slots) {
+                        if (!sl->spec_gate_locked) {
+                            unlocked.push_back(sl);
+                        }
+                    }
+                    if (has_16x8) {
+                        if (df_16x8_mode == 2 || !has_16x4) {
+                            mu_group_use_16x8 = true;
+                        }
+                        for (server_slot * sl : unlocked) {
+                            sl->spec_mu_use_16x8 = mu_group_use_16x8;
+                            if (df_16x8_mode == 2) {
+                                sl->spec_mu_tier_cooldown = 0;
+                            }
+                        }
+                    }
+                    if (df_mu_adapt && unlocked.size() >= 2) {
+                        const float close_tau_16 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU16")
+                            ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU16")) : 1.85f;
+                        const float down_16x8_tau = getenv("LLAMA_DFLASH_MU_16X8_DOWN_TAU")
+                            ? (float) atof(getenv("LLAMA_DFLASH_MU_16X8_DOWN_TAU")) : 4.80f;
+                        const float up_16x8_tau = getenv("LLAMA_DFLASH_MU_16X8_UP_TAU")
+                            ? (float) atof(getenv("LLAMA_DFLASH_MU_16X8_UP_TAU")) : 3.45f;
+                        static const int min_rounds = getenv("LLAMA_DFLASH_MU_MIN_ROUNDS")
+                            ? std::max(3, atoi(getenv("LLAMA_DFLASH_MU_MIN_ROUNDS"))) : 6;
+                        static const int tier_min_rounds = getenv("LLAMA_DFLASH_MU_16X8_MIN_ROUNDS")
+                            ? std::max(2, atoi(getenv("LLAMA_DFLASH_MU_16X8_MIN_ROUNDS"))) : 3;
 
-                std::vector<server_slot *> unlocked;
-                for (server_slot * sl : active_gen_slots) {
-                    if (!sl->spec_gate_locked) {
-                        unlocked.push_back(sl);
+                        bool all_ready      = true;
+                        bool all_tier_ready = true;
+                        float sum_win       = 0.0f;
+                        float sum_all       = 0.0f;
+                        bool cooldown_done  = true;
+                        for (server_slot * sl : unlocked) {
+                            if (sl->spec_mu_tier_cooldown > 0) {
+                                cooldown_done = false;
+                            }
+                            if (sl->spec_window_rounds < min_rounds || sl->spec_window_n <= 0) {
+                                all_ready = false;
+                            }
+                            if (sl->spec_window_rounds < tier_min_rounds || sl->spec_window_n <= 0) {
+                                all_tier_ready = false;
+                            }
+                            if (sl->spec_window_n > 0 && sl->spec_window_rounds > 0) {
+                                sum_win += 1.0f + (float) sl->spec_window_total_acc / (float) sl->spec_window_n;
+                                sum_all += 1.0f + (float) sl->spec_window_all_acc   / (float) sl->spec_window_rounds;
+                            }
+                        }
+                        auto reset_group_windows = [&]() {
+                            for (server_slot * sl : unlocked) {
+                                sl->spec_window_n           = 0;
+                                sl->spec_window_pos         = 0;
+                                sl->spec_window_rounds      = 0;
+                                sl->spec_window_total_acc   = 0;
+                                sl->spec_window_total_draft = 0;
+                                sl->spec_window_all_acc     = 0;
+                                sl->spec_window_all_draft   = 0;
+                                sl->spec_draft.clear();
+                            }
+                        };
+                        if (all_ready || (df_16x8_mode == 1 && has_16x4 && all_tier_ready)) {
+                            const float mean_win = sum_win / (float) unlocked.size();
+                            const float mean_all = sum_all / (float) unlocked.size();
+                            if (has_16x8) {
+                                // NP=9..16 with Draft_16x8 + Verify_16x8 (+ 16x4 fast default tier):
+                                //   auto mode (df_16x8_mode == 1): start in 16x4,
+                                //     16x4 -> 16x8 when mean_win >= 3.45 && mean_all >= 3.35 (min 3 rounds),
+                                //     16x8 -> 16x4 when mean_win < 4.80 (cooldown=8),
+                                //     16x4/16x8 -> batch16 when mean_win < 1.85 && mean_all < 2.00 (min 6 rounds).
+                                //   forced mode (df_16x8_mode == 2): stay in 16x8 unconditionally (clean A/B).
+                                if (df_16x8_mode == 1 && all_ready &&
+                                    mean_win < close_tau_16 && mean_all < close_tau_16 + 0.15f) {
+                                    const bool was_16x8 = mu_group_use_16x8;
+                                    mu_group_use_16x8 = server_slot::mu_16x8_start_enabled();
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_gate_on           = false;
+                                        sl->spec_gate_locked       = true;
+                                        sl->spec_gate_locked_by_mu = true;
+                                        sl->spec_mu_use_16x8       = mu_group_use_16x8;
+                                        sl->spec_draft.clear();
+                                    }
+                                    SRV_INF("adaptive DFlash2-MU %s->batch16 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                            was_16x8 ? "16x8" : "16x4",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_16);
+                                } else if (df_16x8_mode == 1 && has_16x4 && all_tier_ready && mu_group_use_16x8 &&
+                                           mean_win < down_16x8_tau) {
+                                    mu_group_use_16x8 = false;
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_mu_use_16x8      = false;
+                                        sl->spec_mu_tier_cooldown = 8;
+                                    }
+                                    reset_group_windows();
+                                    SRV_INF("adaptive DFlash2-MU 16x8->16x4 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) down_16x8_tau);
+                                } else if (df_16x8_mode == 1 && has_16x4 && all_tier_ready && !mu_group_use_16x8 &&
+                                           cooldown_done && mean_win >= up_16x8_tau && mean_all >= up_16x8_tau - 0.10f) {
+                                    mu_group_use_16x8 = true;
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_mu_use_16x8      = true;
+                                        sl->spec_mu_tier_cooldown = 0;
+                                    }
+                                    reset_group_windows();
+                                    SRV_INF("adaptive DFlash2-MU 16x4->16x8 (n=%zu mean_win=%.2f mean_all=%.2f >= %.2f)\n",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) up_16x8_tau);
+                                }
+                            } else if (has_16x4) {
+                                if (all_ready && mean_win < close_tau_16 && mean_all < close_tau_16 + 0.15f) {
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_gate_on           = false;
+                                        sl->spec_gate_locked       = true;
+                                        sl->spec_gate_locked_by_mu = true;
+                                        sl->spec_draft.clear();
+                                    }
+                                    SRV_INF("adaptive DFlash2-MU 16x4->batch16 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_16);
+                                }
+                            }
+                        }
                     }
                 }
-                if (unlocked.size() >= 2) {
-                    bool all_ready = true;
-                    float sum_win = 0.0f;
-                    float sum_all = 0.0f;
-                    for (server_slot * sl : unlocked) {
-                        if (sl->spec_window_rounds < min_rounds || sl->spec_window_n <= 0) {
-                            all_ready = false;
-                            break;
-                        }
-                        sum_win += 1.0f + (float) sl->spec_window_total_acc / (float) sl->spec_window_n;
-                        sum_all += 1.0f + (float) sl->spec_window_all_acc   / (float) sl->spec_window_rounds;
+            } else {
+                if (n_active_gen_now < 5) {
+                    mu_group_use_8x8 = server_slot::mu_8x8_start_enabled();
+                    for (server_slot * sl : active_gen_slots) {
+                        sl->spec_mu_use_8x8       = mu_group_use_8x8;
+                        sl->spec_mu_tier_cooldown = 0;
                     }
-                    if (all_ready) {
-                        const float mean_win = sum_win / (float) unlocked.size();
-                        const float mean_all = sum_all / (float) unlocked.size();
-                        if (n_active_gen_now <= 4) {
-                            if (mean_win < close_tau_4 && mean_all < close_tau_4 + 0.15f) {
-                                for (server_slot * sl : unlocked) {
-                                    sl->spec_gate_on           = false;
-                                    sl->spec_gate_locked       = true;
-                                    sl->spec_gate_locked_by_mu = true;
-                                    sl->spec_draft.clear();
-                                }
-                                SRV_INF("adaptive DFlash2-MU group->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
-                                        unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_4);
+                }
+                if (n_active_gen_now >= 2) {
+                    static const bool df_mu_adapt = getenv("LLAMA_DFLASH_MU_ADAPTIVE") == nullptr ||
+                                                    atoi(getenv("LLAMA_DFLASH_MU_ADAPTIVE")) != 0;
+                    const int  df_8x4_mode = common_speculative_dflash2_has_8x4();
+                    const int  df_8x8_mode = common_speculative_dflash2_has_8x8();
+                    const bool has_8x4     = df_8x4_mode > 0;
+                    const bool has_8x8     = df_8x8_mode > 0;
+
+                    std::vector<server_slot *> unlocked;
+                    for (server_slot * sl : active_gen_slots) {
+                        if (!sl->spec_gate_locked) {
+                            unlocked.push_back(sl);
+                        }
+                    }
+                    if (n_active_gen_now >= 5 && has_8x8) {
+                        if (df_8x8_mode == 2 || !has_8x4) {
+                            mu_group_use_8x8 = true;
+                        }
+                        for (server_slot * sl : unlocked) {
+                            sl->spec_mu_use_8x8 = mu_group_use_8x8;
+                            if (df_8x8_mode == 2) {
+                                sl->spec_mu_tier_cooldown = 0;
                             }
-                        } else if (has_8x4) {
-                            // 5..8 users with single-pass Draft_8x4 + Verify_8x4: atomic group switch to batch8
-                            // only when group mean tau drops below break-even (~1.85).
-                            if (mean_win < close_tau_8 && mean_all < close_tau_8 + 0.15f) {
-                                for (server_slot * sl : unlocked) {
-                                    sl->spec_gate_on           = false;
-                                    sl->spec_gate_locked       = true;
-                                    sl->spec_gate_locked_by_mu = true;
-                                    sl->spec_draft.clear();
-                                }
-                                SRV_INF("adaptive DFlash2-MU 8x4->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
-                                        unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_8);
+                        }
+                    }
+
+                    if (df_mu_adapt && unlocked.size() >= 2) {
+                        const float close_tau_4 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")
+                            ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU4")) : (df_8x4_mode >= 2 ? 2.15f : 2.50f);
+                        const float close_tau_8 = getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")
+                            ? (float) atof(getenv("LLAMA_DFLASH_MU_CLOSE_TAU8"))
+                            : (df_8x4_mode >= 2 ? 2.15f : ((has_8x4 || has_8x8) ? 1.85f : 2.85f));
+                        const float down_8x8_tau = getenv("LLAMA_DFLASH_MU_8X8_DOWN_TAU")
+                            ? (float) atof(getenv("LLAMA_DFLASH_MU_8X8_DOWN_TAU")) : 5.00f;
+                        const float up_8x8_tau = getenv("LLAMA_DFLASH_MU_8X8_UP_TAU")
+                            ? (float) atof(getenv("LLAMA_DFLASH_MU_8X8_UP_TAU")) : 3.45f;
+                        static const int min_rounds = getenv("LLAMA_DFLASH_MU_MIN_ROUNDS")
+                            ? std::max(3, atoi(getenv("LLAMA_DFLASH_MU_MIN_ROUNDS"))) : 6;
+                        static const int tier_min_rounds = getenv("LLAMA_DFLASH_MU_8X8_MIN_ROUNDS")
+                            ? std::max(2, atoi(getenv("LLAMA_DFLASH_MU_8X8_MIN_ROUNDS"))) : 3;
+
+                        bool all_ready      = true;
+                        bool all_tier_ready = true;
+                        float sum_win       = 0.0f;
+                        float sum_all       = 0.0f;
+                        bool cooldown_done  = true;
+                        for (server_slot * sl : unlocked) {
+                            if (sl->spec_mu_tier_cooldown > 0) {
+                                cooldown_done = false;
                             }
-                        } else {
-                            // 5..8 users (pre-Verify_8x4): either switch all to batch8 B=8, or split
-                            // >=2 low-tau slots into b8_queue while <=4 high-tau slots keep 1x verify_4x8!
-                            std::vector<server_slot *> low_sl;
-                            std::vector<server_slot *> hi_sl;
+                            if (sl->spec_window_rounds < min_rounds || sl->spec_window_n <= 0) {
+                                all_ready = false;
+                            }
+                            if (sl->spec_window_rounds < tier_min_rounds || sl->spec_window_n <= 0) {
+                                all_tier_ready = false;
+                            }
+                            if (sl->spec_window_n > 0 && sl->spec_window_rounds > 0) {
+                                sum_win += 1.0f + (float) sl->spec_window_total_acc / (float) sl->spec_window_n;
+                                sum_all += 1.0f + (float) sl->spec_window_all_acc   / (float) sl->spec_window_rounds;
+                            }
+                        }
+                        auto reset_group_windows = [&]() {
                             for (server_slot * sl : unlocked) {
-                                const float wt = 1.0f + (float) sl->spec_window_total_acc / (float) sl->spec_window_n;
-                                const float at = 1.0f + (float) sl->spec_window_all_acc   / (float) sl->spec_window_rounds;
-                                if (wt < close_tau_8 && at < close_tau_8 + 0.15f) {
-                                    low_sl.push_back(sl);
-                                } else {
-                                    hi_sl.push_back(sl);
-                                }
+                                sl->spec_window_n           = 0;
+                                sl->spec_window_pos         = 0;
+                                sl->spec_window_rounds      = 0;
+                                sl->spec_window_total_acc   = 0;
+                                sl->spec_window_total_draft = 0;
+                                sl->spec_window_all_acc     = 0;
+                                sl->spec_window_all_draft   = 0;
+                                sl->spec_draft.clear();
                             }
-                            if ((mean_win < close_tau_8 && mean_all < close_tau_8 + 0.15f) || hi_sl.size() < 2) {
+                        };
+                        if (all_ready || (n_active_gen_now >= 5 && df_8x8_mode == 1 && has_8x4 && all_tier_ready)) {
+                            const float mean_win = sum_win / (float) unlocked.size();
+                            const float mean_all = sum_all / (float) unlocked.size();
+                            if (n_active_gen_now <= 4) {
+                                if (all_ready && mean_win < close_tau_4 && mean_all < close_tau_4 + 0.15f) {
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_gate_on           = false;
+                                        sl->spec_gate_locked       = true;
+                                        sl->spec_gate_locked_by_mu = true;
+                                        sl->spec_draft.clear();
+                                    }
+                                    SRV_INF("adaptive DFlash2-MU group->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_4);
+                                }
+                            } else if (has_8x8) {
+                                if (df_8x8_mode == 1 && all_ready &&
+                                    mean_win < close_tau_8 && mean_all < close_tau_8 + 0.15f) {
+                                    const bool was_8x8 = mu_group_use_8x8;
+                                    mu_group_use_8x8 = server_slot::mu_8x8_start_enabled();
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_gate_on           = false;
+                                        sl->spec_gate_locked       = true;
+                                        sl->spec_gate_locked_by_mu = true;
+                                        sl->spec_mu_use_8x8        = mu_group_use_8x8;
+                                        sl->spec_draft.clear();
+                                    }
+                                    SRV_INF("adaptive DFlash2-MU %s->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                            was_8x8 ? "8x8" : "8x4",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_8);
+                                } else if (df_8x8_mode == 1 && has_8x4 && all_tier_ready && mu_group_use_8x8 &&
+                                           mean_win < down_8x8_tau && mean_all < down_8x8_tau + 0.15f) {
+                                    mu_group_use_8x8 = false;
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_mu_use_8x8       = false;
+                                        sl->spec_mu_tier_cooldown = 8;
+                                    }
+                                    reset_group_windows();
+                                    SRV_INF("adaptive DFlash2-MU 8x8->8x4 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) down_8x8_tau);
+                                } else if (df_8x8_mode == 1 && has_8x4 && all_tier_ready && !mu_group_use_8x8 &&
+                                           cooldown_done && mean_win >= up_8x8_tau && mean_all >= up_8x8_tau - 0.10f) {
+                                    mu_group_use_8x8 = true;
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_mu_use_8x8       = true;
+                                        sl->spec_mu_tier_cooldown = 0;
+                                    }
+                                    reset_group_windows();
+                                    SRV_INF("adaptive DFlash2-MU 8x4->8x8 (n=%zu mean_win=%.2f mean_all=%.2f >= %.2f)\n",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) up_8x8_tau);
+                                }
+                            } else if (has_8x4) {
+                                if (all_ready && mean_win < close_tau_8 && mean_all < close_tau_8 + 0.15f) {
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_gate_on           = false;
+                                        sl->spec_gate_locked       = true;
+                                        sl->spec_gate_locked_by_mu = true;
+                                        sl->spec_draft.clear();
+                                    }
+                                    SRV_INF("adaptive DFlash2-MU 8x4->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_8);
+                                }
+                            } else if (all_ready) {
+                                std::vector<server_slot *> low_sl;
+                                std::vector<server_slot *> hi_sl;
                                 for (server_slot * sl : unlocked) {
-                                    sl->spec_gate_on           = false;
-                                    sl->spec_gate_locked       = true;
-                                    sl->spec_gate_locked_by_mu = true;
-                                    sl->spec_draft.clear();
+                                    const float wt = 1.0f + (float) sl->spec_window_total_acc / (float) sl->spec_window_n;
+                                    const float at = 1.0f + (float) sl->spec_window_all_acc   / (float) sl->spec_window_rounds;
+                                    if (wt < close_tau_8 && at < close_tau_8 + 0.15f) {
+                                        low_sl.push_back(sl);
+                                    } else {
+                                        hi_sl.push_back(sl);
+                                    }
                                 }
-                                SRV_INF("adaptive DFlash2-MU group8->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
-                                        unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_8);
-                            } else if (low_sl.size() >= 2 && hi_sl.size() <= 4) {
-                                for (server_slot * sl : low_sl) {
-                                    sl->spec_gate_on           = false;
-                                    sl->spec_gate_locked       = true;
-                                    sl->spec_gate_locked_by_mu = true;
-                                    sl->spec_draft.clear();
+                                if ((mean_win < close_tau_8 && mean_all < close_tau_8 + 0.15f) || hi_sl.size() < 2) {
+                                    for (server_slot * sl : unlocked) {
+                                        sl->spec_gate_on           = false;
+                                        sl->spec_gate_locked       = true;
+                                        sl->spec_gate_locked_by_mu = true;
+                                        sl->spec_draft.clear();
+                                    }
+                                    SRV_INF("adaptive DFlash2-MU group8->batch8 (n=%zu mean_win=%.2f mean_all=%.2f < %.2f)\n",
+                                            unlocked.size(), (double) mean_win, (double) mean_all, (double) close_tau_8);
+                                } else if (low_sl.size() >= 2 && hi_sl.size() <= 4) {
+                                    for (server_slot * sl : low_sl) {
+                                        sl->spec_gate_on           = false;
+                                        sl->spec_gate_locked       = true;
+                                        sl->spec_gate_locked_by_mu = true;
+                                        sl->spec_draft.clear();
+                                    }
+                                    SRV_INF("adaptive DFlash2-MU split8->v4(%zu)+b8(%zu) (tau_thr=%.2f)\n",
+                                            hi_sl.size(), low_sl.size(), (double) close_tau_8);
                                 }
-                                SRV_INF("adaptive DFlash2-MU split8->v4(%zu)+b8(%zu) (tau_thr=%.2f)\n",
-                                        hi_sl.size(), low_sl.size(), (double) close_tau_8);
                             }
                         }
                     }
@@ -6077,12 +6352,19 @@ private:
 
         bool has_output = false;
         bool argmax_all_greedy = true;
+        std::vector<int32_t> argmax_batch_suppress;
+        uint32_t argmax_seen_mask = 0;
         for (int i = off; i < off + batch.view.size(); ++i) {
             if (batch.tokens[i].output) {
                 has_output = true;
                 const int32_t sid = batch.tokens[i].id_slot;
                 if (sid < 0 || (size_t) sid >= slots.size() || !common_sampler_uses_npu_argmax(slots[(size_t) sid].smpl.get())) {
                     argmax_all_greedy = false;
+                } else if (sid >= 32 || !(argmax_seen_mask & (1u << sid))) {
+                    if (sid < 32) {
+                        argmax_seen_mask |= (1u << sid);
+                    }
+                    common_sampler_npu_suppress_ids(slots[(size_t) sid].smpl.get(), argmax_batch_suppress);
                 }
             }
         }
@@ -6090,8 +6372,17 @@ private:
             ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
             return reg ? (void (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_argmax_batch_mode") : nullptr;
         }();
+        static auto * axera_set_argmax_batch_suppress = []() -> void (*)(const int32_t *, int32_t) {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+            return reg ? (void (*)(const int32_t *, int32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_argmax_batch_suppress") : nullptr;
+        }();
         if (axera_set_argmax_batch_mode) {
             axera_set_argmax_batch_mode((has_output && argmax_all_greedy) ? 1 : 0);
+            if (axera_set_argmax_batch_suppress && has_output && argmax_all_greedy) {
+                axera_set_argmax_batch_suppress(
+                    argmax_batch_suppress.empty() ? nullptr : argmax_batch_suppress.data(),
+                    (int32_t) argmax_batch_suppress.size());
+            }
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding

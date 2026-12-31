@@ -548,8 +548,9 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_new   = st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
-        kpool_st = std::make_unique<kpool_state>(std::move(st));
-        i_kpool  = 0;
+        kpool_st  = std::make_unique<kpool_state>(std::move(st));
+        i_kpool   = 0;
+        i_applied = 0;
     }
 }
 
@@ -582,8 +583,9 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
 llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
 
 bool llama_memory_hybrid_idx_context::next() {
-    // Clear only after a successful ubatch.
-    if (i_cur == 0 && mem != nullptr) {
+    // Clear stale markers only if kpool_layout_update actually consumed them; if a backend stub graph
+    // never queried kpool during ubatch 0, keep mem_idx_stale intact for any later full graph.
+    if (i_cur == 0 && mem != nullptr && kpool_stale_cleared) {
         mem->mem_idx_stale_clear();
     }
 
@@ -603,14 +605,10 @@ bool llama_memory_hybrid_idx_context::apply() {
         res = res & ctx_idx->apply();
     }
 
-    // Extend the pool layout with this ubatch's cells, then pick what it must re-pool.
+    // Record that this ubatch has been applied; materialize kpool_layout_update + kpool_build_state
+    // lazily in kpool_cur() only if the graph builder actually asks for kpool inputs.
     if (res && kpool_track()) {
-        mem->kpool_layout_update();
-        if (!kpool_st) {
-            kpool_st = std::make_unique<kpool_state>();
-        }
-        kpool_build_state(get_ubatch());
-        i_kpool  = i_cur;
+        i_applied = i_cur;
     }
 
     return res;
@@ -684,7 +682,7 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 // A seq_* edit regroups the pools from the edited position on, so it stales them and the first ubatch of the next batch
 // rebuilds them from the still-valid key | gate rows, rewriting the (possibly different) rep rows.
 // Orphaned pooled slots are never cleared, a slot is only ever read through pool_cells, which follows the current grouping.
-void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & ubatch) {
+void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & ubatch) const {
     const auto & lay = mem->kpool_layout_get();
     auto & st = *kpool_st;
 
@@ -775,6 +773,17 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
+    if (i_kpool != i_cur && i_applied == i_cur && kpool_track()) {
+        mem->kpool_layout_update();
+        if (!kpool_st) {
+            kpool_st = std::make_unique<kpool_state>();
+        }
+        kpool_build_state(get_ubatch());
+        i_kpool = i_cur;
+        if (i_cur == 0) {
+            kpool_stale_cleared = true;
+        }
+    }
     GGML_ASSERT(kpool_st != nullptr && i_kpool == i_cur && "k-pool state read before apply()");
 
     return *kpool_st;

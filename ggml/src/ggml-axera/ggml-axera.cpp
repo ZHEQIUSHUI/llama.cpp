@@ -100,6 +100,10 @@ const ggml_axera_raw_frame * ggml_backend_axera_raw_frames(int32_t * n) {
     return g_raw_frames.data();
 }
 
+void ggml_backend_axera_release_seq(int32_t seq_id) {
+    axera::release_seq_all(seq_id);
+}
+
 static const char * ggml_backend_axera_get_name(ggml_backend_t backend) {
     return GGML_AXERA_NAME;
     GGML_UNUSED(backend);
@@ -498,6 +502,10 @@ static void ggml_backend_axera_set_argmax_batch_mode(int mode) {
     axera::argmax_set_batch_mode(mode);
 }
 
+static void ggml_backend_axera_set_argmax_batch_suppress(const int32_t * ids, int32_t n) {
+    axera::argmax_set_batch_suppress(ids, n);
+}
+
 static void ggml_backend_axera_set_n_seq_max(uint32_t n) {
     uint32_t cur = g_axera_n_seq_max.load();
     while (n > cur && !g_axera_n_seq_max.compare_exchange_weak(cur, n)) {
@@ -514,7 +522,10 @@ static void ggml_backend_axera_set_ubatch_seq_ids(const int32_t * ids, uint32_t 
 
 static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
     const axera::manifest * m = axera::kernels();
-    if (m && (m->model == "qwen4_moe" || m->model == "qwen38_flash")) {
+    if (m && m->model == "qwen4_moe") {
+        return 16;
+    }
+    if (m && m->model == "qwen38_flash") {
         return 8;
     }
     if (m && m->has("decode.batch")) {
@@ -628,6 +639,18 @@ static int argmax_dflash2_has_8x4_c(void) {
     return axera::dflash2_has_8x4();
 }
 
+static int argmax_dflash2_has_8x8_c(void) {
+    return axera::dflash2_has_8x8();
+}
+
+static int argmax_dflash2_has_16x4_c(void) {
+    return axera::dflash2_has_16x4();
+}
+
+static int argmax_dflash2_has_16x8_c(void) {
+    return axera::dflash2_has_16x8();
+}
+
 static void argmax_dflash2_set_bypass_t1_c(int bypass) {
     axera::dflash2_set_bypass_t1(bypass != 0);
 }
@@ -655,6 +678,9 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .dflash2_set_prefill_rem_seq = */ argmax_dflash2_set_prefill_rem_seq_c,
     /* .dflash2_has_8x4 = */ argmax_dflash2_has_8x4_c,
     /* .dflash2_set_bypass_t1 = */ argmax_dflash2_set_bypass_t1_c,
+    /* .dflash2_has_8x8 = */ argmax_dflash2_has_8x8_c,
+    /* .dflash2_has_16x4 = */ argmax_dflash2_has_16x4_c,
+    /* .dflash2_has_16x8 = */ argmax_dflash2_has_16x8_c,
 };
 
 static int dflash_active_c() {
@@ -925,6 +951,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     if (strcmp(name, "ggml_backend_set_argmax_batch_mode") == 0) {
         return (void *) ggml_backend_axera_set_argmax_batch_mode;
     }
+    if (strcmp(name, "ggml_backend_set_argmax_batch_suppress") == 0) {
+        return (void *) ggml_backend_axera_set_argmax_batch_suppress;
+    }
     if (strcmp(name, "ggml_backend_get_n_seq_max_limit") == 0) {
         return (void *) ggml_backend_axera_get_n_seq_max_limit;
     }
@@ -978,6 +1007,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_axera_set_raw_frames") == 0) {
         return (void *) ggml_backend_axera_set_raw_frames;
+    }
+    if (strcmp(name, "ggml_backend_axera_release_seq") == 0) {
+        return (void *) ggml_backend_axera_release_seq;
     }
     if (strcmp(name, "ggml_backend_kq_mask_unused") == 0) {
         return (void *) ggml_backend_axera_kq_mask_unused;
