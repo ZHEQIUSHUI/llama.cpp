@@ -2354,11 +2354,14 @@ bool mc_device_runtime::execute_raw(const mc_kernel_handle & h,
         }
     } else {
         bind_thread(h.rank);
-        // Hardware contract: axclrtEngineExecuteAsyncV2 fails (0x80060088) on NeuLink/AXSHMEM-bound models,
-        // and legacy ExecuteAsync requires RecordEvent/StreamWaitEvent(AXCL_EVENT_DISABLE_TIMING) to prevent
-        // stream reordering between consecutive distinct model_ids.
-        bool use_legacy_ordered = h.neulink_fused;
-        if (!use_legacy_ordered && shmem_active_) {
+        // AXCL 3.4.0 verified: axShmemMalloc returns RT Token-VAs, so opt-in GGML_AXERA_NEULINK_EXEC_V2=1
+        // routes 4-chip NeuLink models through ExecuteAsyncV2 (zero SetIO + zero event fence: -3.31ms/40L).
+        static const bool allow_neulink_v2 = []() {
+            const char * v = std::getenv("GGML_AXERA_NEULINK_EXEC_V2");
+            return v && v[0] != 0 && v[0] != 48;
+        }();
+        bool use_legacy_ordered = !allow_neulink_v2 && h.neulink_fused;
+        if (!allow_neulink_v2 && !use_legacy_ordered && shmem_active_) {
             for (size_t i = 0; i < n_inputs; ++i) {
                 if (is_shmem_ptr(inputs[i].ptr)) {
                     use_legacy_ordered = true;
