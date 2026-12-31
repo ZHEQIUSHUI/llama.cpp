@@ -502,6 +502,7 @@ class dsv41_rank_engine {
     bool mega_prefill_ready(bool ced_only) const;
     bool mega_prefill_4096_ready(bool ced_only) const;
     bool mega_prefill_8192_ready(bool ced_only) const;
+    bool mega_prefill_16384_ready(bool ced_only) const;
     int  mega_prefill_max_pos(bool ced_only) const;
     bool mega_prefill_uses_2d_rep_weights() const;
     bool eager_prepare_prefill_plans();

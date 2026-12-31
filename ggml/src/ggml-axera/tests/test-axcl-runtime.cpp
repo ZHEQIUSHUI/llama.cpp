@@ -299,6 +299,7 @@ void test_1hop_c2c_ring_discovery() {
 
 void test_shmem_mutual_exclusion_and_host_sim_lifecycle() {
     unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384");
     mc_device_runtime rt;
     assert(rt.init(/*world=*/1, /*prefer_axcl=*/false));
     uint8_t uid[128] = {};
@@ -352,7 +353,42 @@ void test_shmem_mutual_exclusion_and_host_sim_lifecycle() {
         rt8k.finalize();
         assert(!rt8k.shmem_active() && rt8k.shmem_heap_bytes() == 0);
     }
-    // Explicit T8192=0 restores default 144 MiB / 44 MiB (T=4096) sizing.
+    // Dynamic T=16384 opt-in sizing: 384 MiB heap with 164 MiB moe_partial & 164 MiB mega_moe_pkt.
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+    setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384", "1", 1);
+    {
+        mc_device_runtime rt16k;
+        assert(rt16k.init(/*world=*/1, /*prefer_axcl=*/false));
+        assert(rt16k.init_shmem_mp_from_uid(/*global_rank=*/0, /*global_world=*/4, uid, "", nullptr));
+        assert(rt16k.shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytesT16384);
+        assert(rt16k.shmem_heap_bytes() == 384ULL * 1024ULL * 1024ULL);
+        assert(rt16k.shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytesT16384);
+        assert(rt16k.shmem_moe_partial_bytes() >= 16385u * 5120u * 2u);
+        assert(rt16k.shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytesT16384);
+        assert(rt16k.shmem_mega_moe_pkt_bytes() >= 4u * 42139648u);
+        assert(rt16k.is_shmem_ptr(static_cast<uint8_t *>(rt16k.shmem_moe_partial()) + 160u * 1024u * 1024u));
+        assert(rt16k.is_shmem_ptr(static_cast<uint8_t *>(rt16k.shmem_mega_moe_pkt()) + 160u * 1024u * 1024u));
+        assert(!rt16k.is_shmem_ptr(static_cast<uint8_t *>(rt16k.shmem_moe_partial()) + rt16k.shmem_moe_partial_bytes()));
+        assert(!rt16k.is_shmem_ptr(static_cast<uint8_t *>(rt16k.shmem_mega_moe_pkt()) + rt16k.shmem_mega_moe_pkt_bytes()));
+        // Verify HOST_SIM synthetic peer PA ranges are strictly ordered and non-overlapping at 384 MiB.
+        const auto & pa_attn = rt16k.shmem_patch_addrs(/*is_moe_slot=*/false);
+        const auto & pa_moe  = rt16k.shmem_patch_addrs(/*is_moe_slot=*/true);
+        for (int p = 0; p < 4; ++p) {
+            const uint64_t b_attn = pa_attn.buf_pa_div32[p] << 5;
+            const uint64_t b_moe  = pa_moe.buf_pa_div32[p] << 5;
+            const uint64_t b_apkt = pa_attn.mega_attn_pkt_pa_div32[p] << 5;
+            const uint64_t b_mpkt = pa_attn.mega_moe_pkt_pa_div32[p] << 5;
+            const uint64_t b_sync = pa_attn.mega_sync_buf_pa_div32[p] << 5;
+            assert(b_attn + mc_device_runtime::kShmemPartialBytes <= b_moe);
+            assert(b_moe  + mc_device_runtime::kShmemMoePartialBytesT16384 <= b_apkt);
+            assert(b_apkt + mc_device_runtime::kShmemMegaAttnPktBytes <= b_mpkt);
+            assert(b_mpkt + mc_device_runtime::kShmemMegaMoePktBytesT16384 <= b_sync);
+        }
+        rt16k.finalize();
+        assert(!rt16k.shmem_active() && rt16k.shmem_heap_bytes() == 0);
+    }
+    // Explicit T16384=0 && T8192=0 restores default 144 MiB / 44 MiB (T=4096) sizing.
+    setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384", "0", 1);
     setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192", "0", 1);
     {
         mc_device_runtime rt4k;
@@ -363,6 +399,7 @@ void test_shmem_mutual_exclusion_and_host_sim_lifecycle() {
         assert(rt4k.shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytes);
         rt4k.finalize();
     }
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384");
     unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
     std::printf("[PASS] test_shmem_mutual_exclusion_and_host_sim_lifecycle\n");
 }

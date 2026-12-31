@@ -218,11 +218,13 @@ class mc_device_runtime {
     // 4-process AXSHMEM symmetric heap + NeuLink signal domain (strictly mutually exclusive with libaxccl.so).
     // Dynamically dlopens libaxshmem.so (0 link-time dependency). Also attaches POSIX SHM AllReduce fallback
     // for unfused / odd-parity ops without ever loading libaxccl.so.
-    static constexpr size_t kShmemHeapBytes            = 144ULL * 1024ULL * 1024ULL;
-    static constexpr size_t kShmemHeapBytesT8192       = 224ULL * 1024ULL * 1024ULL;
-    static constexpr size_t kShmemPartialBytes         = 24u * 1024u * 1024u;
-    static constexpr size_t kShmemMoePartialBytes      = 44u * 1024u * 1024u;
-    static constexpr size_t kShmemMoePartialBytesT8192 = 84u * 1024u * 1024u;
+    static constexpr size_t kShmemHeapBytes             = 144ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kShmemHeapBytesT8192        = 224ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kShmemHeapBytesT16384       = 384ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kShmemPartialBytes          = 24u * 1024u * 1024u;
+    static constexpr size_t kShmemMoePartialBytes       = 44u * 1024u * 1024u;
+    static constexpr size_t kShmemMoePartialBytesT8192  = 84u * 1024u * 1024u;
+    static constexpr size_t kShmemMoePartialBytesT16384 = 164ULL * 1024ULL * 1024ULL;
     static bool probe_shmem_1hop_peers(int32_t                       dev_id,
                                        int                           world,
                                        uint8_t                       uid_buf[128],
@@ -237,6 +239,7 @@ class mc_device_runtime {
     static constexpr size_t   kShmemMegaAttnPktBytes      = 4ULL * 1024ULL * 1024ULL;
     static constexpr size_t   kShmemMegaMoePktBytes       = 44ULL * 1024ULL * 1024ULL;
     static constexpr size_t   kShmemMegaMoePktBytesT8192  = 84ULL * 1024ULL * 1024ULL;
+    static constexpr size_t   kShmemMegaMoePktBytesT16384 = 164ULL * 1024ULL * 1024ULL;
     static constexpr size_t   kShmemMegaSyncBufBytes      = 4ULL * 1024ULL;
     static constexpr uint32_t kShmemTotalSignals     = 24u;
     static constexpr uint32_t kShmemMegaSigBase      = 8u;

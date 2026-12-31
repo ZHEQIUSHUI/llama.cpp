@@ -384,7 +384,7 @@ struct dsv41_flash_model final : model {
         pipe_emb_consumed_chunks_.store(chunk_idx + 1, std::memory_order_release);
     }
 
-    // Resolve BF16 embeddings for a macro prefill chunk (T=8192, T=4096, T=2048, or partial tail) with explicit bounds checking.
+    // Resolve BF16 embeddings for a macro prefill chunk (T=16384, T=8192, T=4096, T=2048, or partial tail) with explicit bounds checking.
     const uint16_t * resolve_macro_emb_ptr(bool use_pipe_chunks, int row_off, int chunk_rows) {
         if (chunk_rows <= 0 || row_off < 0) return nullptr;
         if (use_pipe_chunks) {
@@ -478,11 +478,13 @@ struct dsv41_flash_model final : model {
         out_pos  = (t_pos && t_pos->data && t_pos->type == GGML_TYPE_I32) ? static_cast<const int32_t *>(t_pos->data) : nullptr;
 
         if (ckpt_index.loaded() && out_tids) {
+            const bool can_16384 = engine.mega_prefill_16384_ready(true) || engine.mega_prefill_16384_ready(false);
             const bool can_8192  = engine.mega_prefill_8192_ready(true) || engine.mega_prefill_8192_ready(false);
             const bool can_4096  = engine.mega_prefill_4096_ready(true) || engine.mega_prefill_4096_ready(false);
-            const int  max_pipe  = can_8192 ? 8192 : (can_4096 ? 4096 : 2048);
-            const int  pipe_rows = (stage_rows >= 8192 && can_8192) ? 8192
-                                 : ((stage_rows >= 4096 && can_4096) ? 4096 : 2048);
+            const int  max_pipe  = can_16384 ? 16384 : (can_8192 ? 8192 : (can_4096 ? 4096 : 2048));
+            const int  pipe_rows = (stage_rows >= 16384 && can_16384) ? 16384
+                                 : ((stage_rows >= 8192 && can_8192) ? 8192
+                                 : ((stage_rows >= 4096 && can_4096) ? 4096 : 2048));
             if (pipe_emb_buf_[0].empty() && engine.macro_prefill_2048_ready()) {
                 const size_t init_el = static_cast<size_t>(max_pipe) * (size_t) DSV41_HIDDEN;
                 pipe_emb_buf_[0].resize(init_el);
@@ -722,18 +724,21 @@ struct dsv41_flash_model final : model {
 
         const bool use_pipe_chunks = pipe_emb_active_ && (emb_offset == 0);
         const int  ced_margin      = dec_tail_on ? 1 : DSV41_CED_REPLAY_ROWS;
-        const bool r8k_ced         = engine.mega_prefill_8192_ready(/*ced_only=*/true);
-        const bool r8k_full        = engine.mega_prefill_8192_ready(/*ced_only=*/false);
-        const bool r4k_ced         = engine.mega_prefill_4096_ready(/*ced_only=*/true);
-        const bool r4k_full        = engine.mega_prefill_4096_ready(/*ced_only=*/false);
+        const dsv41_mega_wave_caps wave_caps = {
+            engine.mega_prefill_16384_ready(/*ced_only=*/true),
+            engine.mega_prefill_16384_ready(/*ced_only=*/false),
+            engine.mega_prefill_8192_ready(/*ced_only=*/true),
+            engine.mega_prefill_8192_ready(/*ced_only=*/false),
+            engine.mega_prefill_4096_ready(/*ced_only=*/true),
+            engine.mega_prefill_4096_ready(/*ced_only=*/false),
+        };
         while ((n_tok - consumed) >= 2048 + reserve_tail && ((start_pos + consumed) & 1) == 0) {
             const int max_pipe_wave = use_pipe_chunks
                 ? (pipe_emb_chunk_rows_ - ((emb_offset + consumed) % pipe_emb_chunk_rows_))
-                : 8192;
+                : 16384;
             const auto wave = dsv41_select_mega_prefill_wave(
                 start_pos + consumed, n_tok - consumed, reserve_tail, need_logits, use_ced_macro,
-                can_dec_tail, ced_margin, pos_lim_ced, pos_lim_full,
-                r8k_ced, r8k_full, r4k_ced, r4k_full, max_pipe_wave);
+                can_dec_tail, ced_margin, pos_lim_ced, pos_lim_full, wave_caps, max_pipe_wave);
             if (wave.wave_rows <= 0) break;
             const int  wave_rows    = wave.wave_rows;
             const bool ced_enc_only = wave.ced_enc_only;

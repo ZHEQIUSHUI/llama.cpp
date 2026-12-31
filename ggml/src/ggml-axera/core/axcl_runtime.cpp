@@ -1449,6 +1449,11 @@ bool axcl_mega_prefill_t8192_env_enabled() {
     return e && e[0] == '1' && e[1] == '\0';
 }
 
+bool axcl_mega_prefill_t16384_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
 #if defined(__linux__)
 void probe_device_pcie_and_h2d_bw(void * axcl_so, int32_t dev_id, mc_hw_probe_info & hw) {
     const auto t_probe0 = std::chrono::steady_clock::now();
@@ -1670,12 +1675,18 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
         rk.ccl_use_shm = true;
     }
 
-    // Default T=4096 sizing: 144 MiB heap (44 MiB moe_partial + 44 MiB moe_pkt).
-    // Opt-in T=8192 sizing: 224 MiB heap (84 MiB moe_partial [8193x5120 BF16] + 84 MiB moe_pkt [4x2048 local rows], <256 MiB BAR).
-    const bool   enable_t8192       = axcl_mega_prefill_t8192_env_enabled();
-    const size_t heap_bytes         = enable_t8192 ? kShmemHeapBytesT8192 : kShmemHeapBytes;
-    const size_t moe_partial_bytes  = enable_t8192 ? kShmemMoePartialBytesT8192 : kShmemMoePartialBytes;
-    const size_t mega_moe_pkt_bytes = enable_t8192 ? kShmemMegaMoePktBytesT8192 : kShmemMegaMoePktBytes;
+    // 3-tier AXSHMEM symmetric heap sizing (28 MiB allocator headroom in every tier):
+    //   Default:  144 MiB heap (24 +  44 + 4 +  44 MiB + 4 KiB sync = 116.004 MiB, T=4096)
+    //   T8192=1:  224 MiB heap (24 +  84 + 4 +  84 MiB + 4 KiB sync = 196.004 MiB, T=8192)
+    //   T16384=1: 384 MiB heap (24 + 164 + 4 + 164 MiB + 4 KiB sync = 356.004 MiB, T=16384)
+    const bool   enable_t16384      = axcl_mega_prefill_t16384_env_enabled();
+    const bool   enable_t8192       = !enable_t16384 && axcl_mega_prefill_t8192_env_enabled();
+    const size_t heap_bytes         = enable_t16384 ? kShmemHeapBytesT16384
+                                    : (enable_t8192 ? kShmemHeapBytesT8192 : kShmemHeapBytes);
+    const size_t moe_partial_bytes  = enable_t16384 ? kShmemMoePartialBytesT16384
+                                    : (enable_t8192 ? kShmemMoePartialBytesT8192 : kShmemMoePartialBytes);
+    const size_t mega_moe_pkt_bytes = enable_t16384 ? kShmemMegaMoePktBytesT16384
+                                    : (enable_t8192 ? kShmemMegaMoePktBytesT8192 : kShmemMegaMoePktBytes);
 
     if (kind_ != mc_backend_kind::AXCL) {
         auto alloc_sim_sym = [&](void *& out_ptr, size_t len_bytes) -> bool {
@@ -1697,15 +1708,20 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
         sym_mega_moe_pkt_bytes_ = mega_moe_pkt_bytes;
         shmem_attn_addrs_       = {};
         shmem_moe_addrs_        = {};
+        // Non-overlapping synthetic peer PA layout (512 MiB/peer stride accommodates all 144/224/384 MiB tiers).
+        const uint64_t off_moe_partial = 0x2000000ULL;
+        const uint64_t off_attn_pkt    = off_moe_partial + moe_partial_bytes;
+        const uint64_t off_moe_pkt     = off_attn_pkt + kShmemMegaAttnPktBytes;
+        const uint64_t off_sync_buf    = off_moe_pkt + mega_moe_pkt_bytes;
         for (int p = 0; p < global_world; ++p) {
-            const uint64_t base_p = 0x200000000ULL + (uint64_t) p * 0x10000000ULL;
+            const uint64_t base_p = 0x200000000ULL + static_cast<uint64_t>(p) * 0x20000000ULL;
             shmem_attn_addrs_.buf_pa_div32[p]           = (base_p + 0x0000000ULL) >> 5;
-            shmem_moe_addrs_.buf_pa_div32[p]            = (base_p + 0x2000000ULL) >> 5;
-            shmem_attn_addrs_.mega_attn_pkt_pa_div32[p] = (base_p + 0x7800000ULL) >> 5;
+            shmem_moe_addrs_.buf_pa_div32[p]            = (base_p + off_moe_partial) >> 5;
+            shmem_attn_addrs_.mega_attn_pkt_pa_div32[p] = (base_p + off_attn_pkt) >> 5;
             shmem_moe_addrs_.mega_attn_pkt_pa_div32[p]  = shmem_attn_addrs_.mega_attn_pkt_pa_div32[p];
-            shmem_attn_addrs_.mega_moe_pkt_pa_div32[p]  = (base_p + 0x8000000ULL) >> 5;
+            shmem_attn_addrs_.mega_moe_pkt_pa_div32[p]  = (base_p + off_moe_pkt) >> 5;
             shmem_moe_addrs_.mega_moe_pkt_pa_div32[p]   = shmem_attn_addrs_.mega_moe_pkt_pa_div32[p];
-            shmem_attn_addrs_.mega_sync_buf_pa_div32[p] = (base_p + 0xE000000ULL) >> 5;
+            shmem_attn_addrs_.mega_sync_buf_pa_div32[p] = (base_p + off_sync_buf) >> 5;
             shmem_moe_addrs_.mega_sync_buf_pa_div32[p]  = shmem_attn_addrs_.mega_sync_buf_pa_div32[p];
             for (int s = 0; s < kNeulinkNumSignals; ++s) {
                 const uint64_t v = (p == global_rank)

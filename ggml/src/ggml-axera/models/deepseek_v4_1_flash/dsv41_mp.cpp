@@ -79,9 +79,11 @@ void refresh_caps_from_engine(const dsv41_rank_engine & eng, dsv41_mp_caps & c) 
     c.mega_prefill_40l_ready      = eng.mega_prefill_ready(/*ced_only=*/false) ? 1u : 0u;
     c.mega_prefill_4096_20l_ready = eng.mega_prefill_4096_ready(/*ced_only=*/true) ? 1u : 0u;
     c.mega_prefill_4096_40l_ready = eng.mega_prefill_4096_ready(/*ced_only=*/false) ? 1u : 0u;
-    c.mega_prefill_8192_20l_ready = eng.mega_prefill_8192_ready(/*ced_only=*/true) ? 1u : 0u;
-    c.mega_prefill_8192_40l_ready = eng.mega_prefill_8192_ready(/*ced_only=*/false) ? 1u : 0u;
-    c.mega_prefill_max_pos_ced    = eng.mega_prefill_max_pos(/*ced_only=*/true);
+    c.mega_prefill_8192_20l_ready  = eng.mega_prefill_8192_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_8192_40l_ready  = eng.mega_prefill_8192_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_16384_20l_ready = eng.mega_prefill_16384_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_16384_40l_ready = eng.mega_prefill_16384_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_max_pos_ced     = eng.mega_prefill_max_pos(/*ced_only=*/true);
     c.mega_prefill_max_pos_40l    = eng.mega_prefill_max_pos(/*ced_only=*/false);
 }
 
@@ -245,7 +247,8 @@ bool dsv41_mp_coordinator::spawn_and_init(const dsv41_engine_config & cfg,
                   static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count() & 0xfffffffULL));
     shm_name_ = name_buf;
 
-    const int    emb_cap_rows = dsv41_mega_prefill_t8192_env_enabled() ? DSV41_MP_MAX_EMB_ROWS_T8192 : DSV41_MP_MAX_EMB_ROWS;
+    const int    emb_cap_rows = dsv41_mega_prefill_t16384_env_enabled() ? DSV41_MP_MAX_EMB_ROWS_T16384
+                              : (dsv41_mega_prefill_t8192_env_enabled() ? DSV41_MP_MAX_EMB_ROWS_T8192 : DSV41_MP_MAX_EMB_ROWS);
     const size_t shm_bytes    = dsv41_mp_shm_total_bytes(emb_cap_rows);
     const int    fd           = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) return false;
@@ -336,8 +339,8 @@ void dsv41_mp_coordinator::shutdown() {
         for (int pid : pids_) {
             int status = 0;
             bool reaped = false;
-            // Allow up to 15s for 4 workers to unload 240+ AXCL models and free AXSHMEM (ΔCMM = 0 B).
-            for (int i = 0; i < 300 && !reaped; ++i) {
+            // Allow up to 25s for 4 workers to unload up to ~900 AXCL models (T=16384) and free AXSHMEM (ΔCMM = 0 B).
+            for (int i = 0; i < 500 && !reaped; ++i) {
                 if (waitpid((pid_t) pid, &status, WNOHANG) > 0) reaped = true;
                 else std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
@@ -420,8 +423,9 @@ bool dsv41_mp_coordinator::run_macro_prefill_2048_all_ranks_slot(int slot_id, in
                                                                  int context_len, bool in_graph_comm,
                                                                  bool ced_enc_only, int sp4_flags) {
     if (!shm_ || !emb_2048_bf16) return false;
-    const int chunk_rows = ((sp4_flags & DSV41_SP4_FLAG_MEGA_T8192) != 0) ? 8192
-                         : (((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0) ? 4096 : 2048);
+    const int chunk_rows = ((sp4_flags & DSV41_SP4_FLAG_MEGA_T16384) != 0) ? 16384
+                         : (((sp4_flags & DSV41_SP4_FLAG_MEGA_T8192) != 0) ? 8192
+                         : (((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0) ? 4096 : 2048));
     if (chunk_rows > shm_->emb_cap_rows) return false;
     const int  raw_nv  = (sp4_flags >> 8) & 0xFFF;
     const int  n_valid = (raw_nv > 0) ? std::min(chunk_rows, raw_nv) : chunk_rows;

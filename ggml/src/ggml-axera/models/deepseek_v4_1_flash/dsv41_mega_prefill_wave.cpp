@@ -1,4 +1,4 @@
-// Mega-NVFP4 Prefill wave staging & execution (T=2048, T=4096 & opt-in T=8192 [8x1024 Attn -> 1x8192 MoE v2]).
+// Mega-NVFP4 Prefill wave staging & execution (T=2048, T=4096, opt-in T=8192 & T=16384 [16x1024 Attn -> 1x16384 MoE v2]).
 #include "dsv41_mega_prefill.h"
 #include "dsv41_internal.h"
 
@@ -225,19 +225,22 @@ bool stage_mega_pf_embeddings_async(mc_device_runtime & rt, int gr, int n_valid,
 const dsv41_kernel_call & select_mega_pf_attn_call(
     const dsv41_mega_prefill_state & st, int layer, int step, int n_steps, bool is_ced_l20) {
     if (is_ced_l20 && st.has_l20_pub_kv) {
-        if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192) return st.l20_pub_kv_8192_calls[(size_t) step];
-        if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096) return st.l20_pub_kv_4096_calls[(size_t) step];
+        if (n_steps == DSV41_MEGA_PF_SUB_STEPS_16384) return st.l20_pub_kv_16384_calls[(size_t) step];
+        if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192)  return st.l20_pub_kv_8192_calls[(size_t) step];
+        if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096)  return st.l20_pub_kv_4096_calls[(size_t) step];
         return st.l20_pub_kv_calls[(size_t) step];
     }
-    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192) return st.attn_8192_calls[(size_t) layer][(size_t) step];
-    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096) return st.attn_4096_calls[(size_t) layer][(size_t) step];
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_16384) return st.attn_16384_calls[(size_t) layer][(size_t) step];
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192)  return st.attn_8192_calls[(size_t) layer][(size_t) step];
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096)  return st.attn_4096_calls[(size_t) layer][(size_t) step];
     return st.attn_calls[(size_t) layer][(size_t) step];
 }
 
 const dsv41_kernel_call & select_mega_pf_moe_call(
     const dsv41_mega_prefill_state & st, int layer, int n_steps) {
-    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192) return st.moe_8192_calls[(size_t) layer];
-    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096) return st.moe_4096_calls[(size_t) layer];
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_16384) return st.moe_16384_calls[(size_t) layer];
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192)  return st.moe_8192_calls[(size_t) layer];
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096)  return st.moe_4096_calls[(size_t) layer];
     return st.moe_calls[(size_t) layer];
 }
 
@@ -334,14 +337,17 @@ bool dsv41_rank_engine::stage_mega_prefill_ced_dec_tail(int gr, int n_valid, int
 bool dsv41_rank_engine::run_mega_prefill_2048_mp_worker(int slot_id, int start_pos, uint16_t * shm_emb_bf16,
                                                         int context_len, bool ced_enc_only,
                                                         const std::function<void()> & barrier, int sp4_flags) {
-    const bool use_t8192  = (sp4_flags & DSV41_SP4_FLAG_MEGA_T8192) != 0;
-    const bool use_t4096  = !use_t8192 && ((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0);
-    const bool mode_ready = use_t8192 ? mega_prefill_8192_ready(ced_enc_only)
-                          : (use_t4096 ? mega_prefill_4096_ready(ced_enc_only) : mega_prefill_ready(ced_enc_only));
+    const bool use_t16384 = (sp4_flags & DSV41_SP4_FLAG_MEGA_T16384) != 0;
+    const bool use_t8192  = !use_t16384 && ((sp4_flags & DSV41_SP4_FLAG_MEGA_T8192) != 0);
+    const bool use_t4096  = !use_t16384 && !use_t8192 && ((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0);
+    const bool mode_ready = use_t16384 ? mega_prefill_16384_ready(ced_enc_only)
+                          : (use_t8192 ? mega_prefill_8192_ready(ced_enc_only)
+                          : (use_t4096 ? mega_prefill_4096_ready(ced_enc_only) : mega_prefill_ready(ced_enc_only)));
     if (!mode_ready || !build_mega_prefill_plan()) return false;
-    const bool sp4_is_last  = (sp4_flags & 2) != 0;
-    const int  n_steps      = use_t8192 ? DSV41_MEGA_PF_SUB_STEPS_8192
-                            : (use_t4096 ? DSV41_MEGA_PF_SUB_STEPS_4096 : DSV41_MEGA_PF_SUB_STEPS);
+    const bool sp4_is_last = (sp4_flags & 2) != 0;
+    const int  n_steps     = use_t16384 ? DSV41_MEGA_PF_SUB_STEPS_16384
+                           : (use_t8192 ? DSV41_MEGA_PF_SUB_STEPS_8192
+                           : (use_t4096 ? DSV41_MEGA_PF_SUB_STEPS_4096 : DSV41_MEGA_PF_SUB_STEPS));
     const int  chunk_rows   = n_steps * DSV41_MEGA_PF_SUB_ROWS;
     const int  n_valid_req  = (sp4_flags >> 8) & 0xFFF, dec_tail_req = (sp4_flags >> 20) & 0xFF;
     const int  n_valid      = (n_valid_req > 0 && n_valid_req <= chunk_rows) ? n_valid_req : chunk_rows;
