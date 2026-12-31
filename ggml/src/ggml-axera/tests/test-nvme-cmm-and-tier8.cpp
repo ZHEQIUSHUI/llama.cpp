@@ -139,13 +139,13 @@ static void test_dflash_tier8_scheduler() {
     unsetenv("GGML_AXERA_Q38_27B_8X8");
     assert(env_8x8_mode() == 1);
 
-    // 1a. GGML_AXERA_Q38_27B_16X8 env parsing (default=0 16x4; =auto and =1 explicitly selectable)
-    assert(parse_16x8_env(nullptr) == 0);
-    assert(parse_16x8_env("") == 0);
+    // 1a. GGML_AXERA_Q38_27B_16X8 env parsing (default=1 auto, 16x8-start; =0 and =1 explicitly selectable)
+    assert(parse_16x8_env(nullptr) == 1);
+    assert(parse_16x8_env("") == 1);
+    assert(parse_16x8_env("auto") == 1);
     assert(parse_16x8_env("0") == 0);
     assert(parse_16x8_env("off") == 0);
     assert(parse_16x8_env("false") == 0);
-    assert(parse_16x8_env("auto") == 1);
     assert(parse_16x8_env("1") == 2);
     assert(parse_16x8_env("on") == 2);
     assert(parse_16x8_env("true") == 2);
@@ -163,7 +163,7 @@ static void test_dflash_tier8_scheduler() {
     unsetenv("GGML_AXERA_Q38_27B_16X8");
     unsetenv("LLAMA_DFLASH_MU_8X8_START");
     unsetenv("LLAMA_DFLASH_MU_16X8_START");
-    assert(env_16x8_mode() == 0);
+    assert(env_16x8_mode() == 1);
     assert(env_start_wide(/*is_s16_tier=*/false, /*default_wide=*/true) == true);
     assert(env_start_wide(/*is_s16_tier=*/true,  /*default_wide=*/true) == true);
     assert(env_start_wide(/*is_s16_tier=*/false, /*default_wide=*/false) == false);

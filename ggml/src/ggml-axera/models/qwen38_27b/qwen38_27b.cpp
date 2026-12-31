@@ -1821,7 +1821,7 @@ void qwen38_27b::init_dflash_target() {
         init_ver_group(ver16x4, "decode.verify.dflash16x4", 16);
         const bool has_ver16x4 = ver16x4.c.k != nullptr;
         const bool has_ver16x8 = ver16x8.c.k != nullptr;
-        const int  req16_mode  = dflash_tier8::env_16x8_mode();  // 0=16x4 (default), 1=auto, 2=force 16x8
+        const int  req16_mode  = dflash_tier8::env_16x8_mode();  // 0=force 16x4, 1=auto (default), 2=force 16x8
         dflash_bridge_set_target_8x4(false);
         dflash_bridge_set_target_8x8_mode(0);
         if (has_ver16x4 && has_ver16x8) {

@@ -10,15 +10,15 @@
 namespace axera {
 namespace dflash_tier8 {
 
-// GGML_AXERA_Q38_27B_8X8=auto|1|0 (NP=5..8) and GGML_AXERA_Q38_27B_16X8=0|auto|1 (NP=9..16):
+// GGML_AXERA_Q38_27B_8X8=auto|1|0 (NP=5..8) and GGML_AXERA_Q38_27B_16X8=auto|1|0 (NP=9..16):
 //   0 = force x4 (8x4 or 16x4 when available; falls back to x8 if absent)
 //   1 = auto: wide-start (8x8/16x8) on Dense-27B,
 //       demote x8->x4 on sustained low accept (< down_tau), promote back x4->x8 (>= up_tau), or drop to batch8/16
 //   2 = force x8 (8x8 or 16x8 for clean A/B)
 // Defaults when env var is unset/empty:
 //   - GGML_AXERA_Q38_27B_8X8  -> 1 (auto, 8x8-start; proven optimal at NP=8)
-//   - GGML_AXERA_Q38_27B_16X8 -> 0 (16x4 default; silicon proved verify_16x4 121.9ms outperforms
-//     verify_16x8 286.7ms across all workloads; set =1 or =auto explicitly for 16x8 experiments)
+//   - GGML_AXERA_Q38_27B_16X8 -> 1 (auto, 16x8-start with 16x4 fallback; verify_16x8 v3 125.5ms beats
+//     verify_16x4 121.9ms across all 3 waves: mac16 +49.2%, peak16 +40.1%, mixed16 +3.6%; set =0 for 16x4)
 inline int parse_tier_env(const char * val, int default_mode) noexcept {
     if (!val || !val[0]) {
         return default_mode;
@@ -41,7 +41,7 @@ inline int parse_8x8_env(const char * val) noexcept {
 }
 
 inline int parse_16x8_env(const char * val) noexcept {
-    return parse_tier_env(val, /*default_mode=*/0);
+    return parse_tier_env(val, /*default_mode=*/1);
 }
 
 inline int env_8x8_mode() noexcept {
