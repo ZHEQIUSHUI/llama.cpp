@@ -357,6 +357,68 @@ bool discover_1hop_c2c_ring(const uint8_t * adj_matrix, int world, std::vector<i
     return true;
 }
 
+mc_hw_health_report evaluate_hw_health_and_topology(const uint8_t *          adj_matrix,
+                                                    int                      world,
+                                                    const mc_hw_probe_info * dev_info) {
+    mc_hw_health_report rep;
+    if (!adj_matrix || world <= 0) return rep;
+    for (int u = 0; u < world; ++u) {
+        for (int v = u + 1; v < world; ++v) {
+            if (adj_matrix[u * world + v] != adj_matrix[v * world + u]) rep.c2c_adj_symmetric = false;
+        }
+    }
+    rep.c2c_ring_ok = discover_1hop_c2c_ring(adj_matrix, world, rep.ring_order);
+    if (!dev_info) return rep;
+
+    int      bw_cnt        = 0;
+    double   bw_sum        = 0.0;
+    uint32_t max_cur_speed = 0;
+    uint32_t max_cur_width = 0;
+    for (int d = 0; d < world; ++d) {
+        if (dev_info[d].bw_probe_ok && dev_info[d].h2d_mbps > 0.0) {
+            const double bw = dev_info[d].h2d_mbps;
+            if (bw_cnt == 0 || bw < rep.h2d_min_mbps) rep.h2d_min_mbps = bw;
+            if (bw_cnt == 0 || bw > rep.h2d_max_mbps) rep.h2d_max_mbps = bw;
+            bw_sum += bw;
+            ++bw_cnt;
+        }
+        if (dev_info[d].pcie_info_ok) {
+            max_cur_speed = std::max(max_cur_speed, dev_info[d].pcie_cur_speed_mts);
+            max_cur_width = std::max(max_cur_width, dev_info[d].pcie_cur_width);
+        }
+    }
+    if (bw_cnt > 0) rep.h2d_mean_mbps = bw_sum / static_cast<double>(bw_cnt);
+
+    std::string warn;
+    for (int d = 0; d < world; ++d) {
+        const auto & info     = dev_info[d];
+        bool         bw_bad   = false;
+        bool         link_bad = false;
+        if (info.bw_probe_ok && bw_cnt >= 2) {
+            const double peer_mean = (bw_sum - info.h2d_mbps) / static_cast<double>(bw_cnt - 1);
+            bw_bad                 = (peer_mean > 0.0 && info.h2d_mbps < 0.50 * peer_mean);
+        }
+        if (info.pcie_info_ok) {
+            if (max_cur_speed > 0 && info.pcie_cur_speed_mts > 0 && info.pcie_cur_speed_mts < max_cur_speed) link_bad = true;
+            if (max_cur_width > 0 && info.pcie_cur_width > 0 && info.pcie_cur_width < max_cur_width) link_bad = true;
+        }
+        if (!bw_bad && !link_bad) continue;
+        rep.pcie_degraded_any = true;
+        rep.degraded_devs.push_back(d);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "dev%d(cur=%.1fGT/sx%u,H2D=%.0fMB/s)",
+                      d, info.pcie_cur_speed_mts / 1000.0, info.pcie_cur_width, info.h2d_mbps);
+        if (!warn.empty()) warn += ", ";
+        warn += buf;
+    }
+    if (!rep.c2c_adj_symmetric) {
+        if (!warn.empty()) warn += "; ";
+        warn += "asymmetric 1-hop C2C adjacency";
+    }
+    rep.warning_summary = std::move(warn);
+    return rep;
+}
+
 struct mc_device_runtime::axcl_api {
     int32_t (*init)(const char *)                                                      = nullptr;
     int32_t (*finalize)(void)                                                          = nullptr;
@@ -1377,13 +1439,70 @@ bool mc_device_runtime::is_shmem_ptr(const void * ptr) const {
            in_range(sym_mega_sync_buf_, kShmemMegaSyncBufBytes);
 }
 
+namespace {
+
+#if defined(__linux__)
+void probe_device_pcie_and_h2d_bw(void * axcl_so, int32_t dev_id, mc_hw_probe_info & hw) {
+    const auto t_probe0 = std::chrono::steady_clock::now();
+    hw        = {};
+    hw.dev_id = dev_id;
+    int32_t (*fn_get_info)(int32_t, int32_t, uint64_t *) = nullptr;
+    int32_t (*fn_malloc)(void **, size_t, int32_t)       = nullptr;
+    int32_t (*fn_free)(void *)                           = nullptr;
+    int32_t (*fn_memcpy)(void *, const void *, size_t, int32_t) = nullptr;
+    fn_get_info = reinterpret_cast<decltype(fn_get_info)>(dlsym(axcl_so, "axclrtGetDeviceInfo"));
+    fn_malloc   = reinterpret_cast<decltype(fn_malloc)>(dlsym(axcl_so, "axclrtMalloc"));
+    fn_free     = reinterpret_cast<decltype(fn_free)>(dlsym(axcl_so, "axclrtFree"));
+    fn_memcpy   = reinterpret_cast<decltype(fn_memcpy)>(dlsym(axcl_so, "axclrtMemcpy"));
+
+    if (fn_get_info) {
+        uint64_t dom = 0, bus = 0, dev = 0, fn = 0, max_s = 0, max_w = 0, cur_s = 0, cur_w = 0;
+        const bool ok_bdf = (fn_get_info(dev_id, 3, &dom) == kAxclSucc && fn_get_info(dev_id, 4, &bus) == kAxclSucc &&
+                             fn_get_info(dev_id, 5, &dev) == kAxclSucc && fn_get_info(dev_id, 6, &fn) == kAxclSucc);
+        const bool ok_lnk = (fn_get_info(dev_id, 11, &max_s) == kAxclSucc && fn_get_info(dev_id, 12, &max_w) == kAxclSucc &&
+                             fn_get_info(dev_id, 13, &cur_s) == kAxclSucc && fn_get_info(dev_id, 14, &cur_w) == kAxclSucc);
+        if (ok_bdf) {
+            hw.pcie_domain = static_cast<uint32_t>(dom); hw.pcie_bus  = static_cast<uint32_t>(bus);
+            hw.pcie_dev    = static_cast<uint32_t>(dev); hw.pcie_func = static_cast<uint32_t>(fn);
+        }
+        if (ok_lnk) {
+            hw.pcie_max_speed_mts = static_cast<uint32_t>(max_s); hw.pcie_max_width = static_cast<uint32_t>(max_w);
+            hw.pcie_cur_speed_mts = static_cast<uint32_t>(cur_s); hw.pcie_cur_width = static_cast<uint32_t>(cur_w);
+            hw.pcie_info_ok       = 1u;
+        }
+    }
+    if (!fn_malloc || !fn_free || !fn_memcpy) return;
+    constexpr size_t kProbeBytes = 4u * 1024u * 1024u;
+    void * dev_buf = nullptr;
+    if (fn_malloc(&dev_buf, kProbeBytes, kAxclMallocHugeFirst) != kAxclSucc || !dev_buf) return;
+    std::vector<uint8_t> host_buf(kProbeBytes, 0x5Au);
+    const bool warm_ok = (fn_memcpy(dev_buf, host_buf.data(), kProbeBytes, kAxclMemcpyH2D) == kAxclSucc);
+    if (warm_ok) {
+        const auto t0  = std::chrono::steady_clock::now();
+        const bool ok1 = (fn_memcpy(dev_buf, host_buf.data(), kProbeBytes, kAxclMemcpyH2D) == kAxclSucc);
+        const bool ok2 = ok1 && (fn_memcpy(dev_buf, host_buf.data(), kProbeBytes, kAxclMemcpyH2D) == kAxclSucc);
+        const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (ok2 && dt_s > 0.0) {
+            hw.h2d_mbps    = (2.0 * static_cast<double>(kProbeBytes)) / (1e6 * dt_s);
+            hw.bw_probe_ok = 1u;
+        }
+    }
+    fn_free(dev_buf);
+    hw.probe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_probe0).count();
+}
+#endif
+
+}  // namespace
+
 bool mc_device_runtime::probe_shmem_1hop_peers(int32_t                       dev_id,
                                                int                           world,
                                                uint8_t                       uid_buf[128],
                                                const std::function<void()> & barrier,
-                                               uint8_t                       out_row[4]) {
+                                               uint8_t                       out_row[4],
+                                               mc_hw_probe_info *            out_hw) {
     if (!out_row || world <= 1 || world > 4 || dev_id < 0 || dev_id >= world) return false;
     for (int i = 0; i < 4; ++i) out_row[i] = 0u;
+    if (out_hw) { *out_hw = {}; out_hw->dev_id = dev_id; }
 #if !defined(__linux__)
     (void) uid_buf;
     (void) barrier;
@@ -1461,6 +1580,7 @@ bool mc_device_runtime::probe_shmem_1hop_peers(int32_t                       dev
         if (fn_set_dev(dev_id) == kAxclSucc &&
             fn_create_ctx(&ctx, dev_id) == kAxclSucc &&
             fn_set_ctx(ctx) == kAxclSucc) {
+            if (out_hw) probe_device_pcie_and_h2d_bw(axcl_so, dev_id, *out_hw);
             bool uid_ok = true;
             if (dev_id == 0) {
                 std::memset(uid_buf, 0, 128u);

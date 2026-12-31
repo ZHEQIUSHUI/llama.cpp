@@ -76,6 +76,40 @@ bool patch_neulink_axmodel_blob(std::vector<uint8_t> &      blob,
 // Finds a Hamiltonian cycle `out_ring` starting at device 0 (prefers identity {0..world-1} if valid).
 bool discover_1hop_c2c_ring(const uint8_t * adj_matrix, int world, std::vector<int32_t> & out_ring);
 
+// Per-device startup PCIe link & H2D bandwidth probe record (zero hot-path cost, ΔCMM = 0 B).
+struct mc_hw_probe_info {
+    int32_t  dev_id             = -1;
+    uint32_t pcie_domain        = 0;
+    uint32_t pcie_bus           = 0;
+    uint32_t pcie_dev           = 0;
+    uint32_t pcie_func          = 0;
+    uint32_t pcie_cur_speed_mts = 0;  // MT/s (e.g., 16000 = 16.0 GT/s)
+    uint32_t pcie_max_speed_mts = 0;
+    uint32_t pcie_cur_width     = 0;  // lanes (e.g., 4 = x4)
+    uint32_t pcie_max_width     = 0;
+    double   h2d_mbps           = 0.0;
+    uint8_t  pcie_info_ok       = 0;
+    uint8_t  bw_probe_ok        = 0;
+    double   probe_ms           = 0.0;
+};
+
+struct mc_hw_health_report {
+    bool                 c2c_ring_ok       = false;
+    bool                 c2c_adj_symmetric = true;
+    bool                 pcie_degraded_any = false;
+    double               h2d_mean_mbps     = 0.0;
+    double               h2d_min_mbps      = 0.0;
+    double               h2d_max_mbps      = 0.0;
+    std::vector<int32_t> ring_order;
+    std::vector<int32_t> degraded_devs;
+    std::string          warning_summary;
+};
+
+// Pure SDK-free evaluator for 1-hop C2C ring symmetry + per-slot PCIe health (<50% peer mean or link downgrade).
+mc_hw_health_report evaluate_hw_health_and_topology(const uint8_t *          adj_matrix,
+                                                    int                      world,
+                                                    const mc_hw_probe_info * dev_info);
+
 using mc_sim_exec_fn = std::function<bool(
     const mc_kernel_handle &               k,
     uint32_t                               group,
@@ -189,7 +223,8 @@ class mc_device_runtime {
                                        int                           world,
                                        uint8_t                       uid_buf[128],
                                        const std::function<void()> & barrier,
-                                       uint8_t                       out_row[4]);
+                                       uint8_t                       out_row[4],
+                                       mc_hw_probe_info *            out_hw = nullptr);
     bool init_shmem_mp_from_uid(int                           global_rank,
                                 int                           global_world,
                                 uint8_t                       uid_buf[128],

@@ -264,7 +264,7 @@ void test_1hop_c2c_ring_discovery() {
     assert(discover_1hop_c2c_ring(adj_id, 4, ring));
     assert(ring == (std::vector<int32_t>{ 0, 1, 2, 3 }));
 
-    // 2. Real-silicon 236.49 topology: 0 <-> 1 <-> 3 <-> 2 <-> 0 (0-3 and 1-2 are 2-hop!).
+    // 2. Permuted 4-chip ring topology: 0 <-> 1 <-> 3 <-> 2 <-> 0 (0-3 and 1-2 are 2-hop!).
     const uint8_t adj_0132[16] = {
         1, 1, 1, 0,
         1, 1, 0, 1,
@@ -404,6 +404,49 @@ static void test_dev_pa_and_u64_addr_u32_descriptor() {
     std::printf("[PASS] test_dev_pa_and_u64_addr_u32_descriptor\n");
 }
 
+static void test_hw_health_and_topology_probe() {
+    // 1. Symmetric healthy 4-chip board with non-identity 1-hop C2C ring [0, 1, 3, 2] (Gen4 x4 on Gen5 chip).
+    const uint8_t adj_0132[16] = {
+        1, 1, 1, 0,
+        1, 1, 0, 1,
+        1, 0, 1, 1,
+        0, 1, 1, 1,
+    };
+    mc_hw_probe_info healthy[4]{};
+    for (int d = 0; d < 4; ++d) {
+        healthy[d] = { d, 0, 0x86u + (uint32_t) d, 0, 0, 16000u, 32000u, 4u, 4u, 4100.0 + d * 40.0, 1u, 1u };
+    }
+    const auto r_ok = evaluate_hw_health_and_topology(adj_0132, 4, healthy);
+    assert(r_ok.c2c_ring_ok && r_ok.c2c_adj_symmetric && !r_ok.pcie_degraded_any);
+    assert(r_ok.ring_order == std::vector<int32_t>({ 0, 1, 3, 2 }));
+    assert(r_ok.degraded_devs.empty());
+
+    // 2. Single-slot PCIe bandwidth degradation (< 50% of peer mean) triggers prominent warning.
+    mc_hw_probe_info bw_deg[4];
+    for (int d = 0; d < 4; ++d) bw_deg[d] = healthy[d];
+    bw_deg[2].h2d_mbps = 950.0;
+    const auto r_bw = evaluate_hw_health_and_topology(adj_0132, 4, bw_deg);
+    assert(r_bw.c2c_ring_ok && r_bw.pcie_degraded_any);
+    assert(r_bw.degraded_devs == std::vector<int32_t>({ 2 }));
+    assert(r_bw.warning_summary.find("dev2") != std::string::npos);
+
+    // 3. Single-slot PCIe lane downgrade (x1 vs peers x4) flagged even if BW probe disabled.
+    mc_hw_probe_info lnk_deg[4];
+    for (int d = 0; d < 4; ++d) { lnk_deg[d] = healthy[d]; lnk_deg[d].bw_probe_ok = 0u; }
+    lnk_deg[1].pcie_cur_width = 1u;
+    const auto r_lnk = evaluate_hw_health_and_topology(adj_0132, 4, lnk_deg);
+    assert(r_lnk.pcie_degraded_any && r_lnk.degraded_devs == std::vector<int32_t>({ 1 }));
+
+    // 4. Asymmetric 1-hop adjacency matrix flagged cleanly.
+    uint8_t adj_asym[16];
+    std::memcpy(adj_asym, adj_0132, sizeof(adj_asym));
+    adj_asym[0 * 4 + 1] = 0u;
+    const auto r_asym = evaluate_hw_health_and_topology(adj_asym, 4, healthy);
+    assert(!r_asym.c2c_adj_symmetric);
+    assert(r_asym.warning_summary.find("asymmetric") != std::string::npos);
+    std::printf("[PASS] test_hw_health_and_topology_probe\n");
+}
+
 int main() {
     test_ccl_inplace_d2d_staging_call_order();
     test_ccl_inplace_auto_fallback_to_shm_on_0x80305b04();
@@ -412,6 +455,7 @@ int main() {
     test_1hop_c2c_ring_discovery();
     test_shmem_mutual_exclusion_and_host_sim_lifecycle();
     test_dev_pa_and_u64_addr_u32_descriptor();
+    test_hw_health_and_topology_probe();
     std::printf("test-axcl-runtime: ALL PASS\n");
     return 0;
 }

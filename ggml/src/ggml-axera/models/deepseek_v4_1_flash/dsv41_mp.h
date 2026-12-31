@@ -76,6 +76,7 @@ struct dsv41_mp_shm {
     uint8_t probe_mode  = 0;
     int32_t ring_dev[DSV41_MP_MAX_RANKS]                       = { 0, 1, 2, 3 };
     uint8_t topo_1hop[DSV41_MP_MAX_RANKS][DSV41_MP_MAX_RANKS]  = {};
+    mc_hw_probe_info hw_probe[DSV41_MP_MAX_RANKS]              = {};
     uint8_t shmem_uid[128]                                     = {};
     char    shm_ar_name[96]                                    = {};
     char    aot_path[512]                                      = {};

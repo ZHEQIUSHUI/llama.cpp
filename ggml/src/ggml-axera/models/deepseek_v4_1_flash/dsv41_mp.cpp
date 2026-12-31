@@ -116,6 +116,31 @@ void collect_mp_top1_and_topk(const dsv41_mp_shm *            shm,
 }
 
 #if defined(__linux__)
+bool reap_probe_workers(const std::vector<pid_t> & probe_pids, std::chrono::steady_clock::time_point tp0) {
+    bool                 all_ok = true;
+    std::vector<uint8_t> reaped(probe_pids.size(), 0u);
+    size_t               n_reaped = 0;
+    while (n_reaped < probe_pids.size()) {
+        for (size_t i = 0; i < probe_pids.size(); ++i) {
+            if (reaped[i]) continue;
+            int status = 0;
+            if (waitpid(probe_pids[i], &status, WNOHANG) <= 0) continue;
+            reaped[i] = 1u;
+            ++n_reaped;
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) all_ok = false;
+        }
+        if (n_reaped >= probe_pids.size()) break;
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count() > 60.0) {
+            for (size_t i = 0; i < probe_pids.size(); ++i) {
+                if (!reaped[i]) { kill(probe_pids[i], SIGKILL); int st = 0; waitpid(probe_pids[i], &st, 0); }
+            }
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return all_ok;
+}
+
 bool probe_1hop_ring(dsv41_mp_shm * shm, const char * exe_path, const std::string & shm_name, int world) {
     shm->probe_mode = 1u;
     std::vector<pid_t> probe_pids;
@@ -136,44 +161,36 @@ bool probe_1hop_ring(dsv41_mp_shm * shm, const char * exe_path, const std::strin
         probe_pids.push_back(pid);
     }
 
-    bool probe_ok = spawn_ok;
-    const auto tp0 = std::chrono::steady_clock::now();
-    std::vector<uint8_t> reaped(probe_pids.size(), 0u);
-    size_t n_reaped = 0;
-    while (n_reaped < probe_pids.size()) {
-        for (size_t i = 0; i < probe_pids.size(); ++i) {
-            if (reaped[i]) continue;
-            int status = 0;
-            if (waitpid(probe_pids[i], &status, WNOHANG) > 0) {
-                reaped[i] = 1u;
-                ++n_reaped;
-                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) probe_ok = false;
-            }
-        }
-        if (n_reaped < probe_pids.size()) {
-            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count() > 60.0) {
-                probe_ok = false;
-                for (size_t i = 0; i < probe_pids.size(); ++i) {
-                    if (!reaped[i]) { kill(probe_pids[i], SIGKILL); int st = 0; waitpid(probe_pids[i], &st, 0); }
-                }
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-    }
+    const auto tp0      = std::chrono::steady_clock::now();
+    const bool probe_ok = spawn_ok && reap_probe_workers(probe_pids, tp0);
     if (!probe_ok || shm->init_failed.load(std::memory_order_acquire) != 0u) return false;
 
     std::vector<uint8_t> adj((size_t) world * (size_t) world, 0u);
     for (int u = 0; u < world; ++u) {
         for (int v = 0; v < world; ++v) adj[(size_t) u * (size_t) world + (size_t) v] = shm->topo_1hop[u][v];
     }
-    std::vector<int32_t> ring;
-    if (!discover_1hop_c2c_ring(adj.data(), world, ring)) return false;
+    const double probe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    const mc_hw_health_report rep = evaluate_hw_health_and_topology(adj.data(), world, shm->hw_probe);
+    if (!rep.c2c_ring_ok) return false;
 
-    for (int r = 0; r < world; ++r) shm->ring_dev[r] = ring[(size_t) r];
-    std::fprintf(stderr, "[dsv41-mp] Auto-discovered physical 1-hop C2C ring:");
+    for (int r = 0; r < world; ++r) shm->ring_dev[r] = rep.ring_order[(size_t) r];
+    double max_hw_ms = 0.0;
+    for (int d = 0; d < world; ++d) max_hw_ms = std::max(max_hw_ms, shm->hw_probe[d].probe_ms);
+    std::fprintf(stderr, "[dsv41-mp] Startup HW probe (pcie+h2d=%.1f ms, ring_init=%.1f ms): 1-hop C2C ring", max_hw_ms, probe_ms);
     for (int r = 0; r < world; ++r) std::fprintf(stderr, " r%d=dev%d", r, shm->ring_dev[r]);
-    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, " (sym=%d, H2D_mean=%.0f MB/s)\n", rep.c2c_adj_symmetric ? 1 : 0, rep.h2d_mean_mbps);
+    for (int d = 0; d < world; ++d) {
+        const auto & hw = shm->hw_probe[d];
+        if (!hw.pcie_info_ok && !hw.bw_probe_ok) continue;
+        std::fprintf(stderr, "[dsv41-mp]   dev%d (%04x:%02x:%02x.%x): PCIe %.1f/%.1f GT/s x%u/x%u  H2D=%.0f MB/s\n",
+                     d, hw.pcie_domain, hw.pcie_bus, hw.pcie_dev, hw.pcie_func,
+                     hw.pcie_cur_speed_mts / 1000.0, hw.pcie_max_speed_mts / 1000.0,
+                     hw.pcie_cur_width, hw.pcie_max_width, hw.h2d_mbps);
+    }
+    if (rep.pcie_degraded_any || !rep.c2c_adj_symmetric) {
+        std::fprintf(stderr, "[dsv41-mp] WARNING: hardware link asymmetry/degradation detected: %s\n",
+                     rep.warning_summary.c_str());
+    }
     std::fflush(stderr);
 
     shm->probe_mode = 0u;
@@ -595,7 +612,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
 
     if (shm->probe_mode != 0u) {
         auto pb = [&]() { dsv41_mp_worker_barrier(shm, world); };
-        const bool ok = mc_device_runtime::probe_shmem_1hop_peers(rank, world, shm->shmem_uid, pb, shm->topo_1hop[rank]);
+        const bool ok = mc_device_runtime::probe_shmem_1hop_peers(rank, world, shm->shmem_uid, pb, shm->topo_1hop[rank], &shm->hw_probe[rank]);
         if (!ok) shm->init_failed.store(1u, std::memory_order_release);
         munmap(shm, sizeof(dsv41_mp_shm));
         return ok ? 0 : 7;
