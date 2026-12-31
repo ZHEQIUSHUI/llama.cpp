@@ -111,7 +111,86 @@ int main() {
     argmax_set_ubatch_mode(true, true);
     assert(argmax_direct_alias_ok());
 
-    // 6. Single-slot configure(false) resets enabled state and clears publications.
+    // 6. Per-batch suppress override (ignore_eos=-inf EOG fast path in multi-slot batches).
+    {
+        const int32_t eog_ids[2] = { 7, 15 };
+        // Default configure with no suppressions; per-batch override adds EOG {7, 15}.
+        assert(argmax_configure(true, nullptr, 0) == 128);
+        assert(!argmax_has_suppress());
+
+        // Override with EOG {7, 15}: rows without 7/15 publish cleanly!
+        argmax_set_batch_suppress(eog_ids, 2);
+        assert(argmax_has_suppress());
+        std::vector<float>   sup_logits((size_t) 4 * VOCAB, -1.0f);
+        std::vector<int32_t> ok_ids  = { 1, 2, 3, 4 };
+        std::vector<float>   ok_vals = { 5.0f, 6.0f, 7.0f, 8.0f };
+        for (int r = 0; r < 4; ++r) {
+            sup_logits[(size_t) r * VOCAB + (size_t) ok_ids[(size_t) r]] = ok_vals[(size_t) r];
+        }
+        assert(argmax_can_publish(ok_ids.data(), 4));
+        assert(argmax_publish(ok_ids.data(), ok_vals.data(), 4, sup_logits.data(), stride_bytes));
+        {
+            int32_t oid = -1;
+            float   ov  = 0.0f;
+            assert(argmax_take(2, sup_logits.data() + (size_t) 2 * VOCAB, &oid, &ov) == 1);
+            assert(oid == 3 && ov == 7.0f);
+        }
+
+        // If any row's top-1 hits a suppressed EOG ID (7), argmax_can_publish/publish reject cleanly so caller runs full-logits fallback.
+        std::vector<int32_t> hit_ids = { 1, 7, 3, 4 };
+        assert(!argmax_can_publish(hit_ids.data(), 4));
+        assert(!argmax_publish(hit_ids.data(), ok_vals.data(), 4, sup_logits.data(), stride_bytes));
+        assert(argmax_published() == 0);
+
+        // Explicit empty per-batch override (n == 0) overrides a configured suppress list for batches without ignore_eos.
+        assert(argmax_configure(true, eog_ids, 2) == 128);
+        argmax_set_batch_suppress(nullptr, 0);
+        assert(!argmax_has_suppress());
+        sup_logits[(size_t) 1 * VOCAB + 7] = ok_vals[1];
+        assert(argmax_publish(hit_ids.data(), ok_vals.data(), 4, sup_logits.data(), stride_bytes));
+
+        // Clearing per-batch override (n < 0) restores configured suppress list {7, 15}.
+        argmax_set_batch_suppress(nullptr, -1);
+        assert(argmax_has_suppress());
+        assert(!argmax_publish(hit_ids.data(), ok_vals.data(), 4, sup_logits.data(), stride_bytes));
+    }
+
+    // 7. 16-slot (NP=16, 16x8 = 128 rows) publish/take + EOG suppress verification.
+    {
+        g_test_n_seq_max = 16;
+        argmax_reset();
+        assert(argmax_configure(true, nullptr, 0) == 128);
+        const int32_t eog16[1] = { 15 };
+        argmax_set_batch_suppress(eog16, 1);
+
+        constexpr int T128 = 128;
+        std::vector<float>   logits16((size_t) T128 * VOCAB, -2.0f);
+        std::vector<int32_t> ids16(T128);
+        std::vector<float>   vals16(T128);
+        for (int r = 0; r < T128; ++r) {
+            const int32_t id = r % (VOCAB - 1);  // 0..14 (none hit suppressed 15)
+            const float   v  = 4.0f + (float) r * 0.125f;
+            ids16[(size_t) r]  = id;
+            vals16[(size_t) r] = v;
+            logits16[(size_t) r * VOCAB + (size_t) id] = v;
+        }
+        assert(argmax_can_publish(ids16.data(), T128));
+        assert(argmax_publish(ids16.data(), vals16.data(), T128, logits16.data(), stride_bytes));
+        assert(argmax_published() == T128);
+        for (int r = 0; r < T128; ++r) {
+            int32_t oid = -1;
+            float   ov  = 0.0f;
+            assert(argmax_take(r, logits16.data() + (size_t) r * VOCAB, &oid, &ov) == 1);
+            assert(oid == ids16[(size_t) r] && ov == vals16[(size_t) r]);
+        }
+        // Row 127 (slot 15, row 7) hitting suppressed EOG rejects publish cleanly.
+        ids16[127] = 15;
+        assert(!argmax_can_publish(ids16.data(), T128));
+        assert(!argmax_publish(ids16.data(), vals16.data(), T128, logits16.data(), stride_bytes));
+        argmax_set_batch_suppress(nullptr, -1);
+    }
+
+    // 8. Single-slot configure(false) resets enabled state and clears publications.
     g_test_n_seq_max = 1;
     assert(argmax_configure(false, nullptr, 0) == 0);
     assert(!argmax_wanted());

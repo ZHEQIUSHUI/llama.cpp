@@ -78,6 +78,17 @@ bool dflash_bridge_get_fc_banks(dflash_fc_banks_cmm * out);
 void dflash_bridge_set_target_8x4(bool ready);
 void dflash_bridge_set_draft_8x4(bool ready);
 bool dflash_bridge_has_8x4();
+// Multi-slot 8x8 DFlash2 mode: 0=off/absent, 1=auto (adaptive 8x4<->8x8<->batch8), 2=forced 8x8.
+void dflash_bridge_set_target_8x8_mode(int mode);
+void dflash_bridge_set_draft_8x8(bool ready);
+int  dflash_bridge_has_8x8();
+// Multi-slot 16x4 / 16x8 DFlash2 mode (NP=9..16, s16 pools): 0=off/absent, 1=auto (16x4<->16x8<->batch16), 2=forced 16x8.
+void dflash_bridge_set_target_16x4(bool ready);
+void dflash_bridge_set_draft_16x4(bool ready);
+bool dflash_bridge_has_16x4();
+void dflash_bridge_set_target_16x8_mode(int mode);
+void dflash_bridge_set_draft_16x8(bool ready);
+int  dflash_bridge_has_16x8();
 
 void dflash_bridge_register_target(bool on);
 bool dflash_bridge_target_registered();

@@ -8,6 +8,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 namespace axera {
 
@@ -59,5 +60,13 @@ struct gdn_bank_shape {
 // the bank of prefill input d: a CMM buffer [d.bytes], filled and flushed
 axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string, ggml_tensor *> & t, const io_desc & d,
                            const rope & rp);
+
+// Fill all prefill banks in `descs` in one fused pass per source GGUF tensor (unpacking codes & scales together,
+// reading attn_qkv.weight once for all 6 q/k/v code+scale banks, overlapping CMM cache flushes on a background
+// thread). CPU-repacked tensors read via OS page cache by default; GGML_AXERA_NVME_CMM_STAGING=1 enables an opt-in
+// 64 MiB 4 KiB-aligned /dev/nvme_cmm staging buffer when GGML_AXERA_NVME_CMM != 0.
+void gdn_prefill_banks(const gdn_bank_shape & s, const std::map<std::string, ggml_tensor *> & t,
+                       const std::vector<io_desc> & descs, const rope & rp,
+                       std::map<std::string, axera_cmm> & out_banks);
 
 }  // namespace axera

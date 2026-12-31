@@ -1190,9 +1190,9 @@ output_head::combined_multi * output_head::pick_combined4(int T, bool prefer_arg
                 return &e;
             }
         }
-        // Prefer the smallest kernel with R >= T for T <= 64 (e.g. T=9..15 -> R=16, T=17..32 -> R=32,
-        // T=33..64 -> R=64 so 3x8=24, 5x4..8x4=20..32, and 5x8..8x8=40..64 read the LM head ONCE and keep direct_xb=true).
-        if (T <= 64) {
+        // Prefer the smallest kernel with R >= T for T <= 128 (e.g. T=9..15 -> R=16, T=17..32 -> R=32,
+        // T=33..64 -> R=64, T=65..128 -> R=128 so 16x4=64 and 16x8=128 read the LM head ONCE and keep direct_xb=true).
+        if (T <= 128) {
             for (auto & e : c4) {
                 if (e.has_out == want_no_out) {
                     continue;
@@ -1479,6 +1479,51 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     }
     const bool published = publish_argmax && axera::argmax_publish(pids.data(), pvals.data(), T, logits->data,
                                                                    (size_t) logits->nb[1]);
+    if (!h4.has_out && !published && publish_argmax) {
+        // An argmax-only head skipped full logits, and a row's top-1 hit a suppressed token (e.g. ignore_eos=true).
+        // Materialize exact full logits via the full-logits head so CPU sampling masks suppressed IDs cleanly.
+        if (combined_multi * full_c4 = pick_combined4(T, /*prefer_argmax_only=*/false); full_c4 && full_c4->has_out) {
+            run_combined4(g, names, h, T, /*publish_argmax=*/false, xb);
+            return;
+        }
+        GGML_ASSERT(ck != nullptr && "output_head: argmax-only suppress fallback requires full-logits lm_head");
+        if (gw != cgw) {
+            memcpy(cnorm->vir, gw, (size_t) K * sizeof(float));
+            cnorm->flush(cnorm->vir, (size_t) K * sizeof(float));
+            cgw = gw;
+        }
+        const bool have_xb = xb != nullptr && (*xb)->size >= (size_t) T * K * sizeof(ggml_bf16_t);
+        if (have_xb) {
+            (*xb)->invalidate((*xb)->vir, (size_t) T * K * sizeof(ggml_bf16_t));
+        }
+        for (int r = 0; r < T; ++r) {
+            if (have_xb) {
+                char * xptr = (char *) (*xb)->vir + (size_t) r * K * sizeof(ggml_bf16_t);
+                cin[ck->input("x")] = axera_io(xb->get(), xptr, (size_t) K * sizeof(ggml_bf16_t));
+            } else {
+                ggml_fp32_to_bf16_row(h.data() + (size_t) r * K, (ggml_bf16_t *) cx->vir, K);
+                cx->flush(cx->vir, (size_t) K * sizeof(ggml_bf16_t));
+                cin[ck->input("x")] = axera_io(cx, (size_t) K * sizeof(ggml_bf16_t));
+            }
+            float * o = (float *) ((char *) logits->data + (size_t) r * logits->nb[1]);
+            if (cVP > N) {
+                cout[ck->output("out")] = axera_io(cpad, (size_t) cVP * sizeof(float));
+                ck->run(cin, cout, "output head (combined suppress fallback)");
+                cpad->invalidate(cpad->vir, (size_t) cVP * sizeof(float));
+                memcpy(o, cpad->vir, (size_t) N * sizeof(float));
+            } else {
+                dctx->flush(o, (size_t) N * sizeof(float));
+                cout[ck->output("out")] = axera_io(dctx, o, (size_t) N * sizeof(float));
+                ck->run(cin, cout, "output head (combined suppress fallback)");
+                dctx->invalidate(o, (size_t) N * sizeof(float));
+            }
+        }
+        dctx->clean_p     = (float *) logits->data;
+        dctx->clean_n     = (size_t) T * N * sizeof(float);
+        dctx->clean_epoch = axera_graph_epoch;
+        after(g, names);
+        return;
+    }
     const int full_rows = h4.has_out ? ((T / R) * R) : 0;
     const int tail_rows = T - full_rows;
     // Skipping full-row invalidate/copy is safe only after argmax_publish() succeeds, when llama_context

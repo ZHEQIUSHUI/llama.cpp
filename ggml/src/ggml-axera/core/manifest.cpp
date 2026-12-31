@@ -669,11 +669,16 @@ static bool is_lazy_role(const std::string & model_name, const std::string & rol
                role.rfind("mtp.", 0) == 0 || role.rfind("dflash.", 0) == 0;
     }
     if (model_name == "qwen38_27b") {
-        // multi-concurrency & DFlash2 kernels load only on demand (the -np 1 / MTP=1 path never runs them)
-        return role == "decode.batch" || role == "mixed.step" || role == "mixed.step.t128" ||
-               role == "mixed.step.t128.dflash" || role == "lm_head.verify8" ||
-               role == "lm_head.verify16" || role == "lm_head.verify32" ||
+        // multi-concurrency & DFlash2 kernels load only on demand (-np 1..4 never loads s8/s16; -np 1..8 never loads s16/m128)
+        return role == "decode.batch" || role == "decode.batch16" ||
+               role == "mixed.step" || role == "mixed.step.t128" || role == "mixed.step.s16" ||
+               role == "mixed.step.t128.dflash" || role == "mixed.step.t128.dflash.s16" ||
+               role == "lm_head.verify8" || role == "lm_head.verify16" ||
+               role == "lm_head.verify32" || role == "lm_head.verify64" || role == "lm_head.verify128" ||
+               role == "lm_head.verify8.argmax" || role == "lm_head.verify16.argmax" ||
+               role == "lm_head.verify32.argmax" || role == "lm_head.verify64.argmax" || role == "lm_head.verify128.argmax" ||
                role == "gdn.apply" ||
+               role == "decode.verify.batch8x4" ||
                role.rfind("decode.verify.dflash", 0) == 0 ||
                role.rfind("dflash.", 0) == 0;
     }

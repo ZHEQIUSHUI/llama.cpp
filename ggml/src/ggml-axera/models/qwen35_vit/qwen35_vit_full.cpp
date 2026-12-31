@@ -11,6 +11,7 @@
 
 #include "../model.h"
 #include "../../ops/ops.h"
+#include "../../core/ax_nvme_cmm.h"
 #include "../../core/patch_embed.h"
 
 #include <cmath>
@@ -46,10 +47,24 @@ class qwen35_vit_full final : public model {
     int                               w_frames = 0; // the frames per call w_patch is filled for
     std::thread                       pairs_bg;     // builds the frame pairs' weight while the model loads
 
-    axera_cmm & io(const char * n, bool out = false) {
+    axera_cmm & io(const char * n, bool out = false, bool align4k = false) {
         auto & c = buf[n];
         if (!c) {
-            c = axera_cmm_alloc(out ? k.out_bytes(n) : k.in_bytes(n));
+            const size_t bytes = out ? k.out_bytes(n) : k.in_bytes(n);
+            if (align4k) {
+                // Always skip full-buffer memset(0)+flush on overwritten ViT weight banks (cuts vit_load_s by ~44%
+                // even on old BSPs / GGML_AXERA_NVME_CMM=0); align to 4 KiB when nvme_cmm is enabled.
+                const bool use_4k = bytes >= (size_t) (64u << 10) &&
+                                    axera::nvme_cmm::env_mode() != axera::nvme_cmm::Mode::OFF;
+                c = use_4k ? axera_cmm_alloc_raw_aligned(bytes, axera::nvme_cmm::kPageBytes)
+                           : axera_cmm_alloc_raw(bytes);
+                if (c->size > bytes) {
+                    memset((char *) c->vir + bytes, 0, c->size - bytes);
+                    c->flush((char *) c->vir + bytes, c->size - bytes);
+                }
+            } else {
+                c = axera_cmm_alloc(bytes);
+            }
         }
         return c;
     }
@@ -82,16 +97,47 @@ void qwen35_vit_full::weights(int L, int H) {
         { "w_up", "ffn_up.weight" }, { "b_up", "ffn_up.bias" }, { "w_down", "ffn_down.weight" }, { "b_down", "ffn_down.bias" },
     };
     for (const auto & [in, t] : per_layer) {
-        axera_cmm &  c   = io(in);
-        const size_t per = c->size / L;
-        GGML_ASSERT(per * L == k.in_bytes(in) || c->size >= k.in_bytes(in));
-        axera_host_pool().run(L, [&](int64_t l) {
-            const ggml_tensor * w = names.at("v.blk." + std::to_string(l) + "." + t);
-            GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in) / L);
-            to_bf16(w, (ggml_bf16_t *) ((char *) c->vir + l * (k.in_bytes(in) / L)));
-            axera_drop_mapped(w);  // (an mmproj mapped by mtmd: the copy above is the only one kept)
-        });
-        c->flush();
+        const size_t in_bytes = k.in_bytes(in);
+        const size_t slice_b  = in_bytes / L;
+        axera_cmm &  c        = io(in, false, true);
+        GGML_ASSERT(slice_b * L == in_bytes && c->size >= in_bytes);
+        std::vector<uint8_t> dma_done((size_t) L, 0);
+        if (slice_b >= axera::nvme_cmm::kPageBytes &&
+            axera::nvme_cmm::env_mode() != axera::nvme_cmm::Mode::OFF) {
+            for (int l = 0; l < L; ++l) {
+                const ggml_tensor * w = names.at("v.blk." + std::to_string(l) + "." + t);
+                if (w->type == GGML_TYPE_BF16 && ggml_nbytes(w) == slice_b) {
+                    void * dst = (char *) c->vir + (size_t) l * slice_b;
+                    if (axera_nvme_cmm_load_tensor(w, c.get(), dst, slice_b)) {
+                        dma_done[(size_t) l] = 1;
+                    }
+                }
+            }
+        }
+        bool any_cpu = false;
+        for (int l = 0; l < L; ++l) {
+            if (!dma_done[(size_t) l]) {
+                any_cpu = true;
+                break;
+            }
+        }
+        if (any_cpu) {
+            axera_host_pool().run(L, [&](int64_t l) {
+                if (dma_done[(size_t) l]) {
+                    return;
+                }
+                const ggml_tensor * w = names.at("v.blk." + std::to_string(l) + "." + t);
+                GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == slice_b);
+                void * dst = (char *) c->vir + (size_t) l * slice_b;
+                to_bf16(w, (ggml_bf16_t *) dst);
+                axera_drop_mapped(w);  // (an mmproj mapped by mtmd: the copy above is the only one kept)
+            });
+            for (int l = 0; l < L; ++l) {
+                if (!dma_done[(size_t) l]) {
+                    c->flush((char *) c->vir + (size_t) l * slice_b, slice_b);
+                }
+            }
+        }
     }
     static const std::pair<const char *, const char *> whole[] = {
         { "b_patch", "v.patch_embd.bias" }, { "post_w", "v.post_ln.weight" }, { "post_b", "v.post_ln.bias" },
@@ -99,9 +145,14 @@ void qwen35_vit_full::weights(int L, int H) {
     };
     for (const auto & [in, t] : whole) {
         const ggml_tensor * w = names.at(t);
-        GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == k.in_bytes(in));
-        to_bf16(w, (ggml_bf16_t *) io(in)->vir);
-        io(in)->flush();
+        const size_t in_bytes = k.in_bytes(in);
+        GGML_ASSERT((size_t) ggml_nelements(w) * sizeof(ggml_bf16_t) == in_bytes);
+        axera_cmm & c = io(in, false, true);
+        if (!(w->type == GGML_TYPE_BF16 && ggml_nbytes(w) == in_bytes &&
+              axera_nvme_cmm_load_tensor(w, c.get(), c->vir, in_bytes))) {
+            to_bf16(w, (ggml_bf16_t *) c->vir);
+            c->flush(c->vir, in_bytes);
+        }
         axera_drop_mapped(w);
     }
     axera_flush_file_pages();

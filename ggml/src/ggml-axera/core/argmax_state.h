@@ -44,5 +44,9 @@ void argmax_set_batch_greedy_mask(uint64_t mask, int n_rows);
 bool argmax_row_is_greedy(int row, int total_rows);
 void argmax_set_ubatch_mode(bool publish_ok, bool direct_alias_ok);
 bool argmax_direct_alias_ok();
+// Per-batch -INFINITY suppress token IDs (e.g. ignore_eos EOG bias). n < 0 clears the per-batch override.
+void argmax_set_batch_suppress(const int32_t * ids, int32_t n);
+bool argmax_has_suppress();
+bool argmax_can_publish(const int32_t * ids, int32_t rows);
 
 }  // namespace axera

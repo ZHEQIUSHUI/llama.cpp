@@ -27,6 +27,12 @@ struct bridge_state {
     bool target_registered = false;
     bool target_8x4        = false;
     bool draft_8x4         = false;
+    int  target_8x8_mode   = 0;
+    bool draft_8x8         = false;
+    bool target_16x4       = false;
+    bool draft_16x4        = false;
+    int  target_16x8_mode  = 0;
+    bool draft_16x8        = false;
     bool has_fc_banks      = false;
     dflash_fc_banks_cmm fc_banks{};
 
@@ -102,6 +108,9 @@ void dflash_bridge_unregister_draft() {
     s.draft_registered = false;
     s.draft_fc_ready   = false;
     s.draft_8x4        = false;
+    s.draft_8x8        = false;
+    s.draft_16x4       = false;
+    s.draft_16x8       = false;
     s.has_fc_banks     = false;
     s.fc_banks         = {};
     s.commit_cb        = nullptr;
@@ -169,12 +178,69 @@ bool dflash_bridge_has_8x4() {
     return s.target_8x4 && s.draft_8x4;
 }
 
+void dflash_bridge_set_target_8x8_mode(int mode) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.target_8x8_mode = mode;
+}
+
+void dflash_bridge_set_draft_8x8(bool ready) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.draft_8x8 = ready;
+}
+
+int dflash_bridge_has_8x8() {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return (s.target_8x8_mode > 0 && s.draft_8x8) ? s.target_8x8_mode : 0;
+}
+
+void dflash_bridge_set_target_16x4(bool ready) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.target_16x4 = ready;
+}
+
+void dflash_bridge_set_draft_16x4(bool ready) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.draft_16x4 = ready;
+}
+
+bool dflash_bridge_has_16x4() {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.target_16x4 && s.draft_16x4;
+}
+
+void dflash_bridge_set_target_16x8_mode(int mode) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.target_16x8_mode = mode;
+}
+
+void dflash_bridge_set_draft_16x8(bool ready) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.draft_16x8 = ready;
+}
+
+int dflash_bridge_has_16x8() {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return (s.target_16x8_mode > 0 && s.draft_16x8) ? s.target_16x8_mode : 0;
+}
+
 void dflash_bridge_register_target(bool on) {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
     s.target_registered = on;
     if (!on) {
-        s.target_8x4 = false;
+        s.target_8x4       = false;
+        s.target_8x8_mode  = 0;
+        s.target_16x4      = false;
+        s.target_16x8_mode = 0;
         s.slots.clear();
     }
 }
@@ -496,6 +562,12 @@ void dflash_bridge_reset_for_test() {
     s.target_registered = false;
     s.target_8x4        = false;
     s.draft_8x4         = false;
+    s.target_8x8_mode   = 0;
+    s.draft_8x8         = false;
+    s.target_16x4       = false;
+    s.draft_16x4        = false;
+    s.target_16x8_mode  = 0;
+    s.draft_16x8        = false;
     s.has_fc_banks      = false;
     s.fc_banks          = {};
     s.commit_cb         = nullptr;

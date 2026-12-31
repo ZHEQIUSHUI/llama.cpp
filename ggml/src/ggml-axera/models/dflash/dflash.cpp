@@ -94,7 +94,7 @@ struct dflash_model final : model {
         std::vector<int32_t> cached_noise_ids;
         const void *         cached_tok_embd = nullptr;
     };
-    multi_draft_call draft4, draft8, draft8x4;
+    multi_draft_call draft4, draft8, draft8x4, draft16x4, draft16x8;
 
     // Runtime IO buffers for dflash.ctx_prefill (shares KV_POOL + hidden_norm_w + K/V banks).
     axera_cmm PRE_CTX_RAW, PRE_CTX_VALID, PRE_CTX_POS, PRE_CTX_LOC;
@@ -930,7 +930,14 @@ struct dflash_model final : model {
             bind_multi("dflash.draft8", 8, draft8);
             bind_multi("dflash.draft8x4", 8, draft8x4);
         }
+        if (max_s >= 9) {
+            bind_multi("dflash.draft16x4", 16, draft16x4);
+            bind_multi("dflash.draft16x8", 16, draft16x8);
+        }
         dflash_bridge_set_draft_8x4(draft8x4.call.k != nullptr && draft8x4.B_slot == 4);
+        dflash_bridge_set_draft_8x8(draft8.call.k != nullptr && draft8.B_slot == 8);
+        dflash_bridge_set_draft_16x4(draft16x4.call.k != nullptr && draft16x4.B_slot == 4);
+        dflash_bridge_set_draft_16x8(draft16x8.call.k != nullptr && draft16x8.B_slot == 8);
         axera_bank_sum("dflash", banks);
 #ifdef __GLIBC__
         malloc_trim(0);
@@ -1730,9 +1737,11 @@ struct dflash_model final : model {
                               const int32_t * anchor_pos, int32_t block_tokens, int32_t mask_token_id,
                               float * out_lattice, int32_t out_stride) {
         constexpr int TOP_K = 16;
-        const bool want_8x4 = (block_tokens == 4 && draft8x4.call.k != nullptr && draft8x4.B_slot == 4);
+        const bool want_16x4 = (block_tokens == 4 && draft16x4.call.k != nullptr && draft16x4.B_slot == 4);
+        const bool want_8x4  = (block_tokens == 4 && draft8x4.call.k != nullptr && draft8x4.B_slot == 4);
+        const bool want_b4   = want_16x4 || want_8x4;
         if (!draft_bound || !cached_tok_embd_t || !sel_prev_t || !sel_next_t || sel_rank <= 0 ||
-            !has_draft_topk || TOPK_K != TOP_K || !rope_ready || (!want_8x4 && block_tokens != B) ||
+            !has_draft_topk || TOPK_K != TOP_K || !rope_ready || (!want_b4 && block_tokens != B) ||
             out_stride < TOP_K + TOP_K * TOP_K) {
             return false;
         }
@@ -1965,6 +1974,7 @@ struct dflash_model final : model {
             md.CTX_VALID->flush();
             md.CTX_LOC->flush();
             md.INDPTR->flush();
+            GGML_ASSERT(page_cursor <= (int) (md.INDICES->size / sizeof(int32_t)));
             if (page_cursor > 0) {
                 md.INDICES->flush(md.INDICES->vir, std::min<size_t>(md.INDICES->size, std::max<size_t>(64, (size_t) page_cursor * sizeof(int32_t))));
             }
@@ -1972,15 +1982,19 @@ struct dflash_model final : model {
             md.COS_NOISE->flush(md.COS_NOISE->vir, (size_t) (n_active * B_s) * half * sizeof(float));
             md.SIN_NOISE->flush(md.SIN_NOISE->vir, (size_t) (n_active * B_s) * half * sizeof(float));
             {
-                const char * tag = (S == 8 && B_s == 4) ? "dflash: npu draft 8x4"
-                                 : (S == 8)             ? "dflash: npu draft 8x8"
-                                                        : "dflash: npu draft 4x8";
+                const char * tag = (S == 16 && B_s == 4) ? "dflash: npu draft 16x4"
+                                 : (S == 16)             ? "dflash: npu draft 16x8"
+                                 : (S == 8 && B_s == 4)  ? "dflash: npu draft 8x4"
+                                 : (S == 8)              ? "dflash: npu draft 8x8"
+                                                         : "dflash: npu draft 4x8";
                 axera_timer tn(tag);
                 md.call.k->run(md.call.in, md.call.out, tag);
             }
-            const char * sel_tag = (S == 8 && B_s == 4) ? "dflash2: fast selector 8x4 (cpu)"
-                                 : (S == 8)             ? "dflash2: fast selector 8x8 (cpu)"
-                                                        : "dflash2: fast selector 4x8 (cpu)";
+            const char * sel_tag = (S == 16 && B_s == 4) ? "dflash2: fast selector 16x4 (cpu)"
+                                 : (S == 16)             ? "dflash2: fast selector 16x8 (cpu)"
+                                 : (S == 8 && B_s == 4)  ? "dflash2: fast selector 8x4 (cpu)"
+                                 : (S == 8)              ? "dflash2: fast selector 8x8 (cpu)"
+                                                         : "dflash2: fast selector 4x8 (cpu)";
             axera_timer tsel(sel_tag);
             if (md.is_opt) {
                 const int active_draft_rows = n_active * (B_s - 1);
@@ -2002,9 +2016,19 @@ struct dflash_model final : model {
         int si = 0;
         while (si < n_slots) {
             const int rem = n_slots - si;
-            if (want_8x4) {
-                const int take = std::min(rem, 8);
-                run_multi_direct(draft8x4, si, take);
+            if (want_b4) {
+                if (want_16x4 && (rem >= 9 || !want_8x4)) {
+                    const int take = std::min(rem, 16);
+                    run_multi_direct(draft16x4, si, take);
+                    si += take;
+                } else {
+                    const int take = std::min(rem, 8);
+                    run_multi_direct(draft8x4, si, take);
+                    si += take;
+                }
+            } else if (draft16x8.S == 16 && (rem >= 9 || (rem >= 5 && draft8.S != 8))) {
+                const int take = std::min(rem, 16);
+                run_multi_direct(draft16x8, si, take);
                 si += take;
             } else if (draft8.S == 8 && rem >= 5) {
                 const int take = std::min(rem, 8);

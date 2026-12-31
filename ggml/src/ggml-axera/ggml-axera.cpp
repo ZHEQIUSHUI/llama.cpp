@@ -616,8 +616,10 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
         return 8u;
     }
     const axera::manifest * m = axera::kernels();
-    if (m && m->has("decode.batch")) {
-        const auto & ins = m->kernels.at("decode.batch").in;
+    const char * batch_role = (m && m->has("decode.batch16")) ? "decode.batch16" :
+                              (m && m->has("decode.batch"))   ? "decode.batch"   : nullptr;
+    if (batch_role) {
+        const auto & ins = m->kernels.at(batch_role).in;
         // Qwen3.8-27B's slot-major state pool is [slots x 48 GDN layers] (Qwen3.6's is [slots x 30]): take the
         // model's own GDN layer count from its prefill kernel
         uint32_t gdn_layers = 30;
@@ -648,7 +650,7 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
 
 static bool ggml_backend_axera_supports_ragged_hybrid() {
     const axera::manifest * m = axera::kernels();
-    return m && (m->has("mixed.step") || m->has("mixed.step.t128"));
+    return m && (m->has("mixed.step") || m->has("mixed.step.t128") || m->has("mixed.step.s16"));
 }
 
 static int argmax_configure_c(int enabled, const int32_t * ids, int32_t n) {
@@ -704,6 +706,10 @@ static void argmax_set_ubatch_mode_c(int publish_ok, int direct_alias_ok) {
     axera::argmax_set_ubatch_mode(publish_ok != 0, direct_alias_ok != 0);
 }
 
+static void argmax_set_batch_suppress_c(const int32_t * ids, int32_t n) {
+    axera::argmax_set_batch_suppress(ids, n);
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -718,6 +724,7 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .set_batch_all_greedy = */ argmax_set_batch_all_greedy_c,
     /* .set_batch_greedy_mask = */ argmax_set_batch_greedy_mask_c,
     /* .set_ubatch_mode = */ argmax_set_ubatch_mode_c,
+    /* .set_batch_suppress = */ argmax_set_batch_suppress_c,
 };
 
 static int dflash_active_c() {
@@ -779,6 +786,18 @@ static int dflash_has_8x4_c(void) {
     return axera::dflash_bridge_has_8x4() ? 1 : 0;
 }
 
+static int dflash_has_8x8_c(void) {
+    return axera::dflash_bridge_has_8x8();
+}
+
+static int dflash_has_16x4_c(void) {
+    return axera::dflash_bridge_has_16x4() ? 1 : 0;
+}
+
+static int dflash_has_16x8_c(void) {
+    return axera::dflash_bridge_has_16x8();
+}
+
 static const ggml_axera_dflash g_axera_dflash = {
     /* .active                = */ dflash_active_c,
     /* .configure             = */ dflash_configure_c,
@@ -793,6 +812,9 @@ static const ggml_axera_dflash g_axera_dflash = {
     /* .clear_slot_rem_after  = */ dflash_clear_slot_rem_after_c,
     /* .draft_dflash2         = */ dflash_draft_dflash2_c,
     /* .has_8x4               = */ dflash_has_8x4_c,
+    /* .has_8x8               = */ dflash_has_8x8_c,
+    /* .has_16x4              = */ dflash_has_16x4_c,
+    /* .has_16x8              = */ dflash_has_16x8_c,
 };
 
 uint32_t axera_n_seq_max() {
@@ -1041,6 +1063,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_axera_argmax") == 0) {
         return (void *) &g_axera_argmax;
+    }
+    if (strcmp(name, "ggml_backend_set_argmax_batch_suppress") == 0) {
+        return (void *) argmax_set_batch_suppress_c;
     }
     if (strcmp(name, "ggml_backend_axera_dflash") == 0) {
         return (void *) &g_axera_dflash;

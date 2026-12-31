@@ -62,6 +62,16 @@ void axera_drop_file_range(const struct ggml_tensor * t, size_t off, size_t byte
 void axera_flush_file_pages();
 // read a mapped tensor's file range into the page cache on the host pool, ahead of a conversion that reads it whole
 void axera_page_in(const struct ggml_tensor * t);
+// resolve a _Mapped GGUF tensor to its backing file path, byte offset, and byte length
+bool axera_tensor_file_loc(const struct ggml_tensor * t, std::string & path, uint64_t & file_off, size_t & nbytes);
+// direct-to-CMM /dev/nvme_cmm P2P DMA loader for verbatim weight transfers (GGML_AXERA_NVME_CMM=auto|1|0).
+// Returns false cleanly (zero /dev/nvme_cmm syscalls when =0, graceful fallback on older BSPs or unaligned offsets).
+bool axera_nvme_cmm_load_file_range(const std::string & path, uint64_t file_off,
+                                    struct ggml_backend_axera_buffer_context * dst_cmm, void * dst_vir, size_t bytes);
+bool axera_nvme_cmm_load_tensor(const struct ggml_tensor * t,
+                                struct ggml_backend_axera_buffer_context * dst_cmm, void * dst_vir, size_t bytes);
+// release cached /dev/nvme_cmm file readers and log DMA summary after model init
+void axera_nvme_cmm_release_readers();
 // drop every tensor read by a bank block when the block ends, including through an early continue
 struct axera_mapped_drop_guard {
     std::vector<const struct ggml_tensor *> & read;
@@ -159,6 +169,9 @@ using axera_cmm = std::unique_ptr<ggml_backend_axera_buffer_context>;
 axera_cmm axera_cmm_alloc(size_t size);     // cached, zeroed
 axera_cmm axera_cmm_alloc_bank(size_t size);  // zeroed on the host pool, not flushed (the caller fills and flushes)
 axera_cmm axera_cmm_alloc_raw(size_t size); // cached, no zero / cache flush (the caller zeroes it)
+axera_cmm axera_cmm_try_alloc_raw(size_t size); // same as alloc_raw, returns nullptr on CMM OOM/fragmentation
+axera_cmm axera_cmm_try_alloc_raw_aligned(size_t size, size_t align); // cached, raw, explicit physical alignment (e.g. 4096 for /dev/nvme_cmm)
+axera_cmm axera_cmm_alloc_raw_aligned(size_t size, size_t align);     // aborts on OOM
 axera_cmm axera_cmm_alloc_nc(size_t size);  // non-cacheable (host writes only)
 // bytes off .. off + size of b as a buffer of its own (b outlives it)
 axera_cmm axera_cmm_view(const ggml_backend_axera_buffer_context * b, size_t off, size_t size);
