@@ -129,7 +129,7 @@ bool resolve_neulink_resource_val(const std::string &         res_name,
         res_name == "partial_attn" || res_name == "attn_partial") {
         return check_buf_pa(addrs.buf_pa_div32[peer]);
     }
-    if (res_name == "partial_moe" || res_name == "moe_partial") {
+    if (res_name == "partial_moe" || res_name == "moe_partial" || res_name == "moe_partial_ddr") {
         const neulink_patch_addrs & m_addrs = addrs_moe ? *addrs_moe : addrs;
         return check_buf_pa(m_addrs.buf_pa_div32[peer]);
     }
@@ -1433,7 +1433,7 @@ bool mc_device_runtime::is_shmem_ptr(const void * ptr) const {
         return p >= b && p < b + len_bytes;
     };
     return in_range(sym_attn_partial_,  sym_partial_bytes_) ||
-           in_range(sym_moe_partial_,   sym_partial_bytes_) ||
+           in_range(sym_moe_partial_,   kShmemMoePartialBytes) ||
            in_range(sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) ||
            in_range(sym_mega_moe_pkt_,  kShmemMegaMoePktBytes) ||
            in_range(sym_mega_sync_buf_, kShmemMegaSyncBufBytes);
@@ -1669,7 +1669,7 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
             return true;
         };
         if (!alloc_sim_sym(sym_attn_partial_,  kShmemPartialBytes) ||
-            !alloc_sim_sym(sym_moe_partial_,   kShmemPartialBytes) ||
+            !alloc_sim_sym(sym_moe_partial_,   kShmemMoePartialBytes) ||
             !alloc_sim_sym(sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) ||
             !alloc_sim_sym(sym_mega_moe_pkt_,  kShmemMegaMoePktBytes) ||
             !alloc_sim_sym(sym_mega_sync_buf_, kShmemMegaSyncBufBytes)) {
@@ -1766,8 +1766,8 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
         std::fprintf(stderr, "axera axcl: ERROR: axShmemSetAttrUniqueIdArgs failed rank=%d\n", global_rank);
         return false;
     }
-    // 96 MiB symmetric heap covers 2x24 MiB legacy partials + 4 MiB attn_pkt + 22 MiB moe_pkt + 4 KiB sync_buf (~74 MiB).
-    attr.symmetric_heap_size = 96ULL * 1024ULL * 1024ULL;
+    // 144 MiB symmetric heap covers 24 MiB attn_partial + 44 MiB moe_partial (T=4096) + 4 MiB attn_pkt + 44 MiB moe_pkt + 4 KiB sync_buf (~116 MiB).
+    attr.symmetric_heap_size = 144ULL * 1024ULL * 1024ULL;
     attr.symmetric_sig_count = 64u;
     const int32_t rc_init = api_->shmem_init_with_attr(&attr);
     if (rc_init != kAxclSucc) {
@@ -1779,12 +1779,12 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
     if (barrier) barrier();
 
     if (api_->shmem_malloc(&sym_attn_partial_,  kShmemPartialBytes)     != kAxclSucc || !sym_attn_partial_ ||
-        api_->shmem_malloc(&sym_moe_partial_,   kShmemPartialBytes)     != kAxclSucc || !sym_moe_partial_ ||
+        api_->shmem_malloc(&sym_moe_partial_,   kShmemMoePartialBytes)  != kAxclSucc || !sym_moe_partial_ ||
         api_->shmem_malloc(&sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) != kAxclSucc || !sym_mega_attn_pkt_ ||
         api_->shmem_malloc(&sym_mega_moe_pkt_,  kShmemMegaMoePktBytes)  != kAxclSucc || !sym_mega_moe_pkt_ ||
         api_->shmem_malloc(&sym_mega_sync_buf_, kShmemMegaSyncBufBytes) != kAxclSucc || !sym_mega_sync_buf_ ||
         api_->shmem_signal_alloc(&shmem_sig_, kShmemTotalSignals) != kAxclSucc || !shmem_sig_) {
-        std::fprintf(stderr, "axera axcl: ERROR: axShmemMalloc(74MB)/axShmemSignalAlloc(%u) failed rank=%d\n",
+        std::fprintf(stderr, "axera axcl: ERROR: axShmemMalloc(116MB)/axShmemSignalAlloc(%u) failed rank=%d\n",
                      kShmemTotalSignals, global_rank);
         teardown_shmem();
         return false;

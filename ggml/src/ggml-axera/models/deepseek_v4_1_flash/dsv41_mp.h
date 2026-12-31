@@ -10,7 +10,7 @@
 namespace axera {
 
 constexpr int DSV41_MP_MAX_RANKS     = 4;
-constexpr int DSV41_MP_MAX_EMB_ROWS  = 2048;
+constexpr int DSV41_MP_MAX_EMB_ROWS  = 4096;
 constexpr int DSV41_MP_MAX_SEED_ROWS = 64;
 constexpr int DSV41_MP_MAX_TOP1_ROWS = 256;
 
@@ -54,6 +54,8 @@ struct dsv41_mp_caps {
     int32_t sb_carry_slots                              = 8;   // compiled 12-SB carry_pool slot count
     uint8_t mega_prefill_20l_ready                      = 0;
     uint8_t mega_prefill_40l_ready                      = 0;
+    uint8_t mega_prefill_4096_20l_ready                 = 0;
+    uint8_t mega_prefill_4096_40l_ready                 = 0;
     int32_t mega_prefill_max_pos_ced                    = 0;
     int32_t mega_prefill_max_pos_40l                    = 0;
 };

@@ -75,10 +75,12 @@ void refresh_caps_from_engine(const dsv41_rank_engine & eng, dsv41_mp_caps & c) 
         }
     }
     c.sb_carry_slots           = eng.compiled_sb_carry_slots(0);
-    c.mega_prefill_20l_ready   = eng.mega_prefill_ready(/*ced_only=*/true) ? 1u : 0u;
-    c.mega_prefill_40l_ready   = eng.mega_prefill_ready(/*ced_only=*/false) ? 1u : 0u;
-    c.mega_prefill_max_pos_ced = eng.mega_prefill_max_pos(/*ced_only=*/true);
-    c.mega_prefill_max_pos_40l = eng.mega_prefill_max_pos(/*ced_only=*/false);
+    c.mega_prefill_20l_ready      = eng.mega_prefill_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_40l_ready      = eng.mega_prefill_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_4096_20l_ready = eng.mega_prefill_4096_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_4096_40l_ready = eng.mega_prefill_4096_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_max_pos_ced    = eng.mega_prefill_max_pos(/*ced_only=*/true);
+    c.mega_prefill_max_pos_40l    = eng.mega_prefill_max_pos(/*ced_only=*/false);
 }
 
 void collect_mp_top1_and_topk(const dsv41_mp_shm *            shm,
@@ -407,12 +409,13 @@ bool dsv41_mp_coordinator::run_macro_prefill_2048_all_ranks_slot(int slot_id, in
                                                                  int context_len, bool in_graph_comm,
                                                                  bool ced_enc_only, int sp4_flags) {
     if (!shm_ || !emb_2048_bf16) return false;
-    const int raw_nv  = (sp4_flags >> 8) & 0xFFF;
-    const int n_valid = (raw_nv > 0) ? std::min(2048, raw_nv) : 2048;
+    const int chunk_rows = ((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0) ? 4096 : 2048;
+    const int raw_nv     = (sp4_flags >> 8) & 0xFFF;
+    const int n_valid    = (raw_nv > 0) ? std::min(chunk_rows, raw_nv) : chunk_rows;
     std::memcpy(shm_->emb_bf16, emb_2048_bf16, (size_t) n_valid * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
-    if (n_valid < 2048) {
+    if (n_valid < chunk_rows) {
         std::memset(shm_->emb_bf16 + (size_t) n_valid * (size_t) DSV41_HIDDEN, 0,
-                    (size_t) (2048 - n_valid) * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+                    (size_t) (chunk_rows - n_valid) * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
     }
     shm_->arg_i0 = slot_id; shm_->arg_i1 = start_pos; shm_->arg_i2 = context_len; shm_->arg_i3 = sp4_flags;
     shm_->arg_b0 = in_graph_comm ? 1u : 0u; shm_->arg_b1 = ced_enc_only ? 1u : 0u;

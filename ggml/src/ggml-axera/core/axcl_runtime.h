@@ -218,7 +218,8 @@ class mc_device_runtime {
     // 4-process AXSHMEM symmetric heap + NeuLink signal domain (strictly mutually exclusive with libaxccl.so).
     // Dynamically dlopens libaxshmem.so (0 link-time dependency). Also attaches POSIX SHM AllReduce fallback
     // for unfused / odd-parity ops without ever loading libaxccl.so.
-    static constexpr size_t kShmemPartialBytes = 24u * 1024u * 1024u;
+    static constexpr size_t kShmemPartialBytes    = 24u * 1024u * 1024u;
+    static constexpr size_t kShmemMoePartialBytes = 44u * 1024u * 1024u;
     static bool probe_shmem_1hop_peers(int32_t                       dev_id,
                                        int                           world,
                                        uint8_t                       uid_buf[128],
@@ -231,7 +232,7 @@ class mc_device_runtime {
                                 const std::string &           shm_ar_name,
                                 const std::function<void()> & barrier);
     static constexpr size_t   kShmemMegaAttnPktBytes = 4ULL * 1024ULL * 1024ULL;
-    static constexpr size_t   kShmemMegaMoePktBytes  = 22ULL * 1024ULL * 1024ULL;
+    static constexpr size_t   kShmemMegaMoePktBytes  = 44ULL * 1024ULL * 1024ULL;
     static constexpr size_t   kShmemMegaSyncBufBytes = 4ULL * 1024ULL;
     static constexpr uint32_t kShmemTotalSignals     = 24u;
     static constexpr uint32_t kShmemMegaSigBase      = 8u;
@@ -241,6 +242,7 @@ class mc_device_runtime {
     void * shmem_attn_partial() const { return sym_attn_partial_; }
     void * shmem_moe_partial() const { return sym_moe_partial_; }
     size_t shmem_partial_bytes() const { return sym_partial_bytes_; }
+    size_t shmem_moe_partial_bytes() const { return sym_moe_partial_ ? kShmemMoePartialBytes : 0; }
     void * shmem_mega_attn_pkt() const { return sym_mega_attn_pkt_; }
     void * shmem_mega_moe_pkt() const { return sym_mega_moe_pkt_; }
     void * shmem_mega_sync_buf() const { return sym_mega_sync_buf_; }

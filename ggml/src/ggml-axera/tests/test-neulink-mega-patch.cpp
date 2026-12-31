@@ -263,6 +263,12 @@ void test_mega_verify_and_prefill_manifest_parsing_and_merge() {
           "neulink_fused": true,
           "patch_table": "prefill/moe_2048_r0.patch_table.txt",
           "patch_sites": 44
+        },
+        "k=moe_mega_prefill_v2_r0|T=4096": {
+          "filename": "prefill/moe_v2_t4096_r0.axmodel",
+          "neulink_fused": true,
+          "patch_table": "prefill/moe_v2_t4096_r0.axmodel.patch_table.txt",
+          "patch_sites": 80
         }
       }
     })";
@@ -297,6 +303,8 @@ void test_mega_verify_and_prefill_manifest_parsing_and_merge() {
     CHECK(base_m.mega_rank_neulink_meta[0].at("mega_prefill_attn_publish_kv").patch_sites == 48);
     CHECK(base_m.mega_rank_roles[0].at("mega_prefill_moe") == "prefill/moe_2048_r0.axmodel");
     CHECK(base_m.mega_rank_neulink_meta[0].at("mega_prefill_moe").patch_sites == 44);
+    CHECK(base_m.mega_rank_roles[0].at("mega_prefill_moe_4096") == "prefill/moe_v2_t4096_r0.axmodel");
+    CHECK(base_m.mega_rank_neulink_meta[0].at("mega_prefill_moe_4096").patch_sites == 80);
     std::printf("[PASS] test_mega_verify_and_prefill_manifest_parsing_and_merge\n");
 }
 

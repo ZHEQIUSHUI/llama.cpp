@@ -484,7 +484,8 @@ int main() {
         cfg.mega_rank_roles.resize(1);
         cfg.mega_rank_neulink_meta.resize(1);
         const char * kRoles[] = {
-            "mega_prefill_moe", "mega_prefill_attn_swa", "mega_prefill_attn_swa_l0",
+            "mega_prefill_moe", "mega_prefill_moe_4096",
+            "mega_prefill_attn_swa", "mega_prefill_attn_swa_l0",
             "mega_prefill_attn_full", "mega_prefill_attn_reuse_r2",
             "mega_prefill_attn_publish", "mega_prefill_attn_publish_kv",
             "mega_prefill_attn_reindex", "mega_prefill_attn_reuse_r1",
@@ -499,6 +500,8 @@ int main() {
         assert(eng.load_all_kernels());
         assert(eng.mega_prefill_ready(/*ced_only=*/true));
         assert(eng.mega_prefill_ready(/*ced_only=*/false));
+        assert(eng.mega_prefill_4096_ready(/*ced_only=*/true));
+        assert(eng.mega_prefill_4096_ready(/*ced_only=*/false));
         assert(eng.mega_prefill_max_pos(/*ced_only=*/true) == 262144);
         assert(eng.mega_prefill_max_pos(/*ced_only=*/false) == 131072);
         assert(eng.init_persistent_kv_pool(4096, 32, 2));
@@ -506,18 +509,22 @@ int main() {
 
         std::atomic<int> launches{ 0 };
         std::atomic<int> pub_kv_launches{ 0 };
+        std::atomic<int> moe4096_launches{ 0 };
         eng.runtime().set_sim_executor([&](const mc_kernel_handle & kh, uint32_t,
                                            const std::vector<mc_io_tensor> &,
                                            const std::vector<mc_io_tensor> &) {
             launches.fetch_add(1, std::memory_order_relaxed);
             if (kh.role.find("publish_kv") != std::string::npos) pub_kv_launches.fetch_add(1, std::memory_order_relaxed);
+            if (kh.role.find("mega_prefill_moe_4096_") != std::string::npos) moe4096_launches.fetch_add(1, std::memory_order_relaxed);
             return true;
         });
 
-        std::vector<uint16_t> emb(2048u * 5120u, 0x3C00u);
+        std::vector<uint16_t> emb(4096u * 5120u, 0x3C00u);
         auto run_pf = [&](int slot, int pos, int nv, bool ced, int flags_extra) {
             launches.store(0, std::memory_order_relaxed);
-            const int flags = ((nv & 0xFFF) << 8) | flags_extra;
+            moe4096_launches.store(0, std::memory_order_relaxed);
+            const int nv_enc = (nv == 4096) ? 0 : (nv & 0xFFF);
+            const int flags  = (nv_enc << 8) | flags_extra;
             return eng.run_mega_prefill_2048_mp_worker(slot, pos, emb.data(), 262144, ced, nullptr, flags);
         };
         // (a) task 0: 2048 + 2048 + 1916 in Full-40L CED=0 (each chunk = 80 Attn + 40 MoE = 120 launches).
@@ -534,6 +541,22 @@ int main() {
         // (e) Full 256K accepted in 20L CED=1 (40 Attn + 20 MoE + 2 L20 publish_kv = 62 launches).
         pub_kv_launches.store(0, std::memory_order_relaxed);
         assert(run_pf(0, 260096, 2048, true, 1 | 2 | 4) && launches.load() == 62 && pub_kv_launches.load() == 2);
+        // (f) T=4096 DDR-Accumulate MoE v2 in 20L CED=1 (80 Attn + 20 MoE_4096 + 4 L20 publish_kv = 104) & CED tail=128.
+        pub_kv_launches.store(0, std::memory_order_relaxed);
+        assert(run_pf(0, 0, 4096, true, 1 | 2 | 4 | (128 << 20) | DSV41_SP4_FLAG_MEGA_T4096) &&
+               launches.load() == 104 && pub_kv_launches.load() == 4 && moe4096_launches.load() == 20);
+        // (g) T=4096 DDR-Accumulate MoE v2 in 40L Full-Depth (160 Attn + 40 MoE_4096 = 200) followed by T=2048 tail (120).
+        assert(run_pf(0, 0,    4096, false, 1 | 4 | DSV41_SP4_FLAG_MEGA_T4096) &&
+               launches.load() == 200 && moe4096_launches.load() == 40);
+        assert(run_pf(0, 4096, 189,  false, 2 | 4) &&
+               launches.load() == 120 && moe4096_launches.load() == 0);
+        // (h) GGML_AXERA_DSV41_MEGA_PREFILL_T4096=0 disables T=4096 cleanly while preserving T=2048.
+        setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T4096", "0", 1);
+        dsv41_rank_engine eng_no4k;
+        assert(eng_no4k.init_runtime_only(cfg) && eng_no4k.init_mp_shmem(uid, "", nullptr) && eng_no4k.load_all_kernels());
+        assert(eng_no4k.mega_prefill_ready(true) && eng_no4k.mega_prefill_ready(false));
+        assert(!eng_no4k.mega_prefill_4096_ready(true) && !eng_no4k.mega_prefill_4096_ready(false));
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T4096");
         unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL");
         std::printf("[PASS] test_mega_prefill_full40_pos_gt0_and_seq_rm\n");
     }

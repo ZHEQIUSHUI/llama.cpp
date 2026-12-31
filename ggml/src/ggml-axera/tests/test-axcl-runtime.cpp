@@ -306,8 +306,12 @@ void test_shmem_mutual_exclusion_and_host_sim_lifecycle() {
     assert(rt.shmem_attn_partial() != nullptr);
     assert(rt.shmem_moe_partial() != nullptr);
     assert(rt.shmem_partial_bytes() == mc_device_runtime::kShmemPartialBytes);
+    assert(rt.shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytes);
+    assert(rt.shmem_moe_partial_bytes() >= 4097u * 5120u * 2u);
+    assert(rt.shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytes);
+    assert(rt.shmem_mega_moe_pkt_bytes() >= 4u * 10534912u);
     assert(rt.is_shmem_ptr(rt.shmem_attn_partial()));
-    assert(rt.is_shmem_ptr(static_cast<uint8_t *>(rt.shmem_moe_partial()) + 1024));
+    assert(rt.is_shmem_ptr(static_cast<uint8_t *>(rt.shmem_moe_partial()) + 40u * 1024u * 1024u));
 
     // Strict mutual exclusion: AXCCL init paths MUST fail while AXSHMEM is active.
     assert(!rt.init_ccl_mp(0, 4, "/tmp/unused"));

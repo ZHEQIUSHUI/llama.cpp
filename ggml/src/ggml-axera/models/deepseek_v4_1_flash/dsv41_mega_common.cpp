@@ -168,8 +168,9 @@ void dsv41_mega_attach_sym_and_kv_io(const mc_kernel_handle &              kh,
     bind_sym("moe_x",        rt.shmem_mega_moe_pkt(),  rt.shmem_mega_moe_pkt_bytes());
     bind_sym("moe_i32",      rt.shmem_mega_moe_pkt(),  rt.shmem_mega_moe_pkt_bytes());
     bind_sym("sync_buf",     rt.shmem_mega_sync_buf(), rt.shmem_mega_sync_buf_bytes());
-    bind_sym("attn_partial", rt.shmem_attn_partial(),  rt.shmem_partial_bytes());
-    bind_sym("moe_partial",  rt.shmem_moe_partial(),   rt.shmem_partial_bytes());
+    bind_sym("attn_partial",    rt.shmem_attn_partial(),  rt.shmem_partial_bytes());
+    bind_sym("moe_partial",     rt.shmem_moe_partial(),   rt.shmem_moe_partial_bytes());
+    bind_sym("moe_partial_ddr", rt.shmem_moe_partial(),   rt.shmem_moe_partial_bytes());
 
     attach_kv_pool_io(kv_pool, layer, in_map, out_map);
 

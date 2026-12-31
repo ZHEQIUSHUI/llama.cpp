@@ -86,7 +86,10 @@ dsv41_weight_precision dsv41_resolve_precision_from_env();
 bool                   dsv41_mb_mega_env_enabled();
 int                    dsv41_mb_mega_req_rows_env();
 int                    dsv41_fixed_draft_k_env();
+constexpr int DSV41_SP4_FLAG_MEGA_T4096 = (1 << 29);
+
 bool                   dsv41_mega_prefill_env_enabled();
+bool                   dsv41_mega_prefill_t4096_env_enabled();
 bool                   dsv41_ced_env_enabled();
 std::string            dsv41_resolve_mega_dir(const std::string & base_dir);
 int                    dsv41_adaptive_draft_k(int  active_seqs,

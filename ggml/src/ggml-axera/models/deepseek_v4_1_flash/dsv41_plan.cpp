@@ -325,9 +325,13 @@ bool try_parse_mega_entry(const std::string &              entry_key,
         ++out.mapped_entries;
     };
 
-    // 1. Mega-Prefill MoE (T=2048)
+    // 1. Mega-Prefill MoE (T=2048) and DDR-Accumulate MoE v2 (T=4096)
     if ((stem == "mega_prefill_moe" || stem == "moe_mega_prefill") && (rows == 2048 || rows == 0)) {
         store_mega("mega_prefill_moe", /*is_prefill=*/true);
+        return true;
+    }
+    if ((stem == "mega_prefill_moe" || stem == "moe_mega_prefill" || stem == "moe_mega_prefill_v2") && rows == 4096) {
+        store_mega("mega_prefill_moe_4096", /*is_prefill=*/true);
         return true;
     }
     // 2. Mega-Prefill Attn (T=1024)
@@ -826,6 +830,12 @@ int dsv41_fixed_draft_k_env() {
 bool dsv41_mega_prefill_env_enabled() {
     const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_PREFILL");
     return e && e[0] == '1' && e[1] == '\0';
+}
+
+bool dsv41_mega_prefill_t4096_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_PREFILL_T4096");
+    if (!e || !e[0]) return true;
+    return e[0] != '0';
 }
 
 bool dsv41_ced_env_enabled() {

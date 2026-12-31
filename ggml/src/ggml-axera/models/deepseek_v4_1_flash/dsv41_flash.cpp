@@ -356,6 +356,7 @@ struct dsv41_flash_model final : model {
     // Compute helpers (flat, single-responsibility, unified C=1..8 path)
     // -------------------------------------------------------------------------
     std::vector<uint16_t> pipe_emb_buf_[2];
+    int                   pipe_emb_chunk_rows_ = 2048;
     std::atomic<int>      pipe_emb_ready_chunks_{ 0 };
     std::atomic<int>      pipe_emb_consumed_chunks_{ 0 };
     std::atomic<bool>     pipe_emb_cancel_{ false };
@@ -383,20 +384,30 @@ struct dsv41_flash_model final : model {
         pipe_emb_consumed_chunks_.store(chunk_idx + 1, std::memory_order_release);
     }
 
-    // Resolve BF16 embeddings for a macro prefill chunk with explicit bounds checking on both
-    // pipelined ring buffers and host_emb_scratch so an OOB read can never occur.
-    const uint16_t * resolve_macro_emb_ptr(bool use_pipe_chunks, int pipe_ci, int row_off, int chunk_rows) {
-        if (chunk_rows <= 0) return nullptr;
+    // Resolve BF16 embeddings for a macro prefill chunk (T=4096, T=2048, or partial tail) with explicit bounds checking.
+    const uint16_t * resolve_macro_emb_ptr(bool use_pipe_chunks, int row_off, int chunk_rows) {
+        if (chunk_rows <= 0 || row_off < 0) return nullptr;
         if (use_pipe_chunks) {
-            if (pipe_ci < 0 || pipe_ci * 2048 != row_off || chunk_rows > 2048) return nullptr;
-            const uint16_t * ptr = acquire_pipe_chunk(pipe_ci);
-            const size_t need_el = static_cast<size_t>(chunk_rows) * DSV41_HIDDEN;
-            return (ptr && pipe_emb_buf_[pipe_ci & 1].size() >= need_el) ? ptr : nullptr;
+            const int ci     = row_off / pipe_emb_chunk_rows_;
+            const int in_off = row_off % pipe_emb_chunk_rows_;
+            if (in_off + chunk_rows > pipe_emb_chunk_rows_) return nullptr;
+            const uint16_t * ptr = acquire_pipe_chunk(ci);
+            const size_t end_el  = static_cast<size_t>(in_off + chunk_rows) * DSV41_HIDDEN;
+            return (ptr && pipe_emb_buf_[ci & 1].size() >= end_el)
+                ? (ptr + static_cast<size_t>(in_off) * DSV41_HIDDEN) : nullptr;
         }
-        if (row_off < 0) return nullptr;
         const size_t end_el = (static_cast<size_t>(row_off) + static_cast<size_t>(chunk_rows)) * DSV41_HIDDEN;
         if (end_el > host_emb_scratch.size()) return nullptr;
         return host_emb_scratch.data() + static_cast<size_t>(row_off) * DSV41_HIDDEN;
+    }
+
+    void release_pipe_chunk_if_done(bool use_pipe_chunks, int row_off, int chunk_rows, int n_tok) {
+        if (!use_pipe_chunks) return;
+        const int ci     = row_off / pipe_emb_chunk_rows_;
+        const int in_off = row_off % pipe_emb_chunk_rows_;
+        if (in_off + chunk_rows >= pipe_emb_chunk_rows_ || row_off + chunk_rows >= n_tok) {
+            release_pipe_chunk(ci);
+        }
     }
 
     const char * active_embed_key() const {
@@ -411,11 +422,12 @@ struct dsv41_flash_model final : model {
             active_embed_key(), tids, stage_rows, DSV41_HIDDEN, host_emb_scratch.data());
     }
 
-    bool start_pipe_embed(const char * emb_key, const int32_t * tids, int stage_rows) {
-        constexpr size_t kChunkEl = 2048u * (size_t) DSV41_HIDDEN;
-        if (pipe_emb_buf_[0].size() < kChunkEl) pipe_emb_buf_[0].resize(kChunkEl);
-        if (pipe_emb_buf_[1].size() < kChunkEl) pipe_emb_buf_[1].resize(kChunkEl);
-        const int first_n = std::min(2048, stage_rows);
+    bool start_pipe_embed(const char * emb_key, const int32_t * tids, int stage_rows, int chunk_rows) {
+        pipe_emb_chunk_rows_      = chunk_rows;
+        const size_t chunk_el     = static_cast<size_t>(chunk_rows) * (size_t) DSV41_HIDDEN;
+        if (pipe_emb_buf_[0].size() < chunk_el) pipe_emb_buf_[0].resize(chunk_el);
+        if (pipe_emb_buf_[1].size() < chunk_el) pipe_emb_buf_[1].resize(chunk_el);
+        const int first_n = std::min(chunk_rows, stage_rows);
         if (!ckpt_index.pread_embedding_rows_bf16(emb_key, tids, first_n, DSV41_HIDDEN, pipe_emb_buf_[0].data())) {
             return false;
         }
@@ -424,17 +436,17 @@ struct dsv41_flash_model final : model {
         pipe_emb_cancel_.store(false, std::memory_order_release);
         pipe_emb_ok_.store(true, std::memory_order_relaxed);
         pipe_emb_active_ = true;
-        if (stage_rows <= 2048) return true;
-        pipe_emb_thr_ = std::thread([this, emb_key, tids, stage_rows]() {
-            const int n_chunks = (stage_rows + 2047) / 2048;
+        if (stage_rows <= chunk_rows) return true;
+        pipe_emb_thr_ = std::thread([this, emb_key, tids, stage_rows, chunk_rows]() {
+            const int n_chunks = (stage_rows + chunk_rows - 1) / chunk_rows;
             for (int ci = 1; ci < n_chunks; ++ci) {
                 while (pipe_emb_consumed_chunks_.load(std::memory_order_acquire) < ci - 1) {
                     if (pipe_emb_cancel_.load(std::memory_order_acquire)) return;
                     std::this_thread::yield();
                 }
                 if (pipe_emb_cancel_.load(std::memory_order_acquire)) return;
-                const int off = ci * 2048;
-                const int blk = std::min(2048, stage_rows - off);
+                const int off = ci * chunk_rows;
+                const int blk = std::min(chunk_rows, stage_rows - off);
                 if (!ckpt_index.pread_embedding_rows_bf16(
                         emb_key, tids + off, blk, DSV41_HIDDEN, pipe_emb_buf_[ci & 1].data())) {
                     pipe_emb_ok_.store(false, std::memory_order_relaxed);
@@ -466,13 +478,15 @@ struct dsv41_flash_model final : model {
         out_pos  = (t_pos && t_pos->data && t_pos->type == GGML_TYPE_I32) ? static_cast<const int32_t *>(t_pos->data) : nullptr;
 
         if (ckpt_index.loaded() && out_tids) {
+            const bool can_4096 = engine.mega_prefill_4096_ready(true) || engine.mega_prefill_4096_ready(false);
+            const int  pipe_rows = (stage_rows >= 4096 && can_4096) ? 4096 : 2048;
             if (pipe_emb_buf_[0].empty() && engine.macro_prefill_2048_ready()) {
-                constexpr size_t kChunkEl = 2048u * (size_t) DSV41_HIDDEN;
-                pipe_emb_buf_[0].resize(kChunkEl);
-                pipe_emb_buf_[1].resize(kChunkEl);
+                const size_t init_el = static_cast<size_t>(can_4096 ? 4096 : 2048) * (size_t) DSV41_HIDDEN;
+                pipe_emb_buf_[0].resize(init_el);
+                pipe_emb_buf_[1].resize(init_el);
             }
             const bool use_pipe = (stage_rows >= 2048) && engine.macro_prefill_2048_ready();
-            if (use_pipe) return start_pipe_embed(active_embed_key(), out_tids, stage_rows);
+            if (use_pipe) return start_pipe_embed(active_embed_key(), out_tids, stage_rows, pipe_rows);
             if (stage_host_embeddings_sync(out_tids, stage_rows)) return true;
         }
         if (x0 && x0->data && (int) x0->ne[0] >= DSV41_HIDDEN) {
@@ -704,19 +718,23 @@ struct dsv41_flash_model final : model {
         int        consumed      = 0;
 
         const bool use_pipe_chunks = pipe_emb_active_ && (emb_offset == 0);
-        int pipe_ci = 0;
+        const int  ced_margin      = dec_tail_on ? 1 : DSV41_CED_REPLAY_ROWS;
         while ((n_tok - consumed) >= 2048 + reserve_tail && ((start_pos + consumed) & 1) == 0) {
-            const bool ced_enc_only = can_dec_tail ||
-                                      (use_ced_macro && (!need_logits || (n_tok - consumed) >= 2048 + (dec_tail_on ? 1 : DSV41_CED_REPLAY_ROWS)));
+            const int  rem_now  = n_tok - consumed;
+            const bool ced_4096 = can_dec_tail || (use_ced_macro && (!need_logits || rem_now >= 4096 + ced_margin));
+            const int  lim_4096 = ced_4096 ? pos_lim_ced : pos_lim_full;
+            const bool do_4096  = (rem_now >= 4096 + reserve_tail) && (start_pos + consumed + 4096 <= lim_4096) &&
+                                  engine.mega_prefill_4096_ready(ced_4096) && (!use_pipe_chunks || pipe_emb_chunk_rows_ >= 4096);
+            const int  wave_rows    = do_4096 ? 4096 : 2048;
+            const bool ced_enc_only = do_4096 ? ced_4096 : (can_dec_tail || (use_ced_macro && (!need_logits || rem_now >= 2048 + ced_margin)));
             const int  chunk_lim    = ced_enc_only ? pos_lim_ced : pos_lim_full;
-            if (start_pos + consumed + 2048 > chunk_lim) break;
+            if (start_pos + consumed + wave_rows > chunk_lim) break;
 
-            const uint16_t * emb_ptr = resolve_macro_emb_ptr(use_pipe_chunks, pipe_ci, emb_offset + consumed, 2048);
+            const uint16_t * emb_ptr = resolve_macro_emb_ptr(use_pipe_chunks, emb_offset + consumed, wave_rows);
             if (!emb_ptr) return -1;
-            const int        next_pos     = start_pos + consumed + 2048;
-            const int        rem_after    = n_tok - (consumed + 2048);
-            const bool       next_ced     = can_dec_tail ||
-                                            (use_ced_macro && (!need_logits || rem_after >= 2048 + (dec_tail_on ? 1 : DSV41_CED_REPLAY_ROWS)));
+            const int        next_pos     = start_pos + consumed + wave_rows;
+            const int        rem_after    = n_tok - (consumed + wave_rows);
+            const bool       next_ced     = can_dec_tail || (use_ced_macro && (!need_logits || rem_after >= 2048 + ced_margin));
             const int        lim_after    = std::max(0, (next_ced ? pos_lim_ced : pos_lim_full) - next_pos);
             const bool       even_after   = ((next_pos & 1) == 0);
             const bool       next_full    = even_after && (rem_after >= 2048 + reserve_tail) && (lim_after >= 2048);
@@ -726,20 +744,21 @@ struct dsv41_flash_model final : model {
             const bool       is_first_c   = (consumed == 0);
             const bool       is_last_c    = !(next_full || next_partial);
             const int        dt_bits      = (can_dec_tail && is_last_c) ? ((kCedDecTailRows & 0xFF) << 20) : 0;
-            const int        sp4_flags    = (is_first_c ? 1 : 0) | (is_last_c ? 2 : 0) | 4 | dt_bits;
+            const int        t4096_bit    = do_4096 ? DSV41_SP4_FLAG_MEGA_T4096 : 0;
+            const int        sp4_flags    = (is_first_c ? 1 : 0) | (is_last_c ? 2 : 0) | 4 | dt_bits | t4096_bit;
             if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
                                                               context_len, *comm, *sched, in_graph_comm, ced_enc_only, sp4_flags)) {
                 return -1;
             }
-            if (use_pipe_chunks) { release_pipe_chunk(pipe_ci); ++pipe_ci; }
-            consumed += 2048;
+            release_pipe_chunk_if_done(use_pipe_chunks, emb_offset + consumed, wave_rows, n_tok);
+            consumed += wave_rows;
             if (can_dec_tail && is_last_c && out_dec_tail_rows) *out_dec_tail_rows = kCedDecTailRows;
         }
         if (allow_partial && ((start_pos + consumed) & 1) == 0 && (start_pos + consumed + kSp4PartialMin <= eff_pos_lim)) {
             const int tail_n = run_macro_prefill_partial_tail(
                 slot_id, start_pos, n_tok, consumed, reserve_tail, emb_offset,
                 need_logits, in_graph_comm, use_ced_macro, can_dec_tail,
-                use_pipe_chunks, pipe_ci, out_dec_tail_rows);
+                use_pipe_chunks, out_dec_tail_rows);
             if (tail_n < 0) return -1;
             consumed += tail_n;
         }
@@ -748,8 +767,7 @@ struct dsv41_flash_model final : model {
 
     int run_macro_prefill_partial_tail(int slot_id, int start_pos, int n_tok, int consumed, int reserve_tail,
                                        int emb_offset, bool need_logits, bool in_graph_comm, bool use_ced_macro,
-                                       bool can_dec_tail, bool use_pipe_chunks, int & pipe_ci,
-                                       int * out_dec_tail_rows) {
+                                       bool can_dec_tail, bool use_pipe_chunks, int * out_dec_tail_rows) {
         // Final partial SP4/Mega chunk: bounded by macro_prefill_max_pos so >128K in 40L falls back cleanly to T=32/T=8.
         const auto plan = dsv41_plan_macro_partial_tail(
             start_pos, n_tok, consumed, reserve_tail, need_logits, use_ced_macro, can_dec_tail,
@@ -758,7 +776,7 @@ struct dsv41_flash_model final : model {
             kSp4PartialMin, kCedDecTailRows);
         if (plan.partial_n <= 0) return 0;
 
-        const uint16_t * emb_ptr = resolve_macro_emb_ptr(use_pipe_chunks, pipe_ci, emb_offset + consumed, plan.partial_n);
+        const uint16_t * emb_ptr = resolve_macro_emb_ptr(use_pipe_chunks, emb_offset + consumed, plan.partial_n);
         if (!emb_ptr) return -1;
         const int t1024_bit = (plan.partial_n <= 1024) ? (1 << 28) : 0;
         const int dt_bits   = plan.is_dec_tail ? ((plan.dec_tail_rows & 0xFF) << 20) : 0;
@@ -768,7 +786,7 @@ struct dsv41_flash_model final : model {
                                                           plan.ced_enc_only, sp4_flags)) {
             return -1;
         }
-        if (use_pipe_chunks) { release_pipe_chunk(pipe_ci); ++pipe_ci; }
+        release_pipe_chunk_if_done(use_pipe_chunks, emb_offset + consumed, plan.partial_n, n_tok);
         if (plan.is_dec_tail && out_dec_tail_rows) *out_dec_tail_rows = plan.dec_tail_rows;
         return plan.partial_n;
     }

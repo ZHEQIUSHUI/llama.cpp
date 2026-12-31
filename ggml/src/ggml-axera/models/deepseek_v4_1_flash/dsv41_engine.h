@@ -500,6 +500,7 @@ class dsv41_rank_engine {
     int  mb_mega_max_seqs(int req_rows = 0) const;
     int  mb_mega_verify_max_rows() const;
     bool mega_prefill_ready(bool ced_only) const;
+    bool mega_prefill_4096_ready(bool ced_only) const;
     int  mega_prefill_max_pos(bool ced_only) const;
     bool mega_prefill_uses_2d_rep_weights() const;
     bool eager_prepare_prefill_plans();
@@ -824,13 +825,15 @@ class dsv41_rank_engine {
     bool build_mega_prefill_plan();
     bool prepare_mega_prefill_chunk(int              slot_id,
                                     int              start_pos,
-                                    const uint16_t * emb_2048_bf16,
+                                    const uint16_t * emb_bf16,
                                     int              n_valid,
+                                    int              n_steps,
                                     int              context_len,
                                     bool             ced_enc_only);
     bool stage_mega_prefill_ced_dec_tail(int                           gr,
                                          int                           n_valid,
                                          int                           dec_tail_req,
+                                         int                           n_steps,
                                          uint8_t *                     shm_u8,
                                          const std::function<void()> & barrier);
     std::unique_ptr<dsv41_mega_verify_state>  mega_verify_;

@@ -46,6 +46,7 @@ ggml_add_backend_library(ggml-axera
                          models/deepseek_v4_1_flash/dsv41_mega_common.cpp
                          models/deepseek_v4_1_flash/dsv41_mega_verify.cpp
                          models/deepseek_v4_1_flash/dsv41_mega_prefill.cpp
+                         models/deepseek_v4_1_flash/dsv41_mega_prefill_wave.cpp
                          models/deepseek_v4_1_flash/dsv41_mp.cpp
                          models/deepseek_v4_1_flash/dsv41_flash.cpp
                          models/qwen35_fused/qwen35_fused.cpp
