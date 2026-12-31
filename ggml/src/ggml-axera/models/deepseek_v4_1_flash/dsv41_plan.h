@@ -83,7 +83,74 @@ int                    dsv41_bucket_index(int rows);
 int                    dsv41_exact_bucket_index(int rows);
 dsv41_lm_head_fmt      dsv41_resolve_lm_head_fmt_from_env();
 dsv41_weight_precision dsv41_resolve_precision_from_env();
-int                    dsv41_adaptive_draft_k(int active_seqs, int user_n_max);
+bool                   dsv41_mb_mega_env_enabled();
+int                    dsv41_mb_mega_req_rows_env();
+int                    dsv41_fixed_draft_k_env();
+bool                   dsv41_mega_prefill_env_enabled();
+bool                   dsv41_ced_env_enabled();
+std::string            dsv41_resolve_mega_dir(const std::string & base_dir);
+int                    dsv41_adaptive_draft_k(int  active_seqs,
+                                              int  user_n_max,
+                                              bool mb_mega_active = false,
+                                              int  mb_req_rows    = 4,
+                                              int  mb_max_seqs    = 8);
+
+struct dsv41_mtp_2pass_batch_plan {
+    int                                  p2_cnt = 0;
+    std::array<int, DSV41_MAX_SLOTS>     p2_orig{};
+    std::array<int, DSV41_MAX_SLOTS>     p2_slots{};
+    std::array<int32_t, DSV41_MAX_SLOTS> p2_anch{};
+    std::array<int32_t, DSV41_MAX_SLOTS> p2_pos{};
+    std::array<int, DSV41_MAX_SLOTS>     p2_lim{};
+};
+
+inline bool dsv41_mtp_2pass_plan_p1(int n_batch, const int * n_max_per_seq, int * out_p1_lim) {
+    bool need_p2 = false;
+    for (int bi = 0; bi < n_batch; ++bi) {
+        const int lim = (n_max_per_seq[bi] < 1) ? 1
+            : (n_max_per_seq[bi] > DSV41_DSPARK_BLOCK_SIZE ? DSV41_DSPARK_BLOCK_SIZE : n_max_per_seq[bi]);
+        out_p1_lim[bi] = lim;
+        if (n_max_per_seq[bi] > DSV41_DSPARK_BLOCK_SIZE) need_p2 = true;
+    }
+    return need_p2;
+}
+
+inline dsv41_mtp_2pass_batch_plan dsv41_mtp_2pass_plan_p2(int             n_batch,
+                                                          const int *     slot_ids,
+                                                          const int32_t * anchor_pos,
+                                                          const int *     n_max_per_seq,
+                                                          const int *     p1_lim,
+                                                          const int32_t * p1_last_tok) {
+    dsv41_mtp_2pass_batch_plan pl;
+    for (int bi = 0; bi < n_batch; ++bi) {
+        if (n_max_per_seq[bi] <= DSV41_DSPARK_BLOCK_SIZE || p1_last_tok[bi] < 0) continue;
+        const int rem  = n_max_per_seq[bi] - p1_lim[bi];
+        const int lim2 = (rem < 1) ? 1 : (rem > DSV41_DSPARK_BLOCK_SIZE ? DSV41_DSPARK_BLOCK_SIZE : rem);
+        const int j    = pl.p2_cnt++;
+        pl.p2_orig[(size_t) j]  = bi;
+        pl.p2_slots[(size_t) j] = slot_ids[bi];
+        pl.p2_anch[(size_t) j]  = p1_last_tok[bi];
+        pl.p2_pos[(size_t) j]   = anchor_pos[bi] + p1_lim[bi];
+        pl.p2_lim[(size_t) j]   = lim2;
+    }
+    return pl;
+}
+
+template <int MaxDraftCols>
+inline void dsv41_mtp_2pass_merge(const dsv41_mtp_2pass_batch_plan & pl,
+                                  const int32_t                      p2_drafts[][MaxDraftCols],
+                                  const int32_t *                    p2_got,
+                                  int32_t                            out_drafts[][MaxDraftCols],
+                                  int32_t *                          out_n_drafts) {
+    for (int j = 0; j < pl.p2_cnt; ++j) {
+        const int bi    = pl.p2_orig[(size_t) j];
+        const int n1    = (out_n_drafts[bi] < 0) ? 0 : (out_n_drafts[bi] > MaxDraftCols ? MaxDraftCols : out_n_drafts[bi]);
+        const int room  = MaxDraftCols - n1;
+        const int take2 = (p2_got[j] < room) ? p2_got[j] : room;
+        for (int k = 0; k < take2; ++k) out_drafts[bi][n1 + k] = p2_drafts[j][k];
+        if (take2 > 0) out_n_drafts[bi] = n1 + take2;
+    }
+}
 
 struct dsv41_tribucket_step {
     int  start_pos      = 0;
@@ -134,9 +201,11 @@ const void * dsv41_dspark_draft_c_api();
 
 struct dsv41_neulink_patch_meta {
     bool        neulink_fused = false;
-    std::string parity;       // "even" or "odd"
-    std::string sym_slot;     // "attn" or "moe"
+    std::string parity;       // "even", "odd", "both", or "mega"
+    std::string sym_slot;     // "attn", "moe", "both", or "mega"
     std::string patch_table;  // filename relative to cache_dir
+    int         patch_sites   = -1;  // >=0 overrides hardcoded 36/56 check (0 = allow any >0)
+    int         slot_cap      = 0;   // manifest-declared per-request slot_cap (0 = infer from .axmodel)
 };
 
 struct dsv41_aot_manifest {
@@ -153,6 +222,13 @@ struct dsv41_aot_manifest {
     std::vector<std::map<std::string, std::string>>              rank_roles;
     std::map<std::string, dsv41_neulink_patch_meta>              shared_neulink_meta;
     std::vector<std::map<std::string, dsv41_neulink_patch_meta>> rank_neulink_meta;
+    // Mega-NVFP4 kernel templates (Verify B={2,4,8,16} & Prefill T=1024/2048/4096).
+    bool                                                         has_mega_verify        = false;
+    bool                                                         has_mega_prefill       = false;
+    bool                                                         mega_rep_weights_2d    = false;
+    std::string                                                  mega_dir;
+    std::vector<std::map<std::string, std::string>>              mega_rank_roles;
+    std::vector<std::map<std::string, dsv41_neulink_patch_meta>> mega_rank_neulink_meta;
 };
 
 struct dsv41_batched_seq_item {
@@ -185,13 +261,60 @@ struct dsv41_batched_attn_meta {
 dsv41_batched_attn_meta dsv41_build_batched_attn_meta(const std::vector<dsv41_batched_seq_item> & items,
                                                       int                                         bucket_rows,
                                                       int                                         context_len,
-                                                      int                                         max_bucket     = 32,
-                                                      bool                                        use_carry_pool = false,
-                                                      int                                         pool_slots     = 8);
+                                                      int                                         max_bucket       = 32,
+                                                      bool                                        use_carry_pool   = false,
+                                                      int                                         pool_slots       = 8,
+                                                      int                                         carry_pool_slots = 0);
+
+struct dsv41_ready_step_desc {
+    int  valid_tokens  = 0;
+    int  start_pos     = 0;
+    bool mega_eligible = false;
+};
+
+struct dsv41_ready_step_group {
+    std::vector<int> indices;
+    int              span_rows = 0;
+    bool             use_mega  = false;
+};
+
+// Pack final ready steps into Mega-Verify groups (size >= 2, <= max_mega_seqs) and
+// legacy Super-Block groups (sum(valid_tokens) <= max_sb_rows, size <= max_sb_slots).
+std::vector<dsv41_ready_step_group> dsv41_pack_ready_step_groups(
+    const std::vector<dsv41_ready_step_desc> & steps,
+    int                                        max_sb_rows,
+    int                                        max_mega_seqs,
+    int                                        max_sb_slots = 8);
+
+struct dsv41_macro_tail_plan {
+    int  partial_n     = 0;
+    bool ced_enc_only  = false;
+    bool is_dec_tail   = false;
+    int  dec_tail_rows = 0;
+};
+
+// Plan the final partial (< 2048) Macro-Prefill chunk for 20L CED=1 or Full-40L CED=0.
+// In Full-40L Mega-Prefill, align to even tokens (leaving k_ced_dec_tail_rows for 12-SB + DSpark)
+// instead of legacy SP4 256-row steps, eliminating up to 255 rows of T=8 tail latency.
+dsv41_macro_tail_plan dsv41_plan_macro_partial_tail(
+    int  start_pos,
+    int  n_tok,
+    int  consumed,
+    int  reserve_tail,
+    bool need_logits,
+    bool use_ced_macro,
+    bool can_dec_tail,
+    bool mega_full40_ready,
+    bool dspark_ready,
+    int  pos_lim_ced,
+    int  pos_lim_full,
+    int  k_sp4_partial_min   = 96,
+    int  k_ced_dec_tail_rows = 8);
 
 int  dsv41_kv_pool_capacity(int context_len, int max_bucket, int ratio);
 bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv41_aot_manifest & out);
 bool dsv41_load_aot_manifest_file(const std::string & path, int world, dsv41_aot_manifest & out);
+bool dsv41_merge_mega_manifest_file(const std::string & mega_dir, int world, dsv41_aot_manifest & inout);
 
 constexpr int DSV41_LM_TOPK_PER_RANK = 256;
 

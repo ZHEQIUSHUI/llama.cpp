@@ -22,6 +22,7 @@ enum class dsv41_mp_cmd : uint32_t {
     MACRO_PREFILL_2048,
     COMMIT_DSPARK_DEV,
     RUN_BATCHED_MEGA,
+    RUN_MB_MEGA_VERIFY,
     COMMIT_AND_PROPOSE,
     RESET_SLOT,
     DUMP_SLOT_KV_CHUNK,
@@ -49,6 +50,12 @@ struct dsv41_mp_caps {
     uint8_t bucket_loaded[DSV41_NUM_BUCKETS]            = {};
     uint8_t batched_attn_ready[DSV41_NUM_BUCKETS]       = {};
     uint8_t batched_attn_carry_ready[DSV41_NUM_BUCKETS] = {};
+    uint8_t mb_mega_ready[2][4]                         = {};  // [mode: 0=V4, 1=V8][B: 2,4,8,16]
+    int32_t sb_carry_slots                              = 8;   // compiled 12-SB carry_pool slot count
+    uint8_t mega_prefill_20l_ready                      = 0;
+    uint8_t mega_prefill_40l_ready                      = 0;
+    int32_t mega_prefill_max_pos_ced                    = 0;
+    int32_t mega_prefill_max_pos_40l                    = 0;
 };
 
 struct dsv41_mp_shm {
@@ -159,6 +166,12 @@ public:
                           std::vector<vocab_shard_top1> & out_top1, bool run_dspark_tail = true,
                           std::vector<dsv41_row_topk> * out_topk = nullptr,
                           int start_sb_group = 0, int tail_slice_off = 0);
+    bool run_mb_mega_verify(int bank, int batch_b, int req_rows, const uint16_t * req_major_emb_bf16,
+                            const std::vector<dsv41_batched_seq_item> & items, int context_len,
+                            bool run_tails, bool want_top1,
+                            const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
+                            std::vector<vocab_shard_top1> & out_top1, bool run_dspark_tail = true,
+                            std::vector<dsv41_row_topk> * out_topk = nullptr);
     bool commit_and_propose_dspark(const std::vector<dsv41_mp_commit_desc> & commits, int n_propose,
                                    const int * slot_ids, const int32_t * anchor_tokens, const int32_t * anchor_pos,
                                    const int * n_max_per_seq, int32_t * const * out_drafts, int32_t * out_n_drafts,

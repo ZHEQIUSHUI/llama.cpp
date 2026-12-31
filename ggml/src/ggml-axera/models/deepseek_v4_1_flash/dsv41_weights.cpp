@@ -619,10 +619,12 @@ bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & 
         stage_bf16_cast(attn_blobs, "hc", p + "hc_attn_fn");
         stage_quant_pair(attn_blobs, "wqa", "sqa", p + "attn.wq_a.weight", p + "attn.wq_a.scale", backbone_nvfp4);
         stage_quant_pair(attn_blobs, "wkv", "skv", p + "attn.wkv.weight",  p + "attn.wkv.scale",  backbone_nvfp4);
+        // Mega-Prefill expects native 2D replicated wqb/wob (decode_tile=0, 0 extra CMM).
+        const int64_t rep_wqb_wob_tile = mega_prefill_uses_2d_rep_weights() ? 0 : non_swa_tile;
         if (need_rep) {
-            stage_quant_pair(attn_blobs, "wqb", "sqb", p + "attn.wq_b.weight", p + "attn.wq_b.scale", backbone_nvfp4, non_swa_tile);
+            stage_quant_pair(attn_blobs, "wqb", "sqb", p + "attn.wq_b.weight", p + "attn.wq_b.scale", backbone_nvfp4, rep_wqb_wob_tile);
             stage_quant_pair(attn_blobs, "woa", "soa", p + "attn.wo_a.weight", p + "attn.wo_a.scale", backbone_nvfp4);
-            stage_quant_pair(attn_blobs, "wob", "sob", p + "attn.wo_b.weight", p + "attn.wo_b.scale", backbone_nvfp4, non_swa_tile);
+            stage_quant_pair(attn_blobs, "wob", "sob", p + "attn.wo_b.weight", p + "attn.wo_b.scale", backbone_nvfp4, rep_wqb_wob_tile);
         }
         if (need_tp4) {
             std::vector<host_blob> full_sink, full_wqb, full_woa, full_wob;

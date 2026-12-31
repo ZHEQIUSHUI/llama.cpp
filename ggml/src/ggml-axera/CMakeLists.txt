@@ -43,6 +43,9 @@ ggml_add_backend_library(ggml-axera
                          models/deepseek_v4_1_flash/dsv41_weights.cpp
                          models/deepseek_v4_1_flash/dsv41_mtp.cpp
                          models/deepseek_v4_1_flash/dsv41_prefill.cpp
+                         models/deepseek_v4_1_flash/dsv41_mega_common.cpp
+                         models/deepseek_v4_1_flash/dsv41_mega_verify.cpp
+                         models/deepseek_v4_1_flash/dsv41_mega_prefill.cpp
                          models/deepseek_v4_1_flash/dsv41_mp.cpp
                          models/deepseek_v4_1_flash/dsv41_flash.cpp
                          models/qwen35_fused/qwen35_fused.cpp
@@ -86,3 +89,18 @@ target_include_directories(ggml-axera PRIVATE ${AXERA_INCLUDE_DIR} ${CMAKE_CURRE
 target_link_libraries(ggml-axera PRIVATE ${AXERA_ENGINE_LIB} ${AXERA_SYS_LIB} ${AXERA_EXTRA_LIBS} ${CMAKE_DL_LIBS})
 # the BSP/AXCL libraries depend on further runtime libraries resolved at run time
 target_link_options(ggml-axera PUBLIC -Wl,--allow-shlib-undefined)
+
+# Standalone SDK-free host unit test for Phase-2 AXSHMEM Mega-Kernel patching (SET_IMM + SIG_IMM).
+add_executable(test-neulink-mega-patch EXCLUDE_FROM_ALL
+               tests/test-neulink-mega-patch.cpp
+               core/axcl_runtime.cpp
+               core/comm.cpp
+               models/deepseek_v4_1_flash/dsv41_plan.cpp)
+set_target_properties(test-neulink-mega-patch PROPERTIES
+                      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+target_compile_options(test-neulink-mega-patch PRIVATE -Wall -Wextra)
+find_package(Threads REQUIRED)
+target_link_libraries(test-neulink-mega-patch PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+if (UNIX AND NOT APPLE)
+    target_link_libraries(test-neulink-mega-patch PRIVATE rt)
+endif()

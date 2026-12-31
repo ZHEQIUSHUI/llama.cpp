@@ -54,12 +54,22 @@ bool dsv41_rank_engine::sp4_prefill_1024_ready() const {
 
 bool dsv41_rank_engine::macro_prefill_2048_ready() const {
     if (mp_active()) return mp_->caps().macro_prefill_2048_ready != 0;
-    return sp4_prefill_2048_ready();
+    const bool want_ced = dsv41_ced_env_enabled();
+    return mega_prefill_ready(/*ced_only=*/want_ced) || sp4_prefill_2048_ready();
 }
 
 bool dsv41_rank_engine::ced_macro_prefill_2048_ready() const {
+    if (!dsv41_ced_env_enabled()) return false;
     if (mp_active()) return mp_->caps().ced_macro_prefill_2048_ready != 0;
-    return sp4_prefill_2048_ready();
+    return mega_prefill_ready(/*ced_only=*/true) || sp4_prefill_2048_ready();
+}
+
+int dsv41_rank_engine::macro_prefill_max_pos(bool ced_only) const {
+    if (mega_prefill_ready(ced_only)) {
+        const int lim = mega_prefill_max_pos(ced_only);
+        return (lim > 0) ? lim : INT32_MAX;
+    }
+    return INT32_MAX;
 }
 
 bool dsv41_rank_engine::ensure_macro_2048_resources() {
@@ -314,7 +324,9 @@ bool dsv41_rank_engine::build_sp4_exec_plan_impl(int macro_rows, std::vector<sp4
                 in_base["index_scale"] = { ka_p.layers[l].index_scale.ptr, ka_p.layers[l].index_scale.bytes };
             }
             if (fi >= 0 && ka_p.layers[l].carry_pool.ptr) {
-                in_base["carry_pool"]   = { ka_p.layers[l].carry_pool.ptr, ka_p.layers[l].carry_pool.bytes };
+                const mc_buffer & cp_b = ka_p.layers[l].sb_carry_scratch.ptr
+                    ? ka_p.layers[l].sb_carry_scratch : ka_p.layers[l].carry_pool;
+                in_base["carry_pool"]   = { cp_b.ptr, cp_b.bytes };
                 in_base["verify_carry"] = { mb.verify_carry[(size_t) fi].ptr, kChunk * DSV41_CARRY_ROW_BYTES };
             }
             if (rw) {
@@ -539,7 +551,8 @@ bool dsv41_rank_engine::run_macro_prefill_2048_sp4_mp_worker(int                
     for (int ci = 0; ci < n_ci; ++ci) {
         const int gc = n_ci * gr + ci;
         const std::vector<dsv41_batched_seq_item> it = { { sl, start_pos + gc * kChunk, c_valid[ci], 0 } };
-        const auto meta = dsv41_build_batched_attn_meta(it, kChunk, context_len, kv_max_b, true, ka_p.total_slots);
+        const auto meta = dsv41_build_batched_attn_meta(it, kChunk, context_len, kv_max_b, true,
+                                                        ka_p.total_slots, compiled_sb_carry_slots(0));
         for (int ratio = 0; ratio <= 2; ++ratio) {
             const auto & mr = mb.meta_chunks[(size_t) gc][(size_t) ratio];
             auto put_f = [&](const mc_buffer & dst_b, const void * src, size_t nbytes) {

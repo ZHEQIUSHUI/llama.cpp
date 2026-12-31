@@ -67,6 +67,52 @@ void refresh_caps_from_engine(const dsv41_rank_engine & eng, dsv41_mp_caps & c) 
         c.batched_attn_ready[bi]       = eng.batched_attn_ready(bi) ? 1u : 0u;
         c.batched_attn_carry_ready[bi] = eng.batched_attn_carry_ready(bi) ? 1u : 0u;
     }
+    static constexpr int kMbModes[2]   = { 4, 8 };
+    static constexpr int kMbBatches[4] = { 2, 4, 8, 16 };
+    for (int mi = 0; mi < 2; ++mi) {
+        for (int bi = 0; bi < 4; ++bi) {
+            c.mb_mega_ready[mi][bi] = eng.mb_mega_verify_ready(kMbBatches[bi], kMbModes[mi]) ? 1u : 0u;
+        }
+    }
+    c.sb_carry_slots           = eng.compiled_sb_carry_slots(0);
+    c.mega_prefill_20l_ready   = eng.mega_prefill_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_40l_ready   = eng.mega_prefill_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_max_pos_ced = eng.mega_prefill_max_pos(/*ced_only=*/true);
+    c.mega_prefill_max_pos_40l = eng.mega_prefill_max_pos(/*ced_only=*/false);
+}
+
+void collect_mp_top1_and_topk(const dsv41_mp_shm *            shm,
+                              int                             world,
+                              int                             n_rows,
+                              std::vector<vocab_shard_top1> & out_top1,
+                              std::vector<dsv41_row_topk> *   out_topk) {
+    out_top1.resize((size_t) n_rows);
+    for (int row = 0; row < n_rows; ++row) {
+        vocab_shard_top1 best;
+        for (int r = 0; r < world; ++r) {
+            if (shm->top1[r][row].val > best.val) best = shm->top1[r][row];
+        }
+        out_top1[(size_t) row] = best;
+    }
+    if (!out_topk) return;
+    bool all_topk = (world > 0);
+    for (int r = 0; r < world; ++r) {
+        if (!shm->topk_valid[r]) { all_topk = false; break; }
+    }
+    out_topk->resize((size_t) n_rows);
+    if (!all_topk) {
+        for (int row = 0; row < n_rows; ++row) (*out_topk)[(size_t) row].valid = false;
+        return;
+    }
+    for (int row = 0; row < n_rows; ++row) {
+        auto & dst  = (*out_topk)[(size_t) row];
+        dst.valid   = true;
+        dst.n_ranks = world;
+        for (int r = 0; r < world; ++r) {
+            std::memcpy(dst.val[r], shm->topk_val[r][row], sizeof(dst.val[r]));
+            std::memcpy(dst.idx[r], shm->topk_idx[r][row], sizeof(dst.idx[r]));
+        }
+    }
 }
 
 #if defined(__linux__)
@@ -187,6 +233,7 @@ bool dsv41_mp_coordinator::spawn_and_init(const dsv41_engine_config & cfg,
 
     shm_ = new (mem) dsv41_mp_shm();
     shm_->world       = world_;
+    shm_->max_slots   = std::clamp(cfg.max_slots, 1, DSV41_MAX_SLOTS);
     shm_->double_buf  = cfg.double_buf ? 1u : 0u;
     shm_->prefer_axcl = cfg.prefer_axcl ? 1u : 0u;
     for (int r = 0; r < DSV41_MP_MAX_RANKS; ++r) shm_->ring_dev[r] = r;
@@ -263,7 +310,8 @@ void dsv41_mp_coordinator::shutdown() {
         for (int pid : pids_) {
             int status = 0;
             bool reaped = false;
-            for (int i = 0; i < 100 && !reaped; ++i) {
+            // Allow up to 15s for 4 workers to unload 240+ AXCL models and free AXSHMEM (ΔCMM = 0 B).
+            for (int i = 0; i < 300 && !reaped; ++i) {
                 if (waitpid((pid_t) pid, &status, WNOHANG) > 0) reaped = true;
                 else std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
@@ -393,34 +441,42 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
 
     if (want_top1 && run_tails) {
         const int n_rows = std::min<int>(bucket_rows, DSV41_MP_MAX_TOP1_ROWS);
-        out_top1.resize((size_t) n_rows);
-        for (int row = 0; row < n_rows; ++row) {
-            vocab_shard_top1 best;
-            for (int r = 0; r < world_; ++r) {
-                if (shm_->top1[r][row].val > best.val) best = shm_->top1[r][row];
-            }
-            out_top1[(size_t) row] = best;
-        }
-        if (out_topk) {
-            bool all_topk = (world_ > 0);
-            for (int r = 0; r < world_; ++r) {
-                if (!shm_->topk_valid[r]) { all_topk = false; break; }
-            }
-            out_topk->resize((size_t) n_rows);
-            if (all_topk) {
-                for (int row = 0; row < n_rows; ++row) {
-                    auto & dst = (*out_topk)[(size_t) row];
-                    dst.valid   = true;
-                    dst.n_ranks = world_;
-                    for (int r = 0; r < world_; ++r) {
-                        std::memcpy(dst.val[r], shm_->topk_val[r][row], sizeof(dst.val[r]));
-                        std::memcpy(dst.idx[r], shm_->topk_idx[r][row], sizeof(dst.idx[r]));
-                    }
-                }
-            } else {
-                for (int row = 0; row < n_rows; ++row) (*out_topk)[(size_t) row].valid = false;
-            }
-        }
+        collect_mp_top1_and_topk(shm_, world_, n_rows, out_top1, out_topk);
+    }
+    return true;
+}
+
+bool dsv41_mp_coordinator::run_mb_mega_verify(int bank, int batch_b, int req_rows, const uint16_t * req_major_emb_bf16,
+                                              const std::vector<dsv41_batched_seq_item> & items, int context_len,
+                                              bool run_tails, bool want_top1,
+                                              const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
+                                              std::vector<vocab_shard_top1> & out_top1, bool run_dspark_tail,
+                                              std::vector<dsv41_row_topk> * out_topk) {
+    const int rr         = (req_rows == 8) ? 8 : 4;
+    const int total_rows = batch_b * rr;
+    if (!shm_ || items.empty() || (int) items.size() > batch_b || total_rows <= 0 || total_rows > DSV41_MP_MAX_EMB_ROWS) {
+        return false;
+    }
+    if (req_major_emb_bf16) {
+        std::memcpy(shm_->emb_bf16, req_major_emb_bf16, (size_t) total_rows * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+    }
+    shm_->arg_i0 = bank;
+    shm_->arg_i1 = batch_b;
+    shm_->arg_i2 = total_rows;
+    shm_->arg_i3 = context_len;
+    shm_->arg_i4 = rr;
+    shm_->arg_b1 = run_tails ? 1u : 0u;
+    shm_->arg_b3 = ((want_top1 && run_tails) ? 1u : 0u) | ((want_top1 && run_tails && out_topk != nullptr) ? 2u : 0u);
+    shm_->arg_b4 = (run_dspark_tail && run_tails) ? 1u : 0u;
+    shm_->n_items = (int32_t) items.size();
+    for (size_t i = 0; i < items.size(); ++i) shm_->items[i] = items[i];
+    shm_->n_seed_stages = run_tails ? std::min<int>((int) seed_stages.size(), DSV41_MAX_SLOTS) : 0;
+    for (int i = 0; i < shm_->n_seed_stages; ++i) shm_->seed_stages[i] = seed_stages[(size_t) i];
+
+    if (!dispatch_cmd(dsv41_mp_cmd::RUN_MB_MEGA_VERIFY)) return false;
+    if (want_top1 && run_tails) {
+        const int n_rows = std::min<int>(total_rows, DSV41_MP_MAX_TOP1_ROWS);
+        collect_mp_top1_and_topk(shm_, world_, n_rows, out_top1, out_topk);
     }
     return true;
 }
@@ -549,6 +605,10 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
     dsv41_aot_manifest  aot;
     const std::string aot_path(shm->aot_path), kdir(shm->kernel_dir), ckpt_dir(shm->ckpt_dir);
     if (!aot_path.empty() && dsv41_load_aot_manifest_file(aot_path, world, aot)) {
+        if (dsv41_mb_mega_env_enabled() || dsv41_mega_prefill_env_enabled()) {
+            const std::string mega_dir = dsv41_resolve_mega_dir(kdir);
+            if (!mega_dir.empty()) (void) dsv41_merge_mega_manifest_file(mega_dir, world, aot);
+        }
         cfg = dsv41_engine_config_from_aot_manifest(aot, kdir, world, shm->prefer_axcl != 0);
     } else {
         cfg.world = world; cfg.dir = kdir; cfg.prefer_axcl = (shm->prefer_axcl != 0);
@@ -559,8 +619,11 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
     };
     slice_rank(cfg.rank_role_files);
     slice_rank(cfg.rank_role_neulink_meta);
+    slice_rank(cfg.mega_rank_roles);
+    slice_rank(cfg.mega_rank_neulink_meta);
     slice_rank(cfg.rank_dirs);
     cfg.world = 1; cfg.global_world = world; cfg.global_rank = rank;
+    cfg.max_slots = std::clamp((int) shm->max_slots, 1, DSV41_MAX_SLOTS);
     cfg.device_ids = { shm->ring_dev[rank] }; cfg.double_buf = (shm->double_buf != 0);
 
     dsv41_safetensors_index ckpt_idx;
@@ -625,12 +688,18 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;
             case dsv41_mp_cmd::MACRO_PREFILL_2048: {
-                if (!eng.sp4_prefill_2048_ready() || ((shm->arg_i1 & 1) != 0)) {
+                const bool ced_only = (shm->arg_b1 != 0);
+                const int  pf_flags = shm->arg_i3 ? shm->arg_i3 : 3;
+                if ((shm->arg_i1 & 1) != 0) {
                     ok = false;
-                } else {
+                } else if (eng.mega_prefill_ready(ced_only)) {
+                    ok = eng.run_mega_prefill_2048_mp_worker(
+                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, ced_only, barrier_fn, pf_flags);
+                } else if (eng.sp4_prefill_2048_ready()) {
                     ok = eng.run_macro_prefill_2048_sp4_mp_worker(
-                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, shm->arg_b1 != 0, barrier_fn,
-                        shm->arg_i3 ? shm->arg_i3 : 3);
+                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, ced_only, barrier_fn, pf_flags);
+                } else {
+                    ok = false;
                 }
                 break;
             }
@@ -694,6 +763,30 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 }
                 break;
             }
+            case dsv41_mp_cmd::RUN_MB_MEGA_VERIFY: {
+                const int  bank    = shm->arg_i0, batch_b = shm->arg_i1, total_rows = shm->arg_i2, ctx_len = shm->arg_i3;
+                const int  req_r   = (shm->arg_i4 == 8) ? 8 : 4;
+                const bool tails   = (shm->arg_b1 != 0);
+                const bool want_t1 = (shm->arg_b3 & 1u) != 0, want_tk = (shm->arg_b3 & 2u) != 0;
+                const bool want_st = (shm->arg_b4 != 0);
+                std::vector<dsv41_batched_seq_item> its(shm->items, shm->items + shm->n_items);
+                dsv41_rank_engine::mb_tail_io tio{};
+                tio.want_top1       = want_t1 && tails;
+                tio.want_topk       = want_tk && tails;
+                tio.want_stage      = want_st && tails;
+                tio.n_seed_stages   = shm->n_seed_stages;
+                tio.seed_stages     = shm->seed_stages;
+                tio.out_top1        = shm->top1[rank];
+                tio.out_topk_val    = &shm->topk_val[rank][0][0];
+                tio.out_topk_idx    = &shm->topk_idx[rank][0][0];
+                tio.out_topk_ok     = &shm->topk_valid[rank];
+                tio.out_staged_seed = shm->staged_seed_bf16;
+                int lm_rows = total_rows, mp_rows = total_rows;
+                ok = eng.run_mb_mega_verify_mp_worker(
+                    bank, batch_b, req_r, shm->emb_bf16, its, ctx_len, tails, want_st && tails,
+                    barrier_fn, lm_rows, mp_rows, &tio);
+                break;
+            }
             case dsv41_mp_cmd::COMMIT_AND_PROPOSE: {
                 if (shm->n_commits > 0) {
                     if (eng.dspark_proj_outputs_kv()) {
@@ -710,14 +803,14 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                         shm->mtp_beam_shm, shm->mtp_allow_t6 != 0);
                     if (rank == 0) shm->mtp_got[0] = got;
                 } else if (ok && shm->mtp_n_batch >= 2) {
-                    ok = eng.propose_dspark_draft_batch_mp_worker(
+                    ok = eng.propose_dspark_draft_batch_2pass_mp_worker(
                         shm->mtp_n_batch, shm->mtp_slots, ckpt_idx, shm->mtp_anchors, shm->mtp_pos, shm->mtp_nmax,
                         local_comm, local_sched, shm->mtp_lb, shm->mtp_best, barrier_fn, shm->mtp_drafts, shm->mtp_got);
                 }
                 break;
             }
             case dsv41_mp_cmd::RESET_SLOT:
-                eng.reset_dspark_window_kv(shm->arg_i0, shm->arg_i1);
+                if (shm->arg_i1 >= 0) eng.reset_dspark_window_kv(shm->arg_i0, shm->arg_i1);
                 if (shm->arg_b0 != 0) eng.reset_slot_carry(shm->arg_i0);
                 break;
             case dsv41_mp_cmd::DUMP_SLOT_KV_CHUNK:

@@ -198,6 +198,21 @@ bool extract_json_bool_after(const std::string & text, size_t start, const char 
     return false;
 }
 
+bool extract_json_int_after(const std::string & text, size_t start, const char * key, int & val, size_t limit) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t            pos = text.find(pat, start);
+    if (pos == std::string::npos || pos >= limit) return false;
+    pos = text.find(':', pos + pat.size());
+    if (pos == std::string::npos || pos >= limit) return false;
+    ++pos;
+    while (pos < limit && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' || text[pos] == '\r')) {
+        ++pos;
+    }
+    if (pos >= limit || (text[pos] != '-' && (text[pos] < '0' || text[pos] > '9'))) return false;
+    val = std::atoi(text.c_str() + pos);
+    return true;
+}
+
 std::string map_attn_mode_suffix(const std::string & mode_val) {
     if (mode_val.rfind("swa_", 0) == 0) return "swa";
     if (mode_val.rfind("full_", 0) == 0) return "full";
@@ -248,6 +263,136 @@ bool parse_rank_suffix(const std::string & k, const std::string & prefix, int & 
     return true;
 }
 
+std::string normalize_mega_verify_arch(const std::string & raw) {
+    if (raw == "swa_l0" || raw == "swa" || raw == "full" || raw == "reuse_r2" ||
+        raw == "publish" || raw == "reindex" || raw == "reuse_r1" || raw == "reuse_r1_finish") {
+        return raw;
+    }
+    if (raw == "swa_moe_mega_verify_l0")              return "swa_l0";
+    if (raw == "swa_moe_mega_verify")                 return "swa";
+    if (raw == "csa_full_moe_fused_verify")           return "full";
+    if (raw == "csa_reuse_r2_moe_mega_verify")        return "reuse_r2";
+    if (raw == "csa_publish_moe_mega_verify")         return "publish";
+    if (raw == "csa_reindex_moe_mega_verify")         return "reindex";
+    if (raw == "csa_reuse_r1_moe_mega_verify")        return "reuse_r1";
+    if (raw == "csa_reuse_r1_finish_moe_mega_verify") return "reuse_r1_finish";
+    return {};
+}
+
+std::string normalize_mega_prefill_arch(const std::string & raw) {
+    if (raw == "swa_l0" || raw == "swa" || raw == "full" || raw == "reuse_r2" ||
+        raw == "publish" || raw == "publish_kv" || raw == "reindex" || raw == "reuse_r1") {
+        return raw;
+    }
+    if (raw == "swa_attn_mega_prefill_l0")         return "swa_l0";
+    if (raw == "swa_attn_mega_prefill")            return "swa";
+    if (raw == "csa_full_attn_mega_prefill")       return "full";
+    if (raw == "csa_reuse_r2_attn_mega_prefill")   return "reuse_r2";
+    if (raw == "csa_publish_attn_mega_prefill")    return "publish";
+    if (raw == "csa_publish_kv_only_mega_prefill" ||
+        raw == "csa_publish_kv_attn_mega_prefill") return "publish_kv";
+    if (raw == "csa_reindex_attn_mega_prefill")    return "reindex";
+    if (raw == "csa_reuse_r1_attn_mega_prefill")   return "reuse_r1";
+    return {};
+}
+
+// Parse Mega-NVFP4 Verify (`B in {2,4,8,16}`) and Prefill (`T=1024/2048/4096`) manifest entries.
+bool try_parse_mega_entry(const std::string &              entry_key,
+                          const std::string &              k_val,
+                          int                              rows,
+                          int                              world,
+                          const std::string &              filename,
+                          const dsv41_neulink_patch_meta & nl_meta,
+                          dsv41_aot_manifest &             out) {
+    const size_t rpos = k_val.rfind("_r");
+    if (rpos == std::string::npos || rpos + 2 >= k_val.size()) return false;
+    int rank = -1;
+    if (!parse_rank_suffix(k_val, k_val.substr(0, rpos + 2), rank) || rank < 0 || rank >= world) {
+        return false;
+    }
+    std::string stem = k_val.substr(0, rpos);
+    auto store_mega = [&](const std::string & role, bool is_prefill) {
+        dsv41_neulink_patch_meta m = nl_meta;
+        m.neulink_fused            = true;
+        if (m.parity.empty())   m.parity   = "mega";
+        if (m.sym_slot.empty()) m.sym_slot = "mega";
+        if (m.patch_table.empty()) m.patch_table = filename + ".patch_table.txt";
+        out.mega_rank_roles[(size_t) rank][role]        = filename;
+        out.mega_rank_neulink_meta[(size_t) rank][role] = std::move(m);
+        out.has_neulink_fused = true;
+        if (is_prefill) out.has_mega_prefill = true;
+        else            out.has_mega_verify  = true;
+        ++out.mapped_entries;
+    };
+
+    // 1. Mega-Prefill MoE (T=2048)
+    if ((stem == "mega_prefill_moe" || stem == "moe_mega_prefill") && (rows == 2048 || rows == 0)) {
+        store_mega("mega_prefill_moe", /*is_prefill=*/true);
+        return true;
+    }
+    // 2. Mega-Prefill Attn (T=1024)
+    if (stem.rfind("mega_prefill_attn_", 0) == 0) {
+        const std::string arch = normalize_mega_prefill_arch(stem.substr(18));
+        if (!arch.empty()) {
+            store_mega("mega_prefill_attn_" + arch, /*is_prefill=*/true);
+            return true;
+        }
+    }
+    if (const std::string arch = normalize_mega_prefill_arch(stem); !arch.empty()) {
+        store_mega("mega_prefill_attn_" + arch, /*is_prefill=*/true);
+        return true;
+    }
+    // 3. Mega-Verify (B in {2,4,8,16}, req_rows in {4,8} -> T = B * req_rows in {8,16,32,64,128}).
+    // Canonical keys from compile_master_mega_aot.py: k={stem}_r{rank}|B={B}|T={B*req_rows}.
+    int         batch_b  = 0;
+    int         req_rows = 0;
+    std::string kv_val;
+    if (parse_kv_token(entry_key, "B", kv_val)) batch_b  = std::atoi(kv_val.c_str());
+    if (parse_kv_token(entry_key, "R", kv_val)) req_rows = std::atoi(kv_val.c_str());
+    auto valid_b = [](int b) { return b == 2 || b == 4 || b == 8 || b == 16; };
+    auto resolve_req_rows = [&](int b, bool stem_v8) -> int {
+        if (req_rows == 4 || req_rows == 8) return req_rows;
+        if (b > 0 && rows > 0 && (rows % b) == 0 && (rows / b == 4 || rows / b == 8)) return rows / b;
+        return stem_v8 ? 8 : 4;
+    };
+    auto make_verify_role = [](const std::string & arch, int b, int rr) {
+        return "mega_verify_" + arch + "_b" + std::to_string(b) + (rr == 8 ? "_v8" : "");
+    };
+    {
+        std::string sub     = (stem.rfind("mega_verify_", 0) == 0) ? stem.substr(12) : stem;
+        bool        stem_v8 = false;
+        auto strip_ver = [&]() {
+            if (sub.size() > 3 && (sub.compare(sub.size() - 3, 3, "_v8") == 0 || sub.compare(sub.size() - 3, 3, "_r8") == 0)) {
+                stem_v8 = true;
+                sub.resize(sub.size() - 3);
+            } else if (sub.size() > 3 && (sub.compare(sub.size() - 3, 3, "_v4") == 0 || sub.compare(sub.size() - 3, 3, "_r4") == 0)) {
+                sub.resize(sub.size() - 3);
+            }
+        };
+        strip_ver();
+        for (int cand_b : { 16, 8, 4, 2 }) {
+            const std::string bsfx = "_b" + std::to_string(cand_b);
+            if (sub.size() > bsfx.size() && sub.compare(sub.size() - bsfx.size(), bsfx.size(), bsfx) == 0) {
+                if (batch_b == 0) batch_b = cand_b;
+                sub.resize(sub.size() - bsfx.size());
+                break;
+            }
+        }
+        strip_ver();
+        if (batch_b == 0 && rows > 0) {
+            const int div = stem_v8 ? 8 : 4;
+            if ((rows % div) == 0 && valid_b(rows / div)) batch_b = rows / div;
+        }
+        const int         rr   = resolve_req_rows(batch_b, stem_v8);
+        const std::string arch = normalize_mega_verify_arch(sub);
+        if (!arch.empty() && valid_b(batch_b) && (rr == 4 || rr == 8)) {
+            store_mega(make_verify_role(arch, batch_b, rr), /*is_prefill=*/false);
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv41_aot_manifest & out) {
@@ -255,6 +400,8 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
     if (world <= 0) world = 1;
     out.rank_roles.resize((size_t) world);
     out.rank_neulink_meta.resize((size_t) world);
+    out.mega_rank_roles.resize((size_t) world);
+    out.mega_rank_neulink_meta.resize((size_t) world);
 
     extract_json_int(json_text, "schema_version", out.schema_version);
     extract_json_int(json_text, "contexts", out.context_len);
@@ -302,7 +449,9 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                 extract_json_string_after(json_text, obj_open, "neulink_parity", nl_meta.parity, obj_close);
                 extract_json_string_after(json_text, obj_open, "neulink_sym_slot", nl_meta.sym_slot, obj_close);
                 extract_json_string_after(json_text, obj_open, "patch_table", nl_meta.patch_table, obj_close);
+                extract_json_int_after(json_text, obj_open, "patch_sites", nl_meta.patch_sites, obj_close);
             }
+            extract_json_int_after(json_text, obj_open, "slot_cap", nl_meta.slot_cap, obj_close);
             auto record_nl_meta = [&](int rank_idx, const std::string & role_name, const std::string & fallback_parity) {
                 if (!nl_meta.neulink_fused) return;
                 dsv41_neulink_patch_meta m = nl_meta;
@@ -317,6 +466,13 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
             };
 
             std::string k_val, t_val, mode_val;
+            if (parse_kv_token(entry_key, "k", k_val)) {
+                const int rows = parse_kv_token(entry_key, "T", t_val) ? std::atoi(t_val.c_str()) : 0;
+                if (try_parse_mega_entry(entry_key, k_val, rows, world, filename, nl_meta, out)) {
+                    pos = obj_close + 1;
+                    continue;
+                }
+            }
             if (parse_kv_token(entry_key, "k", k_val) && parse_kv_token(entry_key, "T", t_val)) {
                 const int rows = std::atoi(t_val.c_str());
                 if (rows == 2048) {
@@ -623,6 +779,10 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
         pos = obj_close + 1;
     }
 
+    const bool has_explicit_2d_false =
+        (json_text.find("\"rep_weights_2d\": false") != std::string::npos) ||
+        (json_text.find("\"rep_weights_2d\":false") != std::string::npos);
+    out.mega_rep_weights_2d = out.has_mega_prefill && !has_explicit_2d_false;
     return out.mapped_entries > 0;
 }
 
@@ -644,14 +804,68 @@ dsv41_weight_precision dsv41_resolve_precision_from_env() {
     return dsv41_weight_precision::NVFP4;
 }
 
-int dsv41_adaptive_draft_k(int active_seqs, int user_n_max) {
+bool dsv41_mb_mega_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MB_MEGA");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
+int dsv41_mb_mega_req_rows_env() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MB_REQ_ROWS");
+    if (!e || !e[0]) return 0;
+    const int v = std::atoi(e);
+    return (v == 4 || v == 8) ? v : 0;
+}
+
+int dsv41_fixed_draft_k_env() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_FIXED_DRAFT_K");
+    if (!e || !e[0]) return 0;
+    const int v = std::atoi(e);
+    return (v == 3 || v == 5 || v == 7) ? v : 0;
+}
+
+bool dsv41_mega_prefill_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_PREFILL");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
+bool dsv41_ced_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_CED");
+    if (!e || !e[0]) return true;
+    return e[0] != '0';
+}
+
+std::string dsv41_resolve_mega_dir(const std::string & base_dir) {
+    if (const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_DIR"); e && e[0]) {
+        return std::string(e);
+    }
+    if (!base_dir.empty()) {
+        const std::string sub = (base_dir.back() == '/') ? (base_dir + "mega_nvfp4") : (base_dir + "/mega_nvfp4");
+        std::ifstream probe(sub + "/manifest.json");
+        if (probe.good()) return sub;
+    }
+    return {};
+}
+
+int dsv41_adaptive_draft_k(int active_seqs, int user_n_max, bool mb_mega_active,
+                           int mb_req_rows, int mb_max_seqs) {
+    if (active_seqs <= 1) {
+        const int max_cap = (user_n_max > DSV41_DSPARK_BLOCK_SIZE) ? 7 : DSV41_DSPARK_BLOCK_SIZE;
+        int       k       = std::clamp(user_n_max, 0, max_cap);
+        const int fixed_k = dsv41_fixed_draft_k_env();
+        if (fixed_k > 0) k = std::min(k, fixed_k);
+        return k;
+    }
+    if (mb_mega_active) {
+        const int seq_cap = std::max(8, mb_max_seqs);
+        if (active_seqs > seq_cap) return 0;
+        const int rr = (mb_req_rows >= 8) ? 8 : 4;
+        return std::clamp(user_n_max, 0, rr - 1);
+    }
     if (active_seqs > 8) return 0;
-    const bool allow_2pass = (active_seqs <= 1) && (user_n_max > DSV41_DSPARK_BLOCK_SIZE);
-    const int  max_cap     = allow_2pass ? 7 : DSV41_DSPARK_BLOCK_SIZE;
-    const int  base_max    = std::clamp(user_n_max, 0, max_cap);
-    // Real-silicon Pareto (4xAX8860 7500M): C=1 k=5 (T=6) or k=7 (T=8 2-pass), C=2..4 k=3, C>=5 k=0.
-    const std::array<int, 4> tbl = { max_cap, 5, 3, 0 };
-    const int tier = (active_seqs <= 1) ? 0 : (active_seqs == 2 ? 1 : (active_seqs <= 4 ? 2 : 3));
+    const int base_max = std::clamp(user_n_max, 0, DSV41_DSPARK_BLOCK_SIZE);
+    // Legacy SB Pareto (N=2..8): {5, 3, 0}.
+    const std::array<int, 3> tbl = { 5, 3, 0 };
+    const int tier = (active_seqs == 2) ? 0 : (active_seqs <= 4 ? 1 : 2);
     return std::min(base_max, tbl[(size_t) tier]);
 }
 
@@ -761,6 +975,122 @@ const void * dsv41_dspark_draft_c_api() {
     return &g_dspark_c_api;
 }
 
+std::vector<dsv41_ready_step_group> dsv41_pack_ready_step_groups(
+    const std::vector<dsv41_ready_step_desc> & steps,
+    int                                        max_sb_rows,
+    int                                        max_mega_seqs,
+    int                                        max_sb_slots) {
+    std::vector<dsv41_ready_step_group> out;
+    if (steps.empty()) return out;
+
+    // Keep fallback 12-SB slot cap (e.g. 8) decoupled from Mega-Verify batch cap (e.g. B=16).
+    const int sb_slot_cap = std::max(1, max_sb_slots);
+    const int sb_cap      = std::max(1, max_sb_rows);
+    const int mega_cap    = std::clamp(max_mega_seqs, 0, DSV41_MAX_SLOTS);
+
+    std::vector<int> mega_idx;
+    std::vector<int> sb_idx;
+    mega_idx.reserve(steps.size());
+    sb_idx.reserve(steps.size());
+    for (int i = 0; i < (int) steps.size(); ++i) {
+        if (steps[(size_t) i].mega_eligible) mega_idx.push_back(i);
+        else sb_idx.push_back(i);
+    }
+
+    // Only peel out Mega-Verify groups when >= 2 eligible sequences can batch together.
+    if (mega_cap < 2 || mega_idx.size() < 2u) {
+        mega_idx.clear();
+        sb_idx.clear();
+        for (int i = 0; i < (int) steps.size(); ++i) sb_idx.push_back(i);
+    }
+
+    for (size_t off = 0; off < mega_idx.size(); ) {
+        const size_t rem = mega_idx.size() - off;
+        if (rem < 2u) {
+            sb_idx.push_back(mega_idx[off++]);
+            break;
+        }
+        const size_t take = std::min<size_t>((size_t) mega_cap, rem);
+        dsv41_ready_step_group g;
+        g.use_mega = true;
+        g.indices.reserve(take);
+        for (size_t k = 0; k < take; ++k) {
+            const int idx = mega_idx[off + k];
+            g.indices.push_back(idx);
+            g.span_rows += steps[(size_t) idx].valid_tokens;
+        }
+        out.push_back(std::move(g));
+        off += take;
+    }
+
+    for (size_t off = 0; off < sb_idx.size(); ) {
+        dsv41_ready_step_group g;
+        g.use_mega = false;
+        while (off < sb_idx.size()) {
+            const int idx = sb_idx[off];
+            const int act = steps[(size_t) idx].valid_tokens;
+            if (!g.indices.empty() && (g.span_rows + act > sb_cap || (int) g.indices.size() >= sb_slot_cap)) break;
+            g.indices.push_back(idx);
+            g.span_rows += act;
+            ++off;
+        }
+        out.push_back(std::move(g));
+    }
+    return out;
+}
+
+dsv41_macro_tail_plan dsv41_plan_macro_partial_tail(
+    int  start_pos,
+    int  n_tok,
+    int  consumed,
+    int  reserve_tail,
+    bool need_logits,
+    bool use_ced_macro,
+    bool can_dec_tail,
+    bool mega_full40_ready,
+    bool dspark_ready,
+    int  pos_lim_ced,
+    int  pos_lim_full,
+    int  k_sp4_partial_min,
+    int  k_ced_dec_tail_rows) {
+    dsv41_macro_tail_plan plan{};
+    const int pos_now   = start_pos + consumed;
+    const int pos_lim_p = use_ced_macro ? pos_lim_ced : pos_lim_full;
+    const int rem       = std::min(n_tok - consumed - reserve_tail, std::max(0, pos_lim_p - pos_now));
+    if (can_dec_tail) {
+        if (rem >= std::max(k_sp4_partial_min, k_ced_dec_tail_rows) && rem < 2048) {
+            plan.partial_n     = rem;
+            plan.ced_enc_only  = true;
+            plan.is_dec_tail   = true;
+            plan.dec_tail_rows = k_ced_dec_tail_rows;
+        }
+        return plan;
+    }
+    if (rem < k_sp4_partial_min || rem >= 2048) return plan;
+
+    const int  ced_rem  = n_tok - consumed - DSV41_CED_REPLAY_ROWS;
+    const bool use_pced = use_ced_macro && (!need_logits || ced_rem >= k_sp4_partial_min);
+    const int  p_lim    = std::max(0, (use_pced ? pos_lim_ced : pos_lim_full) - pos_now);
+    const int  rem_p    = std::min(rem, p_lim);
+
+    int partial_n = 0;
+    if (use_pced) {
+        partial_n = (std::min(rem_p, need_logits ? ced_rem : rem_p) / 2) * 2;
+    } else if (mega_full40_ready) {
+        // Mega-Prefill masks arbitrary even n_valid per token; leave 8 tokens for 1x T=8 DSpark seed + logits.
+        const int avail = (need_logits && dspark_ready)
+            ? std::min(rem_p, std::max(0, n_tok - consumed - k_ced_dec_tail_rows))
+            : rem_p;
+        partial_n = (avail / 2) * 2;
+    } else {
+        partial_n = (rem_p / 256) * 256;
+    }
+    if (partial_n < k_sp4_partial_min) return plan;
+    plan.partial_n    = partial_n;
+    plan.ced_enc_only = use_pced;
+    return plan;
+}
+
 int dsv41_kv_pool_capacity(int context_len, int max_bucket, int ratio) {
     const int eff_ratio = std::max(1, ratio);
     // Exact power-of-2 sizing avoids 2x KV pool over-allocation on 64K/128K/256K contexts.
@@ -783,9 +1113,12 @@ dsv41_batched_attn_meta dsv41_build_batched_attn_meta(const std::vector<dsv41_ba
                                                       int                                         context_len,
                                                       int                                         max_bucket,
                                                       bool                                        use_carry_pool,
-                                                      int                                         pool_slots) {
+                                                      int                                         pool_slots,
+                                                      int                                         carry_pool_slots) {
     dsv41_batched_attn_meta out;
-    const int ps        = std::clamp(pool_slots, 1, DSV41_MAX_SLOTS);
+    const int  ps       = std::clamp(pool_slots, 1, DSV41_MAX_SLOTS);
+    const int  cp_ps    = (carry_pool_slots > 0) ? carry_pool_slots : ps;
+    const bool remap_cp = (cp_ps < ps);
     const int T         = std::max(1, bucket_rows);
     const int swa_trash = ps * DSV41_SWA_RING_SLOTS;
     out.bucket_rows     = T;
@@ -845,18 +1178,20 @@ dsv41_batched_attn_meta dsv41_build_batched_attn_meta(const std::vector<dsv41_ba
                 }
             }
         } else if (use_carry_pool) {
-            // Hardware carry_pool (attention_batched_opt_carry): M == T, all_val = concat(carry_pool[0..7], new[0..T-1]).
-            // Any odd position p completes pair (p-1, p) without replaying p-1.
+            // Hardware carry_pool (attention_batched_opt_carry): M == T, all_val = concat(carry_pool[0..cp_ps-1], new[0..T-1]).
+            // When pool_slots > compiled carry_pool_slots (e.g. -np 16 on 8-slot 12-SB), item ii maps to scratch carry_pool[ii].
             int m = 0;
-            for (const auto & it : items) {
-                const int sl = std::clamp(it.slot_id, 0, ps - 1);
+            for (size_t ii = 0; ii < items.size(); ++ii) {
+                const auto & it         = items[ii];
+                const int    sl         = std::clamp(it.slot_id, 0, ps - 1);
+                const int    carry_slot = remap_cp ? std::min<int>((int) ii, cp_ps - 1) : sl;
                 for (int k = 0; k < it.active_rows && m < M; ++k) {
                     const int r = it.dst_row_off + k;
                     if (r < 0 || r >= T) continue;
                     const int p = out.positions[(size_t) r];
                     if (((p + 1) % 2) == 0) {
-                        rm.pair_a_idx[(size_t) m]      = (k == 0) ? sl : (ps + r - 1);
-                        rm.pair_b_idx[(size_t) m]      = ps + r;
+                        rm.pair_a_idx[(size_t) m]      = (k == 0) ? carry_slot : (cp_ps + r - 1);
+                        rm.pair_b_idx[(size_t) m]      = cp_ps + r;
                         rm.main_write_dest[(size_t) m] = sl * cap + std::clamp(p / 2, 0, cap - 1);
                         rm.pair_rope_pos[(size_t) m]   = std::max(0, p - 1);
                         ++m;
@@ -892,6 +1227,36 @@ bool dsv41_load_aot_manifest_file(const std::string & path, int world, dsv41_aot
     std::ostringstream oss;
     oss << ifs.rdbuf();
     return dsv41_parse_aot_manifest_json(oss.str(), world, out);
+}
+
+bool dsv41_merge_mega_manifest_file(const std::string & mega_dir, int world, dsv41_aot_manifest & inout) {
+    if (mega_dir.empty()) return false;
+    const std::string mpath = (mega_dir.back() == '/')
+        ? (mega_dir + "manifest.json")
+        : (mega_dir + "/manifest.json");
+    dsv41_aot_manifest sub;
+    if (!dsv41_load_aot_manifest_file(mpath, world, sub)) return false;
+    if (!sub.has_mega_verify && !sub.has_mega_prefill) return false;
+    if ((int) inout.mega_rank_roles.size() < world) inout.mega_rank_roles.resize((size_t) world);
+    if ((int) inout.mega_rank_neulink_meta.size() < world) inout.mega_rank_neulink_meta.resize((size_t) world);
+    for (int r = 0; r < world; ++r) {
+        if (r < (int) sub.mega_rank_roles.size()) {
+            for (const auto & [role, fn] : sub.mega_rank_roles[(size_t) r]) {
+                inout.mega_rank_roles[(size_t) r][role] = fn;
+            }
+        }
+        if (r < (int) sub.mega_rank_neulink_meta.size()) {
+            for (const auto & [role, meta] : sub.mega_rank_neulink_meta[(size_t) r]) {
+                inout.mega_rank_neulink_meta[(size_t) r][role] = meta;
+            }
+        }
+    }
+    inout.mega_dir            = mega_dir;
+    inout.has_mega_verify     = inout.has_mega_verify || sub.has_mega_verify;
+    inout.has_mega_prefill    = inout.has_mega_prefill || sub.has_mega_prefill;
+    inout.mega_rep_weights_2d = inout.mega_rep_weights_2d || sub.mega_rep_weights_2d;
+    inout.has_neulink_fused   = true;
+    return true;
 }
 
 
