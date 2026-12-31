@@ -1,8 +1,8 @@
 // Mega-NVFP4 Unified 20L CED & Full-40L Prefill kernel loading, CMM allocation, and plan binding.
 //
-// Supports both T=2048 (2 x 1024-tok Attn + 1 x 2048-tok MoE) and T=4096 DDR-Accumulate MoE v2
-// (4 x 1024-tok Attn + 1 x 4096-tok MoE v2 sharing the exact same Attn handles with monotonically
-// increasing NeuLink sig_base = 1 + attn_sig_stride*l + step).
+// Supports T=2048 (2 x 1024 Attn + 1 x 2048 MoE), T=4096 (4 x 1024 Attn + 1 x 4096 MoE v2),
+// and opt-in T=8192 (8 x 1024 Attn + 1 x 8192 MoE v2) sharing the exact same Attn handles
+// with monotonically increasing NeuLink sig_base = 1 + sig_stride*l + step.
 #include "dsv41_mega_prefill.h"
 #include "dsv41_mega_common.h"
 #include "dsv41_internal.h"
@@ -26,7 +26,7 @@ const char * mega_prefill_arch_for_layer(int layer, bool has_swa_l0) {
 }
 
 // Match exchange.py:moe_exchange_stride_elems(local_moe, 5120) (32B-aligned per rank).
-// local_moe=512 (T=2048) -> 5,267,456 B/rank; local_moe=1024 (T=4096) -> 10,534,912 B/rank.
+// local_moe=512 (T=2048) -> 5,267,456 B; local_moe=1024 (T=4096) -> 10,534,912 B; local_moe=2048 (T=8192) -> 21,069,824 B.
 size_t mega_prefill_moe_rank_stride_bytes(int local_moe) {
     const size_t raw_i32 = (static_cast<size_t>(local_moe) * DSV41_HIDDEN) / 2u +
                            2u * static_cast<size_t>(local_moe) * 6u;
@@ -91,6 +91,9 @@ bool alloc_mega_prefill_bufs(mc_device_runtime & rt, int rank, int n_steps, int 
     const size_t cmb_b = loc * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
     const size_t s_i32 = sub * sizeof(int32_t), s_rot = sub * 32u * sizeof(float);
 
+    pf.dev_r2_slot.fill(-1); pf.dev_r2_live.fill(0); pf.dev_r2_trash.fill(-1);
+    pf.dev_r1_slot.fill(-1); pf.dev_r1_live.fill(0); pf.dev_r1_trash.fill(-1);
+    pf.dev_swa_key     = {};
     pf.allocated_steps = n_steps; pf.slot_cap_r2 = slot_cap_r2; pf.slot_cap_r1 = slot_cap_r1;
     pf.res_a_slab      = rt.alloc(rank, static_cast<size_t>(n_steps) * res_b);
     pf.emb_in          = has_emb_bcast4 ? rt.alloc(rank, static_cast<size_t>(n_steps) * loc * DSV41_HIDDEN * sizeof(uint16_t)) : mc_buffer{};
@@ -269,18 +272,19 @@ bool bind_mega_prefill_moe_call(mc_device_runtime & rt, const dsv41_persistent_k
 }
 
 bool bind_mega_pf_emb_bcast4_calls(const mc_kernel_handle * k_eb, dsv41_mega_prefill_bufs & pf,
-                                   int max_steps, std::array<dsv41_kernel_call, 2> & out_calls) {
+                                   int max_steps,
+                                   std::array<dsv41_kernel_call, DSV41_MEGA_PF_MAX_BCAST_SLABS> & out_calls) {
     out_calls = {};
     if (!k_eb) return false;
-    const size_t emb_half_b = (size_t) DSV41_MEGA_PF_LOCAL_MOE * DSV41_HIDDEN * sizeof(uint16_t);
-    const size_t res_half_b = (size_t) DSV41_MEGA_PF_LOCAL_MOE * DSV41_HC_STREAMS * DSV41_HIDDEN * sizeof(uint16_t);
-    const int    n_slabs    = (max_steps >= 4) ? 2 : 1;
+    const size_t emb_slab_b = (size_t) DSV41_MEGA_PF_LOCAL_MOE * DSV41_HIDDEN * sizeof(uint16_t);
+    const size_t res_slab_b = (size_t) DSV41_MEGA_PF_LOCAL_MOE * DSV41_HC_STREAMS * DSV41_HIDDEN * sizeof(uint16_t);
+    const int    n_slabs    = std::clamp(max_steps / DSV41_MEGA_PF_SUB_STEPS, 1, DSV41_MEGA_PF_MAX_BCAST_SLABS);
     for (int i = 0; i < n_slabs; ++i) {
         const std::map<std::string, mc_io_tensor> in_eb  = {
-            { "emb_in",       { static_cast<uint8_t *>(pf.emb_in.ptr)     + (size_t) i * emb_half_b, emb_half_b } },
+            { "emb_in",       { static_cast<uint8_t *>(pf.emb_in.ptr)     + (size_t) i * emb_slab_b, emb_slab_b } },
         };
         const std::map<std::string, mc_io_tensor> out_eb = {
-            { "residual_out", { static_cast<uint8_t *>(pf.res_a_slab.ptr) + (size_t) i * res_half_b, res_half_b } },
+            { "residual_out", { static_cast<uint8_t *>(pf.res_a_slab.ptr) + (size_t) i * res_slab_b, res_slab_b } },
         };
         if (!dsv41_bind_named_io(*k_eb, in_eb, out_eb, out_calls[(size_t) i], 0)) {
             out_calls = {};
@@ -290,12 +294,24 @@ bool bind_mega_pf_emb_bcast4_calls(const mc_kernel_handle * k_eb, dsv41_mega_pre
     return true;
 }
 
+bool bind_mega_pf_attn_steps(mc_device_runtime & rt, const dsv41_persistent_kv_pool & ka,
+                             const dsv41_rank_weights * rw, void * dummy_p, int gr, int layer,
+                             int n_steps, const mc_kernel_handle * handles,
+                             dsv41_mega_prefill_bufs & pf, dsv41_kernel_call * out_calls) {
+    for (int step = 0; step < n_steps; ++step) {
+        if (!bind_mega_prefill_attn_call(rt, ka, rw, dummy_p, gr, layer, step, n_steps,
+                                         handles[step], pf, out_calls[step])) return false;
+    }
+    return true;
+}
+
 bool instantiate_mega_pf_layers(mc_device_runtime & rt, int gr, int n_layers, bool has_swa_l0, bool has_40l,
-                                bool has_moe_4096, const std::string & base_dir,
+                                bool has_moe_4096, bool has_moe_8192, const std::string & base_dir,
                                 const std::map<std::string, std::string> & rmap,
                                 const std::map<std::string, dsv41_neulink_patch_meta> & mmap,
                                 bool is_sim, dsv41_mega_prefill_state & st) {
-    const int max_steps  = has_moe_4096 ? DSV41_MEGA_PF_MAX_SUB_STEPS : DSV41_MEGA_PF_SUB_STEPS;
+    const int max_steps  = has_moe_8192 ? DSV41_MEGA_PF_SUB_STEPS_8192
+                         : (has_moe_4096 ? DSV41_MEGA_PF_SUB_STEPS_4096 : DSV41_MEGA_PF_SUB_STEPS);
     const int sig_stride = max_steps;
     std::map<std::string, std::pair<std::vector<uint8_t>, std::string>> tmpl_cache;
     std::map<std::string, int>                                          sites_cache;
@@ -320,6 +336,7 @@ bool instantiate_mega_pf_layers(mc_device_runtime & rt, int gr, int n_layers, bo
     };
     if (!ensure_tmpl("mega_prefill_moe")) return false;
     if (has_moe_4096 && !ensure_tmpl("mega_prefill_moe_4096")) return false;
+    if (has_moe_8192 && !ensure_tmpl("mega_prefill_moe_8192")) return false;
 
     for (int l = 0; l < n_layers; ++l) {
         const std::string arole = std::string("mega_prefill_attn_") + mega_prefill_arch_for_layer(l, has_swa_l0);
@@ -333,6 +350,10 @@ bool instantiate_mega_pf_layers(mc_device_runtime & rt, int gr, int n_layers, bo
         if (!inst_role("mega_prefill_moe", "mega_prefill_moe_l" + std::to_string(l), moe_sb, st.moe_handles[(size_t) l])) return false;
         if (has_moe_4096 &&
             !inst_role("mega_prefill_moe_4096", "mega_prefill_moe_4096_l" + std::to_string(l), moe_sb, st.moe_4096_handles[(size_t) l])) {
+            return false;
+        }
+        if (has_moe_8192 &&
+            !inst_role("mega_prefill_moe_8192", "mega_prefill_moe_8192_l" + std::to_string(l), moe_sb, st.moe_8192_handles[(size_t) l])) {
             return false;
         }
     }
@@ -350,17 +371,22 @@ bool dsv41_rank_engine::load_mega_prefill_kernels() {
     if (!has_role("mega_prefill_moe") || !has_role("mega_prefill_attn_swa") ||
         !has_role("mega_prefill_attn_full") || !has_role("mega_prefill_attn_reuse_r2")) return true;
 
-    const bool        has_swa_l0   = has_role("mega_prefill_attn_swa_l0");
-    const bool        has_pub      = has_role("mega_prefill_attn_publish");
-    const bool        has_40l      = has_pub && has_role("mega_prefill_attn_reindex") && has_role("mega_prefill_attn_reuse_r1");
-    const bool        has_moe_4096 = has_role("mega_prefill_moe_4096") && dsv41_mega_prefill_t4096_env_enabled();
-    const int         n_layers     = has_40l ? DSV41_LAYERS : (has_pub ? 21 : 20);
-    const bool        is_sim       = (rt_.kind() == mc_backend_kind::HOST_SIM);
-    const std::string base_dir     = !cfg_.mega_dir.empty() ? cfg_.mega_dir : cfg_.dir;
+    const bool   has_swa_l0       = has_role("mega_prefill_attn_swa_l0");
+    const bool   has_pub          = has_role("mega_prefill_attn_publish");
+    const bool   has_40l          = has_pub && has_role("mega_prefill_attn_reindex") && has_role("mega_prefill_attn_reuse_r1");
+    const bool   has_moe_4096     = has_role("mega_prefill_moe_4096") && dsv41_mega_prefill_t4096_env_enabled();
+    const size_t need_partial_8k  = static_cast<size_t>(DSV41_MEGA_PF_CHUNK_ROWS_8192 + 1) * DSV41_HIDDEN * sizeof(uint16_t);
+    const size_t need_pkt_8k      = 4u * mega_prefill_moe_rank_stride_bytes(DSV41_MEGA_PF_LOCAL_MOE_8192);
+    const bool   shmem_fits_8192  = (rt_.shmem_moe_partial_bytes() >= need_partial_8k) &&
+                                    (rt_.shmem_mega_moe_pkt_bytes() >= need_pkt_8k);
+    const bool   has_moe_8192     = has_role("mega_prefill_moe_8192") && dsv41_mega_prefill_t8192_env_enabled() && shmem_fits_8192;
+    const int    n_layers         = has_40l ? DSV41_LAYERS : (has_pub ? 21 : 20);
+    const bool   is_sim           = (rt_.kind() == mc_backend_kind::HOST_SIM);
+    const std::string base_dir    = !cfg_.mega_dir.empty() ? cfg_.mega_dir : cfg_.dir;
     release_mega_prefill();
     mega_prefill_ = std::make_unique<dsv41_mega_prefill_state>();
 
-    if (!instantiate_mega_pf_layers(rt_, shard_rank(0), n_layers, has_swa_l0, has_40l, has_moe_4096,
+    if (!instantiate_mega_pf_layers(rt_, shard_rank(0), n_layers, has_swa_l0, has_40l, has_moe_4096, has_moe_8192,
                                     base_dir, rmap, mmap, is_sim, *mega_prefill_)) {
         release_mega_prefill();
         return true;
@@ -371,13 +397,16 @@ bool dsv41_rank_engine::load_mega_prefill_kernels() {
     mega_prefill_->slot_cap_r1     = (sb_r1 >= 4u) ? static_cast<int>(sb_r1 / 4u) : 131072;
     mega_prefill_->loaded_20l      = true;         mega_prefill_->has_l20_pub    = has_pub;
     mega_prefill_->loaded_40l      = has_40l;      mega_prefill_->has_moe_4096   = has_moe_4096;
-    mega_prefill_->max_sub_steps   = has_moe_4096 ? DSV41_MEGA_PF_MAX_SUB_STEPS : DSV41_MEGA_PF_SUB_STEPS;
+    mega_prefill_->has_moe_8192    = has_moe_8192;
+    mega_prefill_->max_sub_steps   = has_moe_8192 ? DSV41_MEGA_PF_SUB_STEPS_8192
+                                   : (has_moe_4096 ? DSV41_MEGA_PF_SUB_STEPS_4096 : DSV41_MEGA_PF_SUB_STEPS);
     mega_prefill_->rep_weights_2d  = cfg_.mega_rep_weights_2d;
     mega_prefill_->n_layers_loaded = n_layers;
     if (shard_rank(0) == 0) {
-        std::fprintf(stderr, "[dsv41-mega] Loaded Mega-Prefill (%dL, ced20=%d, full40=%d, t4096=%d, pub_kv=%d, rep2d=%d, cap_r2=%d, cap_r1=%d)\n",
-                     n_layers, 1, has_40l ? 1 : 0, has_moe_4096 ? 1 : 0, mega_prefill_->has_l20_pub_kv ? 1 : 0,
-                     mega_prefill_->rep_weights_2d ? 1 : 0, mega_prefill_->slot_cap_r2, mega_prefill_->slot_cap_r1);
+        std::fprintf(stderr, "[dsv41-mega] Loaded Mega-Prefill (%dL, ced20=%d, full40=%d, t4096=%d, t8192=%d, pub_kv=%d, rep2d=%d, cap_r2=%d, cap_r1=%d)\n",
+                     n_layers, 1, has_40l ? 1 : 0, has_moe_4096 ? 1 : 0, has_moe_8192 ? 1 : 0,
+                     mega_prefill_->has_l20_pub_kv ? 1 : 0, mega_prefill_->rep_weights_2d ? 1 : 0,
+                     mega_prefill_->slot_cap_r2, mega_prefill_->slot_cap_r1);
     }
     return true;
 }
@@ -387,6 +416,7 @@ void dsv41_rank_engine::release_mega_prefill() {
     free_mega_prefill_bufs(rt_, mega_prefill_->bufs);
     for (int s = DSV41_MEGA_PF_MAX_SUB_STEPS - 1; s >= 0; --s) rt_.unload_kernel(mega_prefill_->l20_pub_kv_handles[(size_t) s]);
     for (int l = DSV41_LAYERS - 1; l >= 0; --l) {
+        rt_.unload_kernel(mega_prefill_->moe_8192_handles[(size_t) l]);
         rt_.unload_kernel(mega_prefill_->moe_4096_handles[(size_t) l]);
         rt_.unload_kernel(mega_prefill_->moe_handles[(size_t) l]);
         for (int s = DSV41_MEGA_PF_MAX_SUB_STEPS - 1; s >= 0; --s) rt_.unload_kernel(mega_prefill_->attn_handles[(size_t) l][(size_t) s]);
@@ -403,6 +433,12 @@ bool dsv41_rank_engine::mega_prefill_ready(bool ced_only) const {
 bool dsv41_rank_engine::mega_prefill_4096_ready(bool ced_only) const {
     if (mp_active()) return ced_only ? (mp_->caps().mega_prefill_4096_20l_ready != 0) : (mp_->caps().mega_prefill_4096_40l_ready != 0);
     if (!mega_prefill_ || !mega_prefill_->has_moe_4096) return false;
+    return ced_only ? mega_prefill_->loaded_20l : mega_prefill_->loaded_40l;
+}
+
+bool dsv41_rank_engine::mega_prefill_8192_ready(bool ced_only) const {
+    if (mp_active()) return ced_only ? (mp_->caps().mega_prefill_8192_20l_ready != 0) : (mp_->caps().mega_prefill_8192_40l_ready != 0);
+    if (!mega_prefill_ || !mega_prefill_->has_moe_8192) return false;
     return ced_only ? mega_prefill_->loaded_20l : mega_prefill_->loaded_40l;
 }
 
@@ -435,31 +471,32 @@ bool dsv41_rank_engine::build_mega_prefill_plan() {
     const int                  gr      = shard_rank(0);
 
     for (int l = 0; l < mega_prefill_->n_layers_loaded; ++l) {
-        for (int step = 0; step < DSV41_MEGA_PF_SUB_STEPS; ++step) {
-            if (!bind_mega_prefill_attn_call(rt_, kv_all_[0], rw, dummy_p, gr, l, step, DSV41_MEGA_PF_SUB_STEPS,
-                                             mega_prefill_->attn_handles[(size_t) l][(size_t) step], pf,
-                                             mega_prefill_->attn_calls[(size_t) l][(size_t) step])) return false;
-        }
-        if (!bind_mega_prefill_moe_call(rt_, kv_all_[0], rw, dummy_p, l, mega_prefill_->moe_handles[(size_t) l],
+        const auto * ah = mega_prefill_->attn_handles[(size_t) l].data();
+        if (!bind_mega_pf_attn_steps(rt_, kv_all_[0], rw, dummy_p, gr, l, DSV41_MEGA_PF_SUB_STEPS, ah, pf,
+                                     mega_prefill_->attn_calls[(size_t) l].data()) ||
+            !bind_mega_prefill_moe_call(rt_, kv_all_[0], rw, dummy_p, l, mega_prefill_->moe_handles[(size_t) l],
                                         mega_prefill_->moe_calls[(size_t) l])) return false;
-        if (!mega_prefill_->has_moe_4096) continue;
-        for (int step = 0; step < DSV41_MEGA_PF_MAX_SUB_STEPS; ++step) {
-            if (!bind_mega_prefill_attn_call(rt_, kv_all_[0], rw, dummy_p, gr, l, step, DSV41_MEGA_PF_MAX_SUB_STEPS,
-                                             mega_prefill_->attn_handles[(size_t) l][(size_t) step], pf,
-                                             mega_prefill_->attn_4096_calls[(size_t) l][(size_t) step])) return false;
-        }
-        if (!bind_mega_prefill_moe_call(rt_, kv_all_[0], rw, dummy_p, l, mega_prefill_->moe_4096_handles[(size_t) l],
-                                        mega_prefill_->moe_4096_calls[(size_t) l])) return false;
+        if (mega_prefill_->has_moe_4096 &&
+            (!bind_mega_pf_attn_steps(rt_, kv_all_[0], rw, dummy_p, gr, l, DSV41_MEGA_PF_SUB_STEPS_4096, ah, pf,
+                                      mega_prefill_->attn_4096_calls[(size_t) l].data()) ||
+             !bind_mega_prefill_moe_call(rt_, kv_all_[0], rw, dummy_p, l, mega_prefill_->moe_4096_handles[(size_t) l],
+                                         mega_prefill_->moe_4096_calls[(size_t) l]))) return false;
+        if (mega_prefill_->has_moe_8192 &&
+            (!bind_mega_pf_attn_steps(rt_, kv_all_[0], rw, dummy_p, gr, l, DSV41_MEGA_PF_SUB_STEPS_8192, ah, pf,
+                                      mega_prefill_->attn_8192_calls[(size_t) l].data()) ||
+             !bind_mega_prefill_moe_call(rt_, kv_all_[0], rw, dummy_p, l, mega_prefill_->moe_8192_handles[(size_t) l],
+                                         mega_prefill_->moe_8192_calls[(size_t) l]))) return false;
     }
-    for (int step = 0; mega_prefill_->has_l20_pub_kv && step < DSV41_MEGA_PF_SUB_STEPS; ++step) {
-        if (!bind_mega_prefill_attn_call(rt_, kv_all_[0], rw, dummy_p, gr, 20, step, DSV41_MEGA_PF_SUB_STEPS,
-                                         mega_prefill_->l20_pub_kv_handles[(size_t) step], pf,
-                                         mega_prefill_->l20_pub_kv_calls[(size_t) step])) return false;
-    }
-    for (int step = 0; mega_prefill_->has_l20_pub_kv && mega_prefill_->has_moe_4096 && step < DSV41_MEGA_PF_MAX_SUB_STEPS; ++step) {
-        if (!bind_mega_prefill_attn_call(rt_, kv_all_[0], rw, dummy_p, gr, 20, step, DSV41_MEGA_PF_MAX_SUB_STEPS,
-                                         mega_prefill_->l20_pub_kv_handles[(size_t) step], pf,
-                                         mega_prefill_->l20_pub_kv_4096_calls[(size_t) step])) return false;
+    if (mega_prefill_->has_l20_pub_kv) {
+        const auto * lh = mega_prefill_->l20_pub_kv_handles.data();
+        if (!bind_mega_pf_attn_steps(rt_, kv_all_[0], rw, dummy_p, gr, 20, DSV41_MEGA_PF_SUB_STEPS, lh, pf,
+                                     mega_prefill_->l20_pub_kv_calls.data())) return false;
+        if (mega_prefill_->has_moe_4096 &&
+            !bind_mega_pf_attn_steps(rt_, kv_all_[0], rw, dummy_p, gr, 20, DSV41_MEGA_PF_SUB_STEPS_4096, lh, pf,
+                                     mega_prefill_->l20_pub_kv_4096_calls.data())) return false;
+        if (mega_prefill_->has_moe_8192 &&
+            !bind_mega_pf_attn_steps(rt_, kv_all_[0], rw, dummy_p, gr, 20, DSV41_MEGA_PF_SUB_STEPS_8192, lh, pf,
+                                     mega_prefill_->l20_pub_kv_8192_calls.data())) return false;
     }
     mega_prefill_->plan_ready = true;
     return true;
@@ -488,10 +525,11 @@ bool dsv41_rank_engine::eager_prepare_prefill_plans() {
         }
         if (rt_.kind() != mc_backend_kind::HOST_SIM && !rt_.sync(0)) return false;
         if (shard_rank(0) == 0) {
-            std::fprintf(stderr, "[dsv41-mega] Eager prefill plan ready (emb_bcast4=%d, pub_kv=%d, t4096=%d)\n",
+            std::fprintf(stderr, "[dsv41-mega] Eager prefill plan ready (emb_bcast4=%d, pub_kv=%d, t4096=%d, t8192=%d)\n",
                          mega_prefill_->emb_bcast4_calls[0].handle ? 1 : 0,
                          mega_prefill_->has_l20_pub_kv ? 1 : 0,
-                         mega_prefill_->has_moe_4096 ? 1 : 0);
+                         mega_prefill_->has_moe_4096 ? 1 : 0,
+                         mega_prefill_->has_moe_8192 ? 1 : 0);
         }
         return true;
     }

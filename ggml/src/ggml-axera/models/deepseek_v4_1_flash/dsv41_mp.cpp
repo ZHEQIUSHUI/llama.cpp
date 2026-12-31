@@ -79,6 +79,8 @@ void refresh_caps_from_engine(const dsv41_rank_engine & eng, dsv41_mp_caps & c) 
     c.mega_prefill_40l_ready      = eng.mega_prefill_ready(/*ced_only=*/false) ? 1u : 0u;
     c.mega_prefill_4096_20l_ready = eng.mega_prefill_4096_ready(/*ced_only=*/true) ? 1u : 0u;
     c.mega_prefill_4096_40l_ready = eng.mega_prefill_4096_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_8192_20l_ready = eng.mega_prefill_8192_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_8192_40l_ready = eng.mega_prefill_8192_ready(/*ced_only=*/false) ? 1u : 0u;
     c.mega_prefill_max_pos_ced    = eng.mega_prefill_max_pos(/*ced_only=*/true);
     c.mega_prefill_max_pos_40l    = eng.mega_prefill_max_pos(/*ced_only=*/false);
 }
@@ -243,16 +245,21 @@ bool dsv41_mp_coordinator::spawn_and_init(const dsv41_engine_config & cfg,
                   static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count() & 0xfffffffULL));
     shm_name_ = name_buf;
 
-    const int fd = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    const int    emb_cap_rows = dsv41_mega_prefill_t8192_env_enabled() ? DSV41_MP_MAX_EMB_ROWS_T8192 : DSV41_MP_MAX_EMB_ROWS;
+    const size_t shm_bytes    = dsv41_mp_shm_total_bytes(emb_cap_rows);
+    const int    fd           = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) return false;
-    if (ftruncate(fd, (off_t) sizeof(dsv41_mp_shm)) != 0) { close(fd); shm_unlink(shm_name_.c_str()); return false; }
-    void * mem = mmap(nullptr, sizeof(dsv41_mp_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ftruncate(fd, (off_t) shm_bytes) != 0) { close(fd); shm_unlink(shm_name_.c_str()); return false; }
+    void * mem = mmap(nullptr, shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (mem == MAP_FAILED) { shm_unlink(shm_name_.c_str()); return false; }
 
-    shm_ = new (mem) dsv41_mp_shm();
-    shm_->world       = world_;
-    shm_->max_slots   = std::clamp(cfg.max_slots, 1, DSV41_MAX_SLOTS);
+    shm_bytes_            = shm_bytes;
+    shm_                  = new (mem) dsv41_mp_shm();
+    shm_->world           = world_;
+    shm_->max_slots       = std::clamp(cfg.max_slots, 1, DSV41_MAX_SLOTS);
+    shm_->emb_cap_rows    = emb_cap_rows;
+    shm_->shm_total_bytes = static_cast<uint64_t>(shm_bytes);
     shm_->double_buf  = cfg.double_buf ? 1u : 0u;
     shm_->prefer_axcl = cfg.prefer_axcl ? 1u : 0u;
     for (int r = 0; r < DSV41_MP_MAX_RANKS; ++r) shm_->ring_dev[r] = r;
@@ -345,7 +352,11 @@ void dsv41_mp_coordinator::shutdown() {
         }
     }
     pids_.clear();
-    if (shm_) { munmap(shm_, sizeof(dsv41_mp_shm)); shm_ = nullptr; }
+    if (shm_) {
+        munmap(shm_, shm_bytes_ > 0 ? shm_bytes_ : sizeof(dsv41_mp_shm));
+        shm_       = nullptr;
+        shm_bytes_ = 0;
+    }
     if (!shm_name_.empty()) {
         shm_unlink((shm_name_ + "_ar").c_str());
         shm_unlink(shm_name_.c_str());
@@ -409,12 +420,15 @@ bool dsv41_mp_coordinator::run_macro_prefill_2048_all_ranks_slot(int slot_id, in
                                                                  int context_len, bool in_graph_comm,
                                                                  bool ced_enc_only, int sp4_flags) {
     if (!shm_ || !emb_2048_bf16) return false;
-    const int chunk_rows = ((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0) ? 4096 : 2048;
-    const int raw_nv     = (sp4_flags >> 8) & 0xFFF;
-    const int n_valid    = (raw_nv > 0) ? std::min(chunk_rows, raw_nv) : chunk_rows;
-    std::memcpy(shm_->emb_bf16, emb_2048_bf16, (size_t) n_valid * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+    const int chunk_rows = ((sp4_flags & DSV41_SP4_FLAG_MEGA_T8192) != 0) ? 8192
+                         : (((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0) ? 4096 : 2048);
+    if (chunk_rows > shm_->emb_cap_rows) return false;
+    const int  raw_nv  = (sp4_flags >> 8) & 0xFFF;
+    const int  n_valid = (raw_nv > 0) ? std::min(chunk_rows, raw_nv) : chunk_rows;
+    uint16_t * emb_dst = shm_->emb_bf16_data();
+    std::memcpy(emb_dst, emb_2048_bf16, (size_t) n_valid * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
     if (n_valid < chunk_rows) {
-        std::memset(shm_->emb_bf16 + (size_t) n_valid * (size_t) DSV41_HIDDEN, 0,
+        std::memset(emb_dst + (size_t) n_valid * (size_t) DSV41_HIDDEN, 0,
                     (size_t) (chunk_rows - n_valid) * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
     }
     shm_->arg_i0 = slot_id; shm_->arg_i1 = start_pos; shm_->arg_i2 = context_len; shm_->arg_i3 = sp4_flags;
@@ -438,9 +452,9 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
                                             std::vector<dsv41_row_topk> * out_topk,
                                             int start_sb_group, int tail_slice_off) {
     if (!shm_ || items.empty() || (int) items.size() > DSV41_MAX_SLOTS ||
-        bucket_rows <= 0 || bucket_rows > DSV41_MP_MAX_EMB_ROWS) return false;
+        bucket_rows <= 0 || bucket_rows > shm_->emb_cap_rows) return false;
     if (emb_bf16) {
-        std::memcpy(shm_->emb_bf16, emb_bf16, (size_t) bucket_rows * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+        std::memcpy(shm_->emb_bf16_data(), emb_bf16, (size_t) bucket_rows * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
     }
     shm_->arg_i0 = bank;        shm_->arg_i1 = bucket_rows;
     shm_->arg_i2 = bucket_idx;  shm_->arg_i3 = context_len;
@@ -474,11 +488,11 @@ bool dsv41_mp_coordinator::run_mb_mega_verify(int bank, int batch_b, int req_row
                                               std::vector<dsv41_row_topk> * out_topk) {
     const int rr         = (req_rows == 8) ? 8 : 4;
     const int total_rows = batch_b * rr;
-    if (!shm_ || items.empty() || (int) items.size() > batch_b || total_rows <= 0 || total_rows > DSV41_MP_MAX_EMB_ROWS) {
+    if (!shm_ || items.empty() || (int) items.size() > batch_b || total_rows <= 0 || total_rows > shm_->emb_cap_rows) {
         return false;
     }
     if (req_major_emb_bf16) {
-        std::memcpy(shm_->emb_bf16, req_major_emb_bf16, (size_t) total_rows * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+        std::memcpy(shm_->emb_bf16_data(), req_major_emb_bf16, (size_t) total_rows * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
     }
     shm_->arg_i0 = bank;
     shm_->arg_i1 = batch_b;
@@ -544,7 +558,7 @@ bool dsv41_mp_coordinator::dump_slot_kv_chunk(int slot_id, int swa_rows, const i
                                               size_t byte_off, void * dst, size_t nbytes,
                                               bool * out_carry_valid, int * out_carry_committed) {
     if (!shm_ || !dst) return false;
-    const size_t max_chunk = sizeof(shm_->emb_bf16);
+    const size_t max_chunk = shm_->emb_bf16_bytes();
     uint8_t *    out_p     = static_cast<uint8_t *>(dst);
     size_t done = 0;
     bool cv = false; int cc = -1;
@@ -555,7 +569,7 @@ bool dsv41_mp_coordinator::dump_slot_kv_chunk(int slot_id, int swa_rows, const i
         shm_->state_byte_off = (uint64_t) (byte_off + done);
         shm_->state_nbytes   = (uint64_t) cur;
         if (!dispatch_cmd(dsv41_mp_cmd::DUMP_SLOT_KV_CHUNK)) return false;
-        if (cur > 0) std::memcpy(out_p + done, shm_->emb_bf16, cur);
+        if (cur > 0) std::memcpy(out_p + done, shm_->emb_bf16_data(), cur);
         cv = (shm_->arg_i3 != 0); cc = shm_->arg_i4;
         done += cur;
         if (nbytes == 0) break;
@@ -569,12 +583,12 @@ bool dsv41_mp_coordinator::load_slot_kv_chunk(int slot_id, int swa_rows, const i
                                               size_t byte_off, const void * src, size_t nbytes,
                                               bool finalize, bool carry_valid, int carry_committed) {
     if (!shm_ || (!src && nbytes > 0)) return false;
-    const size_t max_chunk = sizeof(shm_->emb_bf16);
+    const size_t max_chunk = shm_->emb_bf16_bytes();
     const uint8_t * in_p = static_cast<const uint8_t *>(src);
     size_t done = 0;
     while (done < nbytes || (nbytes == 0 && done == 0)) {
         const size_t cur = std::min(max_chunk, nbytes - done);
-        if (cur > 0) std::memcpy(shm_->emb_bf16, in_p + done, cur);
+        if (cur > 0) std::memcpy(shm_->emb_bf16_data(), in_p + done, cur);
         shm_->arg_i0 = slot_id; shm_->arg_i1 = swa_rows;
         shm_->arg_i3 = carry_valid ? 1 : 0; shm_->arg_i4 = carry_committed;
         shm_->arg_b0 = (finalize && (done + cur >= nbytes)) ? 1u : 0u;
@@ -608,7 +622,13 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
 
     const int fd = shm_open(shm_name, O_RDWR, 0600);
     if (fd < 0) return 3;
-    void * mem = mmap(nullptr, sizeof(dsv41_mp_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS))) {
+        close(fd);
+        return 3;
+    }
+    const size_t shm_bytes = static_cast<size_t>(st.st_size);
+    void * mem = mmap(nullptr, shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (mem == MAP_FAILED) return 3;
     auto * shm = static_cast<dsv41_mp_shm *>(mem);
@@ -617,7 +637,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
         auto pb = [&]() { dsv41_mp_worker_barrier(shm, world); };
         const bool ok = mc_device_runtime::probe_shmem_1hop_peers(rank, world, shm->shmem_uid, pb, shm->topo_1hop[rank], &shm->hw_probe[rank]);
         if (!ok) shm->init_failed.store(1u, std::memory_order_release);
-        munmap(shm, sizeof(dsv41_mp_shm));
+        munmap(shm, shm_bytes);
         return ok ? 0 : 7;
     }
 
@@ -649,7 +669,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
     dsv41_safetensors_index ckpt_idx;
     if (!ckpt_dir.empty() && !ckpt_idx.load_dir(ckpt_dir)) {
         shm->init_failed.store(1u, std::memory_order_release);
-        munmap(shm, sizeof(dsv41_mp_shm)); return 4;
+        munmap(shm, shm_bytes); return 4;
     }
 
     dsv41_rank_engine eng;
@@ -660,7 +680,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
         std::fprintf(stderr, "[dsv41-mp-worker r=%d dev=%d] AXSHMEM-NeuLink init failed\n", rank, shm->ring_dev[rank]);
         eng.release();
         shm->init_failed.store(1u, std::memory_order_release);
-        munmap(shm, sizeof(dsv41_mp_shm));
+        munmap(shm, shm_bytes);
         return 5;
     }
 
@@ -688,7 +708,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
             eng.release();
             shm->cmd_ok_mask.fetch_or(1u << (uint32_t) rank, std::memory_order_release);
             shm->done_mask.fetch_or(1u << (uint32_t) rank, std::memory_order_release);
-            munmap(shm, sizeof(dsv41_mp_shm));
+            munmap(shm, shm_bytes);
             return 0;
         }
 
@@ -716,10 +736,10 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                     ok = false;
                 } else if (eng.mega_prefill_ready(ced_only)) {
                     ok = eng.run_mega_prefill_2048_mp_worker(
-                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, ced_only, barrier_fn, pf_flags);
+                        shm->arg_i0, shm->arg_i1, shm->emb_bf16_data(), shm->arg_i2, ced_only, barrier_fn, pf_flags);
                 } else if (eng.sp4_prefill_2048_ready()) {
                     ok = eng.run_macro_prefill_2048_sp4_mp_worker(
-                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, ced_only, barrier_fn, pf_flags);
+                        shm->arg_i0, shm->arg_i1, shm->emb_bf16_data(), shm->arg_i2, ced_only, barrier_fn, pf_flags);
                 } else {
                     ok = false;
                 }
@@ -744,7 +764,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 if (start_g > 0) {
                     ok = eng.upload_ced_dec_tail_slice(bank, slice_off, b_rows);
                 } else if (has_emb) {
-                    ok = eng.upload_input_bf16_slot(bank, shm->emb_bf16, b_rows, &local_sched);
+                    ok = eng.upload_input_bf16_slot(bank, shm->emb_bf16_data(), b_rows, &local_sched);
                 }
                 if (ok) ok = eng.prepare_batched_step_state(its, b_rows, ctx_len, &local_sched, carry);
                 const bool run_dspark = want_st && tails;
@@ -805,7 +825,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 tio.out_staged_seed = shm->staged_seed_bf16;
                 int lm_rows = total_rows, mp_rows = total_rows;
                 ok = eng.run_mb_mega_verify_mp_worker(
-                    bank, batch_b, req_r, shm->emb_bf16, its, ctx_len, tails, want_st && tails,
+                    bank, batch_b, req_r, shm->emb_bf16_data(), its, ctx_len, tails, want_st && tails,
                     barrier_fn, lm_rows, mp_rows, &tio);
                 break;
             }
@@ -839,14 +859,14 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 if (rank == 0) {
                     bool cv = false; int cc = -1;
                     ok = eng.dump_slot_kv_chunk(shm->arg_i0, shm->arg_i1, shm->state_src_rows,
-                                                (size_t) shm->state_byte_off, shm->emb_bf16,
+                                                (size_t) shm->state_byte_off, shm->emb_bf16_data(),
                                                 (size_t) shm->state_nbytes, &cv, &cc);
                     shm->arg_i3 = cv ? 1 : 0; shm->arg_i4 = cc;
                 }
                 break;
             case dsv41_mp_cmd::LOAD_SLOT_KV_CHUNK:
                 ok = eng.load_slot_kv_chunk(shm->arg_i0, shm->arg_i1, shm->state_src_rows,
-                                            (size_t) shm->state_byte_off, shm->emb_bf16,
+                                            (size_t) shm->state_byte_off, shm->emb_bf16_data(),
                                             (size_t) shm->state_nbytes, shm->arg_b0 != 0,
                                             shm->arg_i3 != 0, shm->arg_i4, nullptr);
                 break;

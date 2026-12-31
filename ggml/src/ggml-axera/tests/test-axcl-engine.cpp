@@ -3,6 +3,7 @@
 #include "../core/comm.h"
 #include "../core/multichip_sched.h"
 #include "../models/deepseek_v4_1_flash/dsv41_engine.h"
+#include "../models/deepseek_v4_1_flash/dsv41_mp.h"
 #include "../models/deepseek_v4_1_flash/dsv41_plan.h"
 
 #include <atomic>
@@ -483,8 +484,10 @@ int main() {
         cfg.mega_rep_weights_2d = true;
         cfg.mega_rank_roles.resize(1);
         cfg.mega_rank_neulink_meta.resize(1);
+        // Ensure default T8192=OFF keeps T=4096 behavior even when manifest provides mega_prefill_moe_8192.
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
         const char * kRoles[] = {
-            "mega_prefill_moe", "mega_prefill_moe_4096",
+            "mega_prefill_moe", "mega_prefill_moe_4096", "mega_prefill_moe_8192",
             "mega_prefill_attn_swa", "mega_prefill_attn_swa_l0",
             "mega_prefill_attn_full", "mega_prefill_attn_reuse_r2",
             "mega_prefill_attn_publish", "mega_prefill_attn_publish_kv",
@@ -502,6 +505,9 @@ int main() {
         assert(eng.mega_prefill_ready(/*ced_only=*/false));
         assert(eng.mega_prefill_4096_ready(/*ced_only=*/true));
         assert(eng.mega_prefill_4096_ready(/*ced_only=*/false));
+        assert(!eng.mega_prefill_8192_ready(/*ced_only=*/true));
+        assert(!eng.mega_prefill_8192_ready(/*ced_only=*/false));
+        assert(eng.runtime().shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytes);
         assert(eng.mega_prefill_max_pos(/*ced_only=*/true) == 262144);
         assert(eng.mega_prefill_max_pos(/*ced_only=*/false) == 131072);
         assert(eng.init_persistent_kv_pool(4096, 32, 2));
@@ -557,6 +563,62 @@ int main() {
         assert(eng_no4k.mega_prefill_ready(true) && eng_no4k.mega_prefill_ready(false));
         assert(!eng_no4k.mega_prefill_4096_ready(true) && !eng_no4k.mega_prefill_4096_ready(false));
         unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T4096");
+        // (i) T=8192 opt-in (GGML_AXERA_DSV41_MEGA_PREFILL_T8192=1): 224 MiB shmem, 80 MiB MP SHM staging,
+        //     4x emb_bcast4_512 slabs, 20L CED (188+4=192) & 40L Full-Depth (360+4=364), plus T=4096 & T=2048 handoff.
+        assert((dsv41_mp_shm_emb_offset_bytes() % 64u) == 0u);
+        assert(dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS_T8192) - dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS) ==
+               4096u * 5120u * sizeof(uint16_t));
+        assert(!run_pf(0, 0, 4096, true, 1 | 2 | 4 | DSV41_SP4_FLAG_MEGA_T8192));  // rejected when T8192=0
+
+        setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192", "1", 1);
+        {
+            dsv41_engine_config cfg8k = cfg;
+            cfg8k.role_files["sp4_emb_bcast4_t512"] = "sp4_emb_bcast4_512.axmodel";
+            dsv41_rank_engine eng8k;
+            assert(eng8k.init_runtime_only(cfg8k));
+            assert(eng8k.init_mp_shmem(uid, "", nullptr));
+            assert(eng8k.runtime().shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytesT8192);
+            assert(eng8k.runtime().shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytesT8192);
+            assert(eng8k.runtime().shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytesT8192);
+            assert(eng8k.load_all_kernels());
+            assert(eng8k.mega_prefill_ready(true) && eng8k.mega_prefill_ready(false));
+            assert(eng8k.mega_prefill_4096_ready(true) && eng8k.mega_prefill_4096_ready(false));
+            assert(eng8k.mega_prefill_8192_ready(true) && eng8k.mega_prefill_8192_ready(false));
+            assert(eng8k.init_persistent_kv_pool(4096, 32, 2));
+            assert(eng8k.eager_prepare_prefill_plans());
+
+            std::atomic<int> l8_all{ 0 }, l8_pub{ 0 }, l8_m8k{ 0 }, l8_m4k{ 0 }, l8_eb{ 0 };
+            eng8k.runtime().set_sim_executor([&](const mc_kernel_handle & kh, uint32_t,
+                                                 const std::vector<mc_io_tensor> &,
+                                                 const std::vector<mc_io_tensor> &) {
+                l8_all.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("publish_kv") != std::string::npos) l8_pub.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("mega_prefill_moe_8192_") != std::string::npos) l8_m8k.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("mega_prefill_moe_4096_") != std::string::npos) l8_m4k.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("sp4_emb_bcast4") != std::string::npos) l8_eb.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            });
+
+            std::vector<uint16_t> emb8k(8192u * 5120u, 0x3C00u);
+            auto run_pf8 = [&](int pos, int nv, bool ced, int flags_extra) {
+                l8_all = 0; l8_pub = 0; l8_m8k = 0; l8_m4k = 0; l8_eb = 0;
+                const int nv_enc = (nv == 8192 || nv == 4096) ? 0 : (nv & 0xFFF);
+                return eng8k.run_mega_prefill_2048_mp_worker(0, pos, emb8k.data(), 262144, ced, nullptr, (nv_enc << 8) | flags_extra);
+            };
+            // 20L CED T=8192: 4 emb_bcast4 + 160 Attn + 20 MoE_8192 + 8 L20 pub_kv = 192 (+ CED dec tail=128).
+            assert(run_pf8(0, 8192, true, 1 | 2 | 4 | (128 << 20) | DSV41_SP4_FLAG_MEGA_T8192));
+            assert(l8_eb == 4 && l8_pub == 8 && l8_m8k == 20 && l8_m4k == 0 && l8_all == 192);
+            // 40L Full-Depth T=8192: 4 emb_bcast4 + 320 Attn + 40 MoE_8192 = 364.
+            assert(run_pf8(0, 8192, false, 1 | 4 | DSV41_SP4_FLAG_MEGA_T8192));
+            assert(l8_eb == 4 && l8_m8k == 40 && l8_m4k == 0 && l8_all == 364);
+            // Same engine seamlessly runs T=4096 (2+160+40=202) and T=2048 tail (1+80+40=121).
+            assert(run_pf8(8192, 4096, false, 4 | DSV41_SP4_FLAG_MEGA_T4096));
+            assert(l8_eb == 2 && l8_m8k == 0 && l8_m4k == 40 && l8_all == 202);
+            assert(run_pf8(12288, 512, false, 2 | 4));
+            assert(l8_eb == 1 && l8_m8k == 0 && l8_m4k == 0 && l8_all == 121);
+            eng8k.release();
+        }
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
         unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL");
         std::printf("[PASS] test_mega_prefill_full40_pos_gt0_and_seq_rm\n");
     }

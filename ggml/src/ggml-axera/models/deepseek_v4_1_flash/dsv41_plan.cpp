@@ -325,13 +325,17 @@ bool try_parse_mega_entry(const std::string &              entry_key,
         ++out.mapped_entries;
     };
 
-    // 1. Mega-Prefill MoE (T=2048) and DDR-Accumulate MoE v2 (T=4096)
+    // 1. Mega-Prefill MoE (T=2048) and DDR-Accumulate MoE v2 (T=4096 / T=8192)
     if ((stem == "mega_prefill_moe" || stem == "moe_mega_prefill") && (rows == 2048 || rows == 0)) {
         store_mega("mega_prefill_moe", /*is_prefill=*/true);
         return true;
     }
     if ((stem == "mega_prefill_moe" || stem == "moe_mega_prefill" || stem == "moe_mega_prefill_v2") && rows == 4096) {
         store_mega("mega_prefill_moe_4096", /*is_prefill=*/true);
+        return true;
+    }
+    if ((stem == "mega_prefill_moe" || stem == "moe_mega_prefill" || stem == "moe_mega_prefill_v2") && rows == 8192) {
+        store_mega("mega_prefill_moe_8192", /*is_prefill=*/true);
         return true;
     }
     // 2. Mega-Prefill Attn (T=1024)
@@ -838,6 +842,11 @@ bool dsv41_mega_prefill_t4096_env_enabled() {
     return e[0] != '0';
 }
 
+bool dsv41_mega_prefill_t8192_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
 bool dsv41_ced_env_enabled() {
     const char * e = std::getenv("GGML_AXERA_DSV41_CED");
     if (!e || !e[0]) return true;
@@ -1046,6 +1055,42 @@ std::vector<dsv41_ready_step_group> dsv41_pack_ready_step_groups(
         }
         out.push_back(std::move(g));
     }
+    return out;
+}
+
+dsv41_mega_wave_choice dsv41_select_mega_prefill_wave(
+    int  pos_now,
+    int  rem_now,
+    int  reserve_tail,
+    bool need_logits,
+    bool use_ced_macro,
+    bool can_dec_tail,
+    int  ced_margin,
+    int  pos_lim_ced,
+    int  pos_lim_full,
+    bool ready_8192_ced,
+    bool ready_8192_full,
+    bool ready_4096_ced,
+    bool ready_4096_full,
+    int  max_pipe_wave) {
+    dsv41_mega_wave_choice out{};
+    if ((pos_now & 1) != 0 || rem_now < 2048 + reserve_tail) return out;
+
+    auto try_wave = [&](int rows, bool ready_ced, bool ready_full, int flag) -> bool {
+        if (rows > max_pipe_wave || rem_now < rows + reserve_tail) return false;
+        const bool ced = can_dec_tail || (use_ced_macro && (!need_logits || rem_now >= rows + ced_margin));
+        const int  lim = ced ? pos_lim_ced : pos_lim_full;
+        if (pos_now + rows > lim) return false;
+        if (!(ced ? ready_ced : ready_full)) return false;
+        out.wave_rows     = rows;
+        out.ced_enc_only  = ced;
+        out.sp4_size_flag = flag;
+        return true;
+    };
+
+    if (try_wave(8192, ready_8192_ced, ready_8192_full, DSV41_SP4_FLAG_MEGA_T8192)) return out;
+    if (try_wave(4096, ready_4096_ced, ready_4096_full, DSV41_SP4_FLAG_MEGA_T4096)) return out;
+    (void) try_wave(2048, /*ready_ced=*/true, /*ready_full=*/true, 0);
     return out;
 }
 

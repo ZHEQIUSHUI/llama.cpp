@@ -1,4 +1,4 @@
-// Mega-NVFP4 Prefill wave staging & execution (T=2048 [2x1024 Attn -> 1x2048 MoE] & T=4096 [4x1024 Attn -> 1x4096 MoE v2]).
+// Mega-NVFP4 Prefill wave staging & execution (T=2048, T=4096 & opt-in T=8192 [8x1024 Attn -> 1x8192 MoE v2]).
 #include "dsv41_mega_prefill.h"
 #include "dsv41_internal.h"
 
@@ -177,11 +177,14 @@ bool stage_mega_pf_odd_carry_async(
 
 bool stage_mega_pf_embeddings_async(mc_device_runtime & rt, int gr, int n_valid, int n_steps,
                                     const uint16_t * emb_bf16,
-                                    const std::array<dsv41_kernel_call, 2> & emb_bcast4_calls,
+                                    const std::array<dsv41_kernel_call, DSV41_MEGA_PF_MAX_BCAST_SLABS> & emb_bcast4_calls,
                                     dsv41_mega_prefill_bufs & pf) {
     const size_t h = DSV41_HIDDEN, h_b = h * sizeof(uint16_t), loc = DSV41_MEGA_PF_LOCAL_ATTN, sub_b = loc * h_b;
-    const int    n_slabs  = (n_steps >= 4) ? 2 : 1;
-    const bool   use_bcast = emb_bcast4_calls[0].handle != nullptr && (n_slabs == 1 || emb_bcast4_calls[1].handle != nullptr);
+    const int    n_slabs = std::clamp(n_steps / DSV41_MEGA_PF_SUB_STEPS, 1, DSV41_MEGA_PF_MAX_BCAST_SLABS);
+    bool         use_bcast = true;
+    for (int i = 0; i < n_slabs; ++i) {
+        if (emb_bcast4_calls[(size_t) i].handle == nullptr) { use_bcast = false; break; }
+    }
     if (use_bcast) {
         if (emb_bf16 && n_valid == n_steps * DSV41_MEGA_PF_SUB_ROWS) {
             for (int s = 0; s < n_steps; ++s) {
@@ -217,6 +220,25 @@ bool stage_mega_pf_embeddings_async(mc_device_runtime & rt, int gr, int n_valid,
         if (!dsv41_mega_pf_upload_async(rt, pf.res_a[s].ptr, h_res.data(), pf.res_a[s].bytes)) return false;
     }
     return true;
+}
+
+const dsv41_kernel_call & select_mega_pf_attn_call(
+    const dsv41_mega_prefill_state & st, int layer, int step, int n_steps, bool is_ced_l20) {
+    if (is_ced_l20 && st.has_l20_pub_kv) {
+        if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192) return st.l20_pub_kv_8192_calls[(size_t) step];
+        if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096) return st.l20_pub_kv_4096_calls[(size_t) step];
+        return st.l20_pub_kv_calls[(size_t) step];
+    }
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192) return st.attn_8192_calls[(size_t) layer][(size_t) step];
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096) return st.attn_4096_calls[(size_t) layer][(size_t) step];
+    return st.attn_calls[(size_t) layer][(size_t) step];
+}
+
+const dsv41_kernel_call & select_mega_pf_moe_call(
+    const dsv41_mega_prefill_state & st, int layer, int n_steps) {
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_8192) return st.moe_8192_calls[(size_t) layer];
+    if (n_steps == DSV41_MEGA_PF_SUB_STEPS_4096) return st.moe_4096_calls[(size_t) layer];
+    return st.moe_calls[(size_t) layer];
 }
 
 }  // namespace
@@ -312,11 +334,14 @@ bool dsv41_rank_engine::stage_mega_prefill_ced_dec_tail(int gr, int n_valid, int
 bool dsv41_rank_engine::run_mega_prefill_2048_mp_worker(int slot_id, int start_pos, uint16_t * shm_emb_bf16,
                                                         int context_len, bool ced_enc_only,
                                                         const std::function<void()> & barrier, int sp4_flags) {
-    const bool use_t4096 = (sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0;
-    if (!(use_t4096 ? mega_prefill_4096_ready(ced_enc_only) : mega_prefill_ready(ced_enc_only)) ||
-        !build_mega_prefill_plan()) return false;
+    const bool use_t8192  = (sp4_flags & DSV41_SP4_FLAG_MEGA_T8192) != 0;
+    const bool use_t4096  = !use_t8192 && ((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0);
+    const bool mode_ready = use_t8192 ? mega_prefill_8192_ready(ced_enc_only)
+                          : (use_t4096 ? mega_prefill_4096_ready(ced_enc_only) : mega_prefill_ready(ced_enc_only));
+    if (!mode_ready || !build_mega_prefill_plan()) return false;
     const bool sp4_is_last  = (sp4_flags & 2) != 0;
-    const int  n_steps      = use_t4096 ? DSV41_MEGA_PF_MAX_SUB_STEPS : DSV41_MEGA_PF_SUB_STEPS;
+    const int  n_steps      = use_t8192 ? DSV41_MEGA_PF_SUB_STEPS_8192
+                            : (use_t4096 ? DSV41_MEGA_PF_SUB_STEPS_4096 : DSV41_MEGA_PF_SUB_STEPS);
     const int  chunk_rows   = n_steps * DSV41_MEGA_PF_SUB_ROWS;
     const int  n_valid_req  = (sp4_flags >> 8) & 0xFFF, dec_tail_req = (sp4_flags >> 20) & 0xFF;
     const int  n_valid      = (n_valid_req > 0 && n_valid_req <= chunk_rows) ? n_valid_req : chunk_rows;
@@ -347,9 +372,7 @@ bool dsv41_rank_engine::run_mega_prefill_2048_mp_worker(int slot_id, int start_p
         const bool is_ced_l20 = (ced_enc_only && l == 20);
         const int  full_fi    = (l == 2) ? 0 : (l == 8 ? 1 : (l == 14 ? 2 : -1));
         for (int step = 0; step < n_steps; ++step) {
-            const auto & ac = (is_ced_l20 && mega_prefill_->has_l20_pub_kv)
-                ? (use_t4096 ? mega_prefill_->l20_pub_kv_4096_calls[(size_t) step] : mega_prefill_->l20_pub_kv_calls[(size_t) step])
-                : (use_t4096 ? mega_prefill_->attn_4096_calls[(size_t) l][(size_t) step] : mega_prefill_->attn_calls[(size_t) l][(size_t) step]);
+            const auto & ac = select_mega_pf_attn_call(*mega_prefill_, l, step, n_steps, is_ced_l20);
             if (!ac.handle || !rt_.execute_raw(*ac.handle, ac.group, ac.inputs.data(), ac.inputs.size(),
                                                ac.outputs.data(), ac.outputs.size(), cfg_.async_stream)) {
                 std::fprintf(stderr, "[dsv41-mega] ERROR: Mega-Prefill Attn failed rank=%d T=%d L=%d step=%d\n",
@@ -360,7 +383,7 @@ bool dsv41_rank_engine::run_mega_prefill_2048_mp_worker(int slot_id, int start_p
             if (carry_mid_step && step == last_live_step && full_fi >= 0 && !save_carry_fi(full_fi)) return false;
         }
         if (is_ced_l20) continue;
-        const auto & mc = use_t4096 ? mega_prefill_->moe_4096_calls[(size_t) l] : mega_prefill_->moe_calls[(size_t) l];
+        const auto & mc = select_mega_pf_moe_call(*mega_prefill_, l, n_steps);
         if (!mc.handle || !rt_.execute_raw(*mc.handle, mc.group, mc.inputs.data(), mc.inputs.size(),
                                            mc.outputs.data(), mc.outputs.size(), cfg_.async_stream)) {
             std::fprintf(stderr, "[dsv41-mega] ERROR: Mega-Prefill MoE failed rank=%d T=%d L=%d\n", shard_rank(0), chunk_rows, l);

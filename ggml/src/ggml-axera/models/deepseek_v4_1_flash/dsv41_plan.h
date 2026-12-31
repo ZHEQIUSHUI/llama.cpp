@@ -87,9 +87,11 @@ bool                   dsv41_mb_mega_env_enabled();
 int                    dsv41_mb_mega_req_rows_env();
 int                    dsv41_fixed_draft_k_env();
 constexpr int DSV41_SP4_FLAG_MEGA_T4096 = (1 << 29);
+constexpr int DSV41_SP4_FLAG_MEGA_T8192 = (1 << 30);
 
 bool                   dsv41_mega_prefill_env_enabled();
 bool                   dsv41_mega_prefill_t4096_env_enabled();
+bool                   dsv41_mega_prefill_t8192_env_enabled();
 bool                   dsv41_ced_env_enabled();
 std::string            dsv41_resolve_mega_dir(const std::string & base_dir);
 int                    dsv41_adaptive_draft_k(int  active_seqs,
@@ -288,6 +290,30 @@ std::vector<dsv41_ready_step_group> dsv41_pack_ready_step_groups(
     int                                        max_sb_rows,
     int                                        max_mega_seqs,
     int                                        max_sb_slots = 8);
+
+struct dsv41_mega_wave_choice {
+    int  wave_rows     = 0;  // 8192, 4096, 2048, or 0 (none fits)
+    bool ced_enc_only  = false;
+    int  sp4_size_flag = 0;  // DSV41_SP4_FLAG_MEGA_T8192, DSV41_SP4_FLAG_MEGA_T4096, or 0
+};
+
+// Greedy Mega-Prefill wave selector: prefers T=8192 -> T=4096 -> T=2048 subject to remaining
+// tokens, position caps, CED replay margin, and pipelined embedding chunk boundaries.
+dsv41_mega_wave_choice dsv41_select_mega_prefill_wave(
+    int  pos_now,
+    int  rem_now,
+    int  reserve_tail,
+    bool need_logits,
+    bool use_ced_macro,
+    bool can_dec_tail,
+    int  ced_margin,
+    int  pos_lim_ced,
+    int  pos_lim_full,
+    bool ready_8192_ced,
+    bool ready_8192_full,
+    bool ready_4096_ced,
+    bool ready_4096_full,
+    int  max_pipe_wave = 8192);
 
 struct dsv41_macro_tail_plan {
     int  partial_n     = 0;

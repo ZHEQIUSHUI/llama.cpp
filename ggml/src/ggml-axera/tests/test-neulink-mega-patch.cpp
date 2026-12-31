@@ -269,6 +269,12 @@ void test_mega_verify_and_prefill_manifest_parsing_and_merge() {
           "neulink_fused": true,
           "patch_table": "prefill/moe_v2_t4096_r0.axmodel.patch_table.txt",
           "patch_sites": 80
+        },
+        "k=moe_mega_prefill_v2_r0|T=8192": {
+          "filename": "prefill/moe_v2_t8192_r0.axmodel",
+          "neulink_fused": true,
+          "patch_table": "prefill/moe_v2_t8192_r0.axmodel.patch_table.txt",
+          "patch_sites": 84
         }
       }
     })";
@@ -305,6 +311,8 @@ void test_mega_verify_and_prefill_manifest_parsing_and_merge() {
     CHECK(base_m.mega_rank_neulink_meta[0].at("mega_prefill_moe").patch_sites == 44);
     CHECK(base_m.mega_rank_roles[0].at("mega_prefill_moe_4096") == "prefill/moe_v2_t4096_r0.axmodel");
     CHECK(base_m.mega_rank_neulink_meta[0].at("mega_prefill_moe_4096").patch_sites == 80);
+    CHECK(base_m.mega_rank_roles[0].at("mega_prefill_moe_8192") == "prefill/moe_v2_t8192_r0.axmodel");
+    CHECK(base_m.mega_rank_neulink_meta[0].at("mega_prefill_moe_8192").patch_sites == 84);
     std::printf("[PASS] test_mega_verify_and_prefill_manifest_parsing_and_merge\n");
 }
 
@@ -597,6 +605,48 @@ static void test_v4_v8_adaptive_draft_k_and_carry_scratch_remap() {
     std::printf("[PASS] test_v4_v8_adaptive_draft_k_and_carry_scratch_remap\n");
 }
 
+static void test_mega_prefill_t8192_env_and_greedy_scheduler() {
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+    CHECK(!dsv41_mega_prefill_t8192_env_enabled());
+    setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192", "0", 1);
+    CHECK(!dsv41_mega_prefill_t8192_env_enabled());
+    setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192", "1", 1);
+    CHECK(dsv41_mega_prefill_t8192_env_enabled());
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+
+    auto run_greedy = [](int start_pos, int n_tok, int reserve_tail, bool need_logits,
+                         bool use_ced, bool can_dec_tail, bool r8k, bool r4k, int pipe_chunk) {
+        std::vector<int> waves;
+        int consumed = 0;
+        const int ced_margin = can_dec_tail ? 1 : DSV41_CED_REPLAY_ROWS;
+        while ((n_tok - consumed) >= 2048 + reserve_tail && ((start_pos + consumed) & 1) == 0) {
+            const int max_pw = pipe_chunk - (consumed % pipe_chunk);
+            const auto w = dsv41_select_mega_prefill_wave(
+                start_pos + consumed, n_tok - consumed, reserve_tail, need_logits, use_ced,
+                can_dec_tail, ced_margin, /*pos_lim_ced=*/262144, /*pos_lim_full=*/131072,
+                r8k, r8k, r4k, r4k, max_pw);
+            if (w.wave_rows <= 0) break;
+            if (w.wave_rows == 8192) CHECK(w.sp4_size_flag == DSV41_SP4_FLAG_MEGA_T8192);
+            else if (w.wave_rows == 4096) CHECK(w.sp4_size_flag == DSV41_SP4_FLAG_MEGA_T4096);
+            else CHECK(w.sp4_size_flag == 0);
+            waves.push_back(w.wave_rows);
+            consumed += w.wave_rows;
+        }
+        return waves;
+    };
+
+    // 16384 -> 2x8192 when T8192=1; 4x4096 when T8192=0.
+    CHECK(run_greedy(0, 16384, 0, true,  true,  true,  true,  true, 8192) == (std::vector<int>{ 8192, 8192 }));
+    CHECK(run_greedy(0, 16384, 0, true,  true,  true,  false, true, 4096) == (std::vector<int>{ 4096, 4096, 4096, 4096 }));
+    // 12288 -> 8192 + 4096; 6000 -> 4096 (+ 1904 partial tail); 32768 full-40L ubatch -> 4x8192.
+    CHECK(run_greedy(0, 12288, 0, true,  true,  true,  true,  true, 8192) == (std::vector<int>{ 8192, 4096 }));
+    CHECK(run_greedy(0,  6000, 0, true,  true,  true,  true,  true, 4096) == (std::vector<int>{ 4096 }));
+    CHECK(run_greedy(0, 32768, 0, false, false, false, true,  true, 8192) == (std::vector<int>{ 8192, 8192, 8192, 8192 }));
+    // Near 128K full-40L slot_cap_r1 boundary (start_pos=126976): 8192 exceeds 131072, cleanly picks 4096.
+    CHECK(run_greedy(126976, 16384, 1, true, false, false, true, true, 8192) == (std::vector<int>{ 4096 }));
+    std::printf("[PASS] test_mega_prefill_t8192_env_and_greedy_scheduler\n");
+}
+
 int main() {
     test_all_18_signals_and_9_buffer_aliases();
     test_mixed_set_imm_and_sig_imm_layer_instantiation();
@@ -607,6 +657,7 @@ int main() {
     test_macro_partial_tail_and_pipe_chunks();
     test_v4_v8_rank_major_bijection_and_manifest();
     test_v4_v8_adaptive_draft_k_and_carry_scratch_remap();
+    test_mega_prefill_t8192_env_and_greedy_scheduler();
     std::printf("ALL NEULINK MEGA PATCH & RUNTIME CONTRACT TESTS PASSED!\n");
     return 0;
 }

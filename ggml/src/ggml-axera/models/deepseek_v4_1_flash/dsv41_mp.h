@@ -9,10 +9,11 @@
 
 namespace axera {
 
-constexpr int DSV41_MP_MAX_RANKS     = 4;
-constexpr int DSV41_MP_MAX_EMB_ROWS  = 4096;
-constexpr int DSV41_MP_MAX_SEED_ROWS = 64;
-constexpr int DSV41_MP_MAX_TOP1_ROWS = 256;
+constexpr int DSV41_MP_MAX_RANKS          = 4;
+constexpr int DSV41_MP_MAX_EMB_ROWS       = 4096;
+constexpr int DSV41_MP_MAX_EMB_ROWS_T8192 = 8192;
+constexpr int DSV41_MP_MAX_SEED_ROWS      = 64;
+constexpr int DSV41_MP_MAX_TOP1_ROWS      = 256;
 
 enum class dsv41_mp_cmd : uint32_t {
     NONE = 0,
@@ -56,6 +57,8 @@ struct dsv41_mp_caps {
     uint8_t mega_prefill_40l_ready                      = 0;
     uint8_t mega_prefill_4096_20l_ready                 = 0;
     uint8_t mega_prefill_4096_40l_ready                 = 0;
+    uint8_t mega_prefill_8192_20l_ready                 = 0;
+    uint8_t mega_prefill_8192_40l_ready                 = 0;
     int32_t mega_prefill_max_pos_ced                    = 0;
     int32_t mega_prefill_max_pos_40l                    = 0;
 };
@@ -70,9 +73,11 @@ struct dsv41_mp_shm {
     std::atomic<uint32_t> bar_gen{ 0 };
 
     // Static bootstrap config written by parent before spawning workers.
-    int32_t world       = 4;
-    int32_t context_len = 4096;
-    int32_t max_slots   = 1;
+    int32_t  world           = 4;
+    int32_t  context_len     = 4096;
+    int32_t  max_slots       = 1;
+    int32_t  emb_cap_rows    = DSV41_MP_MAX_EMB_ROWS;
+    uint64_t shm_total_bytes = 0;
     uint8_t double_buf  = 0;
     uint8_t prefer_axcl = 1;
     uint8_t probe_mode  = 0;
@@ -132,10 +137,37 @@ struct dsv41_mp_shm {
 
     dsv41_mp_caps caps{};
 
-    // Activation & worker-isolated DSpark seed staging buffers.
-    uint16_t emb_bf16[(size_t) DSV41_MP_MAX_EMB_ROWS * (size_t) DSV41_HIDDEN]       = {};
+    // Worker-isolated DSpark seed staging buffer.
+    // Trailing dynamically-sized BF16 activation staging slab [emb_cap_rows, DSV41_HIDDEN] follows
+    // this header at dsv41_mp_shm_emb_offset_bytes() (40 MiB default / 80 MiB when T8192=1).
     uint16_t staged_seed_bf16[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS][DSV41_HIDDEN] = {};
+
+    size_t           emb_bf16_bytes() const;
+    uint16_t *       emb_bf16_data();
+    const uint16_t * emb_bf16_data() const;
 };
+
+inline constexpr size_t dsv41_mp_shm_emb_offset_bytes() {
+    return (sizeof(dsv41_mp_shm) + 63u) & ~size_t(63u);
+}
+
+inline size_t dsv41_mp_shm_total_bytes(int emb_cap_rows) {
+    const int rows = (emb_cap_rows > DSV41_MP_MAX_EMB_ROWS) ? DSV41_MP_MAX_EMB_ROWS_T8192 : DSV41_MP_MAX_EMB_ROWS;
+    return dsv41_mp_shm_emb_offset_bytes() +
+           static_cast<size_t>(rows) * static_cast<size_t>(DSV41_HIDDEN) * sizeof(uint16_t);
+}
+
+inline size_t dsv41_mp_shm::emb_bf16_bytes() const {
+    return static_cast<size_t>(emb_cap_rows) * static_cast<size_t>(DSV41_HIDDEN) * sizeof(uint16_t);
+}
+
+inline uint16_t * dsv41_mp_shm::emb_bf16_data() {
+    return reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(this) + dsv41_mp_shm_emb_offset_bytes());
+}
+
+inline const uint16_t * dsv41_mp_shm::emb_bf16_data() const {
+    return reinterpret_cast<const uint16_t *>(reinterpret_cast<const uint8_t *>(this) + dsv41_mp_shm_emb_offset_bytes());
+}
 
 void dsv41_mp_worker_barrier(dsv41_mp_shm * shm, int world);
 
@@ -189,8 +221,9 @@ public:
 private:
     bool dispatch_cmd(dsv41_mp_cmd cmd);
 
-    dsv41_mp_shm *   shm_   = nullptr;
-    int              world_ = 0;
+    dsv41_mp_shm *   shm_       = nullptr;
+    size_t           shm_bytes_ = 0;
+    int              world_     = 0;
     std::string      shm_name_;
     std::vector<int> pids_;
 };

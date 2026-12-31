@@ -775,10 +775,13 @@ void mc_device_runtime::teardown_shmem() {
         }
         shmem_sig_ = nullptr;
     }
-    sym_partial_bytes_ = 0;
-    shmem_attn_addrs_  = {};
-    shmem_moe_addrs_   = {};
-    shmem_active_      = false;
+    sym_heap_bytes_         = 0;
+    sym_partial_bytes_      = 0;
+    sym_moe_partial_bytes_  = 0;
+    sym_mega_moe_pkt_bytes_ = 0;
+    shmem_attn_addrs_       = {};
+    shmem_moe_addrs_        = {};
+    shmem_active_           = false;
 }
 
 void mc_device_runtime::finalize() {
@@ -1433,13 +1436,18 @@ bool mc_device_runtime::is_shmem_ptr(const void * ptr) const {
         return p >= b && p < b + len_bytes;
     };
     return in_range(sym_attn_partial_,  sym_partial_bytes_) ||
-           in_range(sym_moe_partial_,   kShmemMoePartialBytes) ||
+           in_range(sym_moe_partial_,   sym_moe_partial_bytes_) ||
            in_range(sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) ||
-           in_range(sym_mega_moe_pkt_,  kShmemMegaMoePktBytes) ||
+           in_range(sym_mega_moe_pkt_,  sym_mega_moe_pkt_bytes_) ||
            in_range(sym_mega_sync_buf_, kShmemMegaSyncBufBytes);
 }
 
 namespace {
+
+bool axcl_mega_prefill_t8192_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+    return e && e[0] == '1' && e[1] == '\0';
+}
 
 #if defined(__linux__)
 void probe_device_pcie_and_h2d_bw(void * axcl_so, int32_t dev_id, mc_hw_probe_info & hw) {
@@ -1662,6 +1670,13 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
         rk.ccl_use_shm = true;
     }
 
+    // Default T=4096 sizing: 144 MiB heap (44 MiB moe_partial + 44 MiB moe_pkt).
+    // Opt-in T=8192 sizing: 224 MiB heap (84 MiB moe_partial [8193x5120 BF16] + 84 MiB moe_pkt [4x2048 local rows], <256 MiB BAR).
+    const bool   enable_t8192       = axcl_mega_prefill_t8192_env_enabled();
+    const size_t heap_bytes         = enable_t8192 ? kShmemHeapBytesT8192 : kShmemHeapBytes;
+    const size_t moe_partial_bytes  = enable_t8192 ? kShmemMoePartialBytesT8192 : kShmemMoePartialBytes;
+    const size_t mega_moe_pkt_bytes = enable_t8192 ? kShmemMegaMoePktBytesT8192 : kShmemMegaMoePktBytes;
+
     if (kind_ != mc_backend_kind::AXCL) {
         auto alloc_sim_sym = [&](void *& out_ptr, size_t len_bytes) -> bool {
             if (posix_memalign(&out_ptr, kAlignBytes, len_bytes) != 0 || !out_ptr) return false;
@@ -1669,25 +1684,28 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
             return true;
         };
         if (!alloc_sim_sym(sym_attn_partial_,  kShmemPartialBytes) ||
-            !alloc_sim_sym(sym_moe_partial_,   kShmemMoePartialBytes) ||
+            !alloc_sim_sym(sym_moe_partial_,   moe_partial_bytes) ||
             !alloc_sim_sym(sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) ||
-            !alloc_sim_sym(sym_mega_moe_pkt_,  kShmemMegaMoePktBytes) ||
+            !alloc_sim_sym(sym_mega_moe_pkt_,  mega_moe_pkt_bytes) ||
             !alloc_sim_sym(sym_mega_sync_buf_, kShmemMegaSyncBufBytes)) {
             teardown_shmem();
             return false;
         }
-        sym_partial_bytes_ = kShmemPartialBytes;
-        shmem_attn_addrs_  = {};
-        shmem_moe_addrs_   = {};
+        sym_heap_bytes_         = heap_bytes;
+        sym_partial_bytes_      = kShmemPartialBytes;
+        sym_moe_partial_bytes_  = moe_partial_bytes;
+        sym_mega_moe_pkt_bytes_ = mega_moe_pkt_bytes;
+        shmem_attn_addrs_       = {};
+        shmem_moe_addrs_        = {};
         for (int p = 0; p < global_world; ++p) {
             const uint64_t base_p = 0x200000000ULL + (uint64_t) p * 0x10000000ULL;
             shmem_attn_addrs_.buf_pa_div32[p]           = (base_p + 0x0000000ULL) >> 5;
-            shmem_moe_addrs_.buf_pa_div32[p]            = (base_p + 0x4000000ULL) >> 5;
-            shmem_attn_addrs_.mega_attn_pkt_pa_div32[p] = (base_p + 0x6000000ULL) >> 5;
+            shmem_moe_addrs_.buf_pa_div32[p]            = (base_p + 0x2000000ULL) >> 5;
+            shmem_attn_addrs_.mega_attn_pkt_pa_div32[p] = (base_p + 0x7800000ULL) >> 5;
             shmem_moe_addrs_.mega_attn_pkt_pa_div32[p]  = shmem_attn_addrs_.mega_attn_pkt_pa_div32[p];
-            shmem_attn_addrs_.mega_moe_pkt_pa_div32[p]  = (base_p + 0x6400000ULL) >> 5;
+            shmem_attn_addrs_.mega_moe_pkt_pa_div32[p]  = (base_p + 0x8000000ULL) >> 5;
             shmem_moe_addrs_.mega_moe_pkt_pa_div32[p]   = shmem_attn_addrs_.mega_moe_pkt_pa_div32[p];
-            shmem_attn_addrs_.mega_sync_buf_pa_div32[p] = (base_p + 0x7A00000ULL) >> 5;
+            shmem_attn_addrs_.mega_sync_buf_pa_div32[p] = (base_p + 0xE000000ULL) >> 5;
             shmem_moe_addrs_.mega_sync_buf_pa_div32[p]  = shmem_attn_addrs_.mega_sync_buf_pa_div32[p];
             for (int s = 0; s < kNeulinkNumSignals; ++s) {
                 const uint64_t v = (p == global_rank)
@@ -1766,30 +1784,33 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
         std::fprintf(stderr, "axera axcl: ERROR: axShmemSetAttrUniqueIdArgs failed rank=%d\n", global_rank);
         return false;
     }
-    // 144 MiB symmetric heap covers 24 MiB attn_partial + 44 MiB moe_partial (T=4096) + 4 MiB attn_pkt + 44 MiB moe_pkt + 4 KiB sync_buf (~116 MiB).
-    attr.symmetric_heap_size = 144ULL * 1024ULL * 1024ULL;
+    attr.symmetric_heap_size = heap_bytes;
     attr.symmetric_sig_count = 64u;
     const int32_t rc_init = api_->shmem_init_with_attr(&attr);
     if (rc_init != kAxclSucc) {
-        std::fprintf(stderr, "axera axcl: ERROR: axShmemInitWithAttr failed rank=%d dev=%d rc=0x%08x\n",
-                     global_rank, rk.device_id, static_cast<unsigned>(rc_init));
+        std::fprintf(stderr, "axera axcl: ERROR: axShmemInitWithAttr(%zu MiB) failed rank=%d dev=%d rc=0x%08x\n",
+                     heap_bytes / (1024u * 1024u), global_rank, rk.device_id, static_cast<unsigned>(rc_init));
         return false;
     }
     api_->shmem_inited = true;
     if (barrier) barrier();
 
     if (api_->shmem_malloc(&sym_attn_partial_,  kShmemPartialBytes)     != kAxclSucc || !sym_attn_partial_ ||
-        api_->shmem_malloc(&sym_moe_partial_,   kShmemMoePartialBytes)  != kAxclSucc || !sym_moe_partial_ ||
+        api_->shmem_malloc(&sym_moe_partial_,   moe_partial_bytes)      != kAxclSucc || !sym_moe_partial_ ||
         api_->shmem_malloc(&sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) != kAxclSucc || !sym_mega_attn_pkt_ ||
-        api_->shmem_malloc(&sym_mega_moe_pkt_,  kShmemMegaMoePktBytes)  != kAxclSucc || !sym_mega_moe_pkt_ ||
+        api_->shmem_malloc(&sym_mega_moe_pkt_,  mega_moe_pkt_bytes)     != kAxclSucc || !sym_mega_moe_pkt_ ||
         api_->shmem_malloc(&sym_mega_sync_buf_, kShmemMegaSyncBufBytes) != kAxclSucc || !sym_mega_sync_buf_ ||
         api_->shmem_signal_alloc(&shmem_sig_, kShmemTotalSignals) != kAxclSucc || !shmem_sig_) {
-        std::fprintf(stderr, "axera axcl: ERROR: axShmemMalloc(116MB)/axShmemSignalAlloc(%u) failed rank=%d\n",
-                     kShmemTotalSignals, global_rank);
+        const size_t total_mb = (kShmemPartialBytes + moe_partial_bytes + kShmemMegaAttnPktBytes + mega_moe_pkt_bytes) / (1024u * 1024u);
+        std::fprintf(stderr, "axera axcl: ERROR: axShmemMalloc(%zuMB)/axShmemSignalAlloc(%u) failed rank=%d\n",
+                     total_mb, kShmemTotalSignals, global_rank);
         teardown_shmem();
         return false;
     }
-    sym_partial_bytes_ = kShmemPartialBytes;
+    sym_heap_bytes_         = heap_bytes;
+    sym_partial_bytes_      = kShmemPartialBytes;
+    sym_moe_partial_bytes_  = moe_partial_bytes;
+    sym_mega_moe_pkt_bytes_ = mega_moe_pkt_bytes;
     if (api_->shmem_signal_clear_local(shmem_sig_, 0u, kShmemTotalSignals) != kAxclSucc) {
         std::fprintf(stderr, "axera axcl: ERROR: axShmemSignalClearLocal(0, %u) failed rank=%d\n",
                      kShmemTotalSignals, global_rank);
@@ -1871,8 +1892,11 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
     if (global_rank == 0) {
         std::fprintf(stderr,
                      "axera axcl: 4-process AXSHMEM NeuLink initialized across %d ranks "
-                     "(96 MiB heap: 2x%zu+4+22 MiB sym buffers, %u/%u HW signals, 1-hop verified, 0 libaxccl)\n",
-                     global_world, kShmemPartialBytes / (1024u * 1024u),
+                     "(%zu MiB heap: %zu+%zu+4+%zu MiB sym buffers, %u/%u HW signals, 1-hop verified, 0 libaxccl)\n",
+                     global_world, heap_bytes / (1024u * 1024u),
+                     kShmemPartialBytes / (1024u * 1024u),
+                     moe_partial_bytes / (1024u * 1024u),
+                     mega_moe_pkt_bytes / (1024u * 1024u),
                      static_cast<unsigned>(kNeulinkNumSignals), kShmemTotalSignals);
         std::fflush(stderr);
     }

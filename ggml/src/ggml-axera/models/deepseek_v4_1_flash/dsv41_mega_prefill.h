@@ -1,4 +1,4 @@
-// Mega-NVFP4 Unified 20L CED & Full-40L Prefill state (T=2048 & T=4096 DDR-Accumulate).
+// Mega-NVFP4 Unified 20L CED & Full-40L Prefill state (T=2048, T=4096 & opt-in T=8192 DDR-Accumulate).
 #pragma once
 
 #include "dsv41_engine.h"
@@ -12,12 +12,17 @@ namespace axera {
 
 constexpr int DSV41_MEGA_PF_CHUNK_ROWS      = 2048;
 constexpr int DSV41_MEGA_PF_CHUNK_ROWS_4096 = 4096;
+constexpr int DSV41_MEGA_PF_CHUNK_ROWS_8192 = 8192;
 constexpr int DSV41_MEGA_PF_SUB_ROWS        = 1024;
 constexpr int DSV41_MEGA_PF_LOCAL_ATTN      = 256;
 constexpr int DSV41_MEGA_PF_LOCAL_MOE       = 512;
 constexpr int DSV41_MEGA_PF_LOCAL_MOE_4096  = 1024;
+constexpr int DSV41_MEGA_PF_LOCAL_MOE_8192  = 2048;
 constexpr int DSV41_MEGA_PF_SUB_STEPS       = 2;
-constexpr int DSV41_MEGA_PF_MAX_SUB_STEPS   = 4;
+constexpr int DSV41_MEGA_PF_SUB_STEPS_4096  = 4;
+constexpr int DSV41_MEGA_PF_SUB_STEPS_8192  = 8;
+constexpr int DSV41_MEGA_PF_MAX_SUB_STEPS   = DSV41_MEGA_PF_SUB_STEPS_8192;
+constexpr int DSV41_MEGA_PF_MAX_BCAST_SLABS = DSV41_MEGA_PF_MAX_SUB_STEPS / DSV41_MEGA_PF_SUB_STEPS;
 
 struct mega_pf_swa_cache_key {
     int  slot_id     = -1;
@@ -27,8 +32,8 @@ struct mega_pf_swa_cache_key {
     bool all_ge_127  = false;
 };
 
-// Pre-allocated CMM & double/quad-buffered host staging for zero-alloc, zero-D2D Mega-Prefill.
-// Allocates 2 sub-steps (T=2048) or 4 sub-steps (T=4096 DDR-Accumulate MoE v2) based on loaded kernels.
+// Pre-allocated CMM & multi-buffered host staging for zero-alloc, zero-D2D Mega-Prefill.
+// Allocates 2 (T=2048), 4 (T=4096), or 8 (T=8192) sub-steps based on loaded kernels and toggles.
 struct dsv41_mega_prefill_bufs {
     bool allocated       = false;
     int  allocated_steps = 0;
@@ -51,7 +56,7 @@ struct dsv41_mega_prefill_bufs {
     mc_buffer iq;
     mc_buffer iw;
 
-    // Per-subchunk [2 or 4] metadata (1024 global rows/subchunk); ccos_r1/csin_r1 alias cos12/sin12.
+    // Per-subchunk [2, 4, or 8] metadata (1024 global rows/subchunk); ccos_r1/csin_r1 alias cos12/sin12.
     mc_buffer positions[DSV41_MEGA_PF_MAX_SUB_STEPS];
     mc_buffer valid[DSV41_MEGA_PF_MAX_SUB_STEPS];
     mc_buffer cos0[DSV41_MEGA_PF_MAX_SUB_STEPS];
@@ -109,12 +114,12 @@ struct dsv41_mega_prefill_bufs {
     std::array<std::vector<int32_t>,  DSV41_MEGA_PF_MAX_SUB_STEPS> h_bcnt_r1;
 
     // Per-subchunk incremental slots_r2/r1 & SWA steady-state cache state.
-    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r2_slot{ -1, -1, -1, -1 };
-    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r2_live{ 0, 0, 0, 0 };
-    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r2_trash{ -1, -1, -1, -1 };
-    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r1_slot{ -1, -1, -1, -1 };
-    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r1_live{ 0, 0, 0, 0 };
-    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r1_trash{ -1, -1, -1, -1 };
+    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r2_slot{ -1, -1, -1, -1, -1, -1, -1, -1 };
+    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r2_live{};
+    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r2_trash{ -1, -1, -1, -1, -1, -1, -1, -1 };
+    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r1_slot{ -1, -1, -1, -1, -1, -1, -1, -1 };
+    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r1_live{};
+    std::array<int, DSV41_MEGA_PF_MAX_SUB_STEPS>                   dev_r1_trash{ -1, -1, -1, -1, -1, -1, -1, -1 };
     std::array<mega_pf_swa_cache_key, DSV41_MEGA_PF_MAX_SUB_STEPS> dev_swa_key{};
 };
 
@@ -123,25 +128,30 @@ struct dsv41_mega_prefill_state {
     bool                                                                                  loaded_40l      = false;
     bool                                                                                  has_l20_pub     = false;
     bool                                                                                  has_l20_pub_kv  = false;
-    bool                                                                                  has_moe_4096    = false;
-    bool                                                                                  rep_weights_2d  = false;
-    bool                                                                                  plan_ready      = false;
-    int                                                                                   n_layers_loaded = 0;
-    int                                                                                   max_sub_steps   = DSV41_MEGA_PF_SUB_STEPS;
-    int                                                                                   slot_cap_r2     = 131072;
-    int                                                                                   slot_cap_r1     = 131072;
-    std::array<std::array<mc_kernel_handle, DSV41_MEGA_PF_MAX_SUB_STEPS>, DSV41_LAYERS>   attn_handles{};
-    std::array<mc_kernel_handle, DSV41_MEGA_PF_MAX_SUB_STEPS>                             l20_pub_kv_handles{};
-    std::array<mc_kernel_handle, DSV41_LAYERS>                                            moe_handles{};
-    std::array<mc_kernel_handle, DSV41_LAYERS>                                            moe_4096_handles{};
-    dsv41_mega_prefill_bufs                                                               bufs{};
-    std::array<dsv41_kernel_call, 2>                                                      emb_bcast4_calls{};
-    std::array<std::array<dsv41_kernel_call, DSV41_MEGA_PF_SUB_STEPS>, DSV41_LAYERS>      attn_calls{};
-    std::array<std::array<dsv41_kernel_call, DSV41_MEGA_PF_MAX_SUB_STEPS>, DSV41_LAYERS>  attn_4096_calls{};
-    std::array<dsv41_kernel_call, DSV41_MEGA_PF_SUB_STEPS>                                l20_pub_kv_calls{};
-    std::array<dsv41_kernel_call, DSV41_MEGA_PF_MAX_SUB_STEPS>                            l20_pub_kv_4096_calls{};
-    std::array<dsv41_kernel_call, DSV41_LAYERS>                                           moe_calls{};
-    std::array<dsv41_kernel_call, DSV41_LAYERS>                                           moe_4096_calls{};
+    bool                                                                                   has_moe_4096    = false;
+    bool                                                                                   has_moe_8192    = false;
+    bool                                                                                   rep_weights_2d  = false;
+    bool                                                                                   plan_ready      = false;
+    int                                                                                    n_layers_loaded = 0;
+    int                                                                                    max_sub_steps   = DSV41_MEGA_PF_SUB_STEPS;
+    int                                                                                    slot_cap_r2     = 131072;
+    int                                                                                    slot_cap_r1     = 131072;
+    std::array<std::array<mc_kernel_handle, DSV41_MEGA_PF_MAX_SUB_STEPS>, DSV41_LAYERS>    attn_handles{};
+    std::array<mc_kernel_handle, DSV41_MEGA_PF_MAX_SUB_STEPS>                              l20_pub_kv_handles{};
+    std::array<mc_kernel_handle, DSV41_LAYERS>                                             moe_handles{};
+    std::array<mc_kernel_handle, DSV41_LAYERS>                                             moe_4096_handles{};
+    std::array<mc_kernel_handle, DSV41_LAYERS>                                             moe_8192_handles{};
+    dsv41_mega_prefill_bufs                                                                bufs{};
+    std::array<dsv41_kernel_call, DSV41_MEGA_PF_MAX_BCAST_SLABS>                           emb_bcast4_calls{};
+    std::array<std::array<dsv41_kernel_call, DSV41_MEGA_PF_SUB_STEPS>, DSV41_LAYERS>       attn_calls{};
+    std::array<std::array<dsv41_kernel_call, DSV41_MEGA_PF_SUB_STEPS_4096>, DSV41_LAYERS>  attn_4096_calls{};
+    std::array<std::array<dsv41_kernel_call, DSV41_MEGA_PF_SUB_STEPS_8192>, DSV41_LAYERS>  attn_8192_calls{};
+    std::array<dsv41_kernel_call, DSV41_MEGA_PF_SUB_STEPS>                                 l20_pub_kv_calls{};
+    std::array<dsv41_kernel_call, DSV41_MEGA_PF_SUB_STEPS_4096>                            l20_pub_kv_4096_calls{};
+    std::array<dsv41_kernel_call, DSV41_MEGA_PF_SUB_STEPS_8192>                            l20_pub_kv_8192_calls{};
+    std::array<dsv41_kernel_call, DSV41_LAYERS>                                            moe_calls{};
+    std::array<dsv41_kernel_call, DSV41_LAYERS>                                            moe_4096_calls{};
+    std::array<dsv41_kernel_call, DSV41_LAYERS>                                            moe_8192_calls{};
 };
 
 // Shared async H2D & incremental CSA slot-table sync helpers (defined in dsv41_mega_prefill_wave.cpp).
