@@ -475,7 +475,6 @@ void dsv41_rank_engine::release() {
         rt_.free(mb.mhc_pre_b);  rt_.free(mb.mhc_pre_a);
         rt_.free(mb.tmp_q); rt_.free(mb.tmp_x);
         rt_.free(mb.ar_recv); rt_.free(mb.moe_partial); rt_.free(mb.attn_full);
-        if (mb.ar_pinned) { rt_.free_pinned_host(mb.ar_pinned); mb.ar_pinned = nullptr; mb.ar_pinned_bytes = 0; }
         rt_.free(mb.residual_alt); rt_.free(mb.residual);
         mb.allocated = false;
     }

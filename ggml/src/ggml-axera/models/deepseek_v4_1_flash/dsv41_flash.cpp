@@ -760,7 +760,7 @@ struct dsv41_flash_model final : model {
 
         const uint16_t * emb_ptr = resolve_macro_emb_ptr(use_pipe_chunks, pipe_ci, emb_offset + consumed, plan.partial_n);
         if (!emb_ptr) return -1;
-        const int t1024_bit = (plan.is_dec_tail && plan.partial_n <= 1024) ? (1 << 28) : 0;
+        const int t1024_bit = (plan.partial_n <= 1024) ? (1 << 28) : 0;
         const int dt_bits   = plan.is_dec_tail ? ((plan.dec_tail_rows & 0xFF) << 20) : 0;
         const int sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | ((plan.partial_n & 0xFFF) << 8) | dt_bits | t1024_bit;
         if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,

@@ -502,6 +502,7 @@ class dsv41_rank_engine {
     bool mega_prefill_ready(bool ced_only) const;
     int  mega_prefill_max_pos(bool ced_only) const;
     bool mega_prefill_uses_2d_rep_weights() const;
+    bool eager_prepare_prefill_plans();
     bool run_mb_mega_verify_mp(int                                           bank,
                                int                                           batch_b,
                                int                                           req_rows,
@@ -683,8 +684,6 @@ class dsv41_rank_engine {
 
     struct macro_2048_rank_buffers {
         bool      allocated       = false;
-        void *    ar_pinned       = nullptr;
-        size_t    ar_pinned_bytes = 0;
         mc_buffer residual;
         mc_buffer residual_alt;
         mc_buffer attn_full;
@@ -750,6 +749,19 @@ class dsv41_rank_engine {
                                                           int base_layer,
                                                           std::map<std::string, mc_io_tensor> & in_s) const;
     bool                              ensure_sp4_2048_resources();
+    bool                              bind_sp4_layer_chunk_io(int l, int gr, int ci, int n_ci, size_t kLocal, size_t h_b,
+                                                              const dsv41_layer_spec & lspec, const mc_kernel_handle * k_kv,
+                                                              const mc_kernel_handle * k_at, bool pp_odd,
+                                                              dsv41_kernel_call & out_kv, dsv41_kernel_call & out_at);
+    bool                              stage_sp4_chunk_embeddings(const sp4_2048_rank_plan & plan, const uint16_t * shm_emb,
+                                                                 int gr, int kMacro, int kLocal, int n_valid, bool async_stream);
+    void                              stage_sp4_meta_slab(int sl, int start_pos, int n_ci, int gr, const int c_valid[2],
+                                                          int context_len, int kv_max_b, bool ced_enc_only, bool async_stream);
+    bool                              run_sp4_layer_kv_prepass(const sp4_2048_rank_plan & plan, uint8_t * sym_u8, int l,
+                                                               const dsv41_layer_spec & lspec, int gr, int last_gr, int sl,
+                                                               int start_pos, int n_valid, int kLocal, int n_ci,
+                                                               const int c_valid[2], int context_len, int kv_max_b,
+                                                               size_t h_b, bool use_t1024, bool ced_l20, bool async_stream);
     bool                              build_sp4_exec_plan_impl(int macro_rows, std::vector<sp4_2048_rank_plan> & plans);
     bool                              build_sp4_2048_exec_plan();
     bool                              build_sp4_1024_exec_plan();

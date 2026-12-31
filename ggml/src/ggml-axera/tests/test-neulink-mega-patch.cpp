@@ -404,14 +404,33 @@ static void test_macro_partial_tail_and_pipe_chunks() {
             /*pos_lim_ced=*/262144, /*pos_lim_full=*/131072);
         CHECK(p.partial_n == 1024 && 130048 + p.partial_n == 131072);
     }
-    // 5. Legacy SP4 (mega_full40_ready=false) preserves 256-row step alignment.
+    // 5. 40L SP4 (mega_full40_ready=false) aligns to even tokens (no 256-truncation tail dump).
     {
         const auto p = dsv41_plan_macro_partial_tail(
             /*start_pos=*/0, /*n_tok=*/6020, /*consumed=*/4096, /*reserve_tail=*/1,
             /*need_logits=*/true, /*use_ced_macro=*/false, /*can_dec_tail=*/false,
             /*mega_full40_ready=*/false, /*dspark_ready=*/true,
             /*pos_lim_ced=*/262144, /*pos_lim_full=*/262144);
-        CHECK(p.partial_n == 1792 && !p.ced_enc_only && !p.is_dec_tail);
+        CHECK(p.partial_n == 1916 && !p.ced_enc_only && !p.is_dec_tail);
+        CHECK(6020 - 4096 - p.partial_n == 8);
+    }
+    // 5b. 40L SP4 sub-256 tails (4K: 189 rem -> 180 SP4 + 9 SB; 16K: 115 rem -> 106 SP4 + 9 SB).
+    {
+        const auto p4k = dsv41_plan_macro_partial_tail(
+            /*start_pos=*/0, /*n_tok=*/4285, /*consumed=*/4096, /*reserve_tail=*/1,
+            /*need_logits=*/true, /*use_ced_macro=*/false, /*can_dec_tail=*/false,
+            /*mega_full40_ready=*/false, /*dspark_ready=*/true,
+            /*pos_lim_ced=*/262144, /*pos_lim_full=*/262144);
+        CHECK(p4k.partial_n == 180 && !p4k.ced_enc_only && !p4k.is_dec_tail);
+        CHECK(4285 - 4096 - p4k.partial_n == 9);
+
+        const auto p16k = dsv41_plan_macro_partial_tail(
+            /*start_pos=*/0, /*n_tok=*/16499, /*consumed=*/16384, /*reserve_tail=*/1,
+            /*need_logits=*/true, /*use_ced_macro=*/false, /*can_dec_tail=*/false,
+            /*mega_full40_ready=*/false, /*dspark_ready=*/true,
+            /*pos_lim_ced=*/262144, /*pos_lim_full=*/262144);
+        CHECK(p16k.partial_n == 106 && !p16k.ced_enc_only && !p16k.is_dec_tail);
+        CHECK(16499 - 16384 - p16k.partial_n == 9);
     }
     // 6. 20L CED=1 decoder-only tail path unchanged (full rem, is_dec_tail=true, dec_tail_rows=8).
     {

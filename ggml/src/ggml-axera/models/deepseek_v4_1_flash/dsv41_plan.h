@@ -294,8 +294,8 @@ struct dsv41_macro_tail_plan {
 };
 
 // Plan the final partial (< 2048) Macro-Prefill chunk for 20L CED=1 or Full-40L CED=0.
-// In Full-40L Mega-Prefill, align to even tokens (leaving k_ced_dec_tail_rows for 12-SB + DSpark)
-// instead of legacy SP4 256-row steps, eliminating up to 255 rows of T=8 tail latency.
+// In Full-40L (both Mega-Prefill and SP4), align to even tokens (leaving k_ced_dec_tail_rows for
+// 12-SB + DSpark) instead of 256-row truncation, eliminating up to 255 rows of T=8 tail latency.
 dsv41_macro_tail_plan dsv41_plan_macro_partial_tail(
     int  start_pos,
     int  n_tok,

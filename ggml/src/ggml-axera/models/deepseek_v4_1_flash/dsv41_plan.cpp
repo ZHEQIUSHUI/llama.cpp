@@ -1073,19 +1073,20 @@ dsv41_macro_tail_plan dsv41_plan_macro_partial_tail(
     const int  p_lim    = std::max(0, (use_pced ? pos_lim_ced : pos_lim_full) - pos_now);
     const int  rem_p    = std::min(rem, p_lim);
 
+    (void) mega_full40_ready;
     int partial_n = 0;
     if (use_pced) {
         partial_n = (std::min(rem_p, need_logits ? ced_rem : rem_p) / 2) * 2;
-    } else if (mega_full40_ready) {
-        // Mega-Prefill masks arbitrary even n_valid per token; leave 8 tokens for 1x T=8 DSpark seed + logits.
+    } else {
+        // Both 40L Mega-Prefill and 40L SP4 mask arbitrary even n_valid per token via valid_mask +
+        // per-chunk trash write slots; leave k_ced_dec_tail_rows for 1x T=8 DSpark seed + logits.
         const int avail = (need_logits && dspark_ready)
             ? std::min(rem_p, std::max(0, n_tok - consumed - k_ced_dec_tail_rows))
             : rem_p;
         partial_n = (avail / 2) * 2;
-    } else {
-        partial_n = (rem_p / 256) * 256;
     }
-    if (partial_n < k_sp4_partial_min) return plan;
+    const int min_partial = use_pced ? k_sp4_partial_min : std::max(2, k_sp4_partial_min - k_ced_dec_tail_rows);
+    if (partial_n < min_partial) return plan;
     plan.partial_n    = partial_n;
     plan.ced_enc_only = use_pced;
     return plan;

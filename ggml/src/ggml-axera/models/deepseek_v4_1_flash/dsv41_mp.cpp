@@ -676,10 +676,12 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
         switch (cmd) {
             case dsv41_mp_cmd::INIT_KV_POOL:
                 ok = eng.init_persistent_kv_pool(shm->arg_i0, shm->arg_i1, shm->arg_i2);
+                if (ok) ok = eng.eager_prepare_prefill_plans();
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;
             case dsv41_mp_cmd::LOAD_WEIGHTS:
                 ok = ckpt_idx.loaded() ? eng.load_checkpoint_weights(ckpt_idx, false) : true;
+                if (ok) ok = eng.eager_prepare_prefill_plans();
                 dsv41_mp_worker_barrier(shm, world);
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;

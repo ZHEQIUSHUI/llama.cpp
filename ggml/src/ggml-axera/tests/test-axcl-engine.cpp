@@ -486,7 +486,8 @@ int main() {
         const char * kRoles[] = {
             "mega_prefill_moe", "mega_prefill_attn_swa", "mega_prefill_attn_swa_l0",
             "mega_prefill_attn_full", "mega_prefill_attn_reuse_r2",
-            "mega_prefill_attn_publish", "mega_prefill_attn_reindex", "mega_prefill_attn_reuse_r1",
+            "mega_prefill_attn_publish", "mega_prefill_attn_publish_kv",
+            "mega_prefill_attn_reindex", "mega_prefill_attn_reuse_r1",
         };
         for (const char * rn : kRoles) {
             cfg.mega_rank_roles[0][rn] = std::string(rn) + "_r0.axmodel";
@@ -501,12 +502,15 @@ int main() {
         assert(eng.mega_prefill_max_pos(/*ced_only=*/true) == 262144);
         assert(eng.mega_prefill_max_pos(/*ced_only=*/false) == 131072);
         assert(eng.init_persistent_kv_pool(4096, 32, 2));
+        assert(eng.eager_prepare_prefill_plans());
 
         std::atomic<int> launches{ 0 };
-        eng.runtime().set_sim_executor([&](const mc_kernel_handle &, uint32_t,
+        std::atomic<int> pub_kv_launches{ 0 };
+        eng.runtime().set_sim_executor([&](const mc_kernel_handle & kh, uint32_t,
                                            const std::vector<mc_io_tensor> &,
                                            const std::vector<mc_io_tensor> &) {
             launches.fetch_add(1, std::memory_order_relaxed);
+            if (kh.role.find("publish_kv") != std::string::npos) pub_kv_launches.fetch_add(1, std::memory_order_relaxed);
             return true;
         });
 
@@ -527,8 +531,9 @@ int main() {
         assert(run_pf(0, 130560, 512, false, 2 | 4) && launches.load() == 120);
         // (d) >128K rejected cleanly in Full-40L CED=0 so caller falls back to 12-SB.
         assert(!run_pf(0, 131072, 2048, false, 1 | 2 | 4));
-        // (e) Full 256K accepted in 20L CED=1 (40 Attn + 20 MoE + 2 L20 Publish = 62 launches).
-        assert(run_pf(0, 260096, 2048, true, 1 | 2 | 4) && launches.load() == 62);
+        // (e) Full 256K accepted in 20L CED=1 (40 Attn + 20 MoE + 2 L20 publish_kv = 62 launches).
+        pub_kv_launches.store(0, std::memory_order_relaxed);
+        assert(run_pf(0, 260096, 2048, true, 1 | 2 | 4) && launches.load() == 62 && pub_kv_launches.load() == 2);
         unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL");
         std::printf("[PASS] test_mega_prefill_full40_pos_gt0_and_seq_rm\n");
     }
