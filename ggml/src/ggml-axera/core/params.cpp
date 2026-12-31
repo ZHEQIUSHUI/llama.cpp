@@ -1,6 +1,7 @@
 // Axera NPU backend core: layer parameters from the GGUF tensors, and the packs of packed kernels
 
 #include "params.h"
+#include "ax_nvme_cmm.h"
 
 #include "ggml-axera.h"
 
@@ -55,15 +56,19 @@ static void experts_to_cmm(const ggml_tensor * w[3]) {
             }
             ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             char * p = (char *) ggml_backend_buffer_get_base(buf);
+            auto * buf_ctx = (ggml_backend_axera_buffer_context *) buf->context;
             for (int g = g0; g < g1; ++g) {
                 ggml_tensor c = *w[g];
                 c.buffer      = buf;
                 c.data        = p;
                 c.view_src    = nullptr;
-                ggml_backend_tensor_set(&c, w[g]->data, 0, ggml_nbytes(w[g]));
+                const size_t nb = ggml_nbytes(w[g]);
+                if (!axera_nvme_cmm_load_tensor(w[g], buf_ctx, p, nb)) {
+                    ggml_backend_tensor_set(&c, w[g]->data, 0, nb);
+                }
                 axera_drop_mapped(w[g]);
                 copy.emplace(w[g], c);
-                p += ggml_nbytes(w[g]);
+                p += nb;
             }
         }
         for (int g = g0; g < g1; ++g) {
@@ -249,10 +254,23 @@ AX_ENGINE_IO_BUFFER_T params::convert(const std::map<std::string, ggml_tensor *>
         if (ggml_backend_buffer_is_axera(w->buffer)) {
             return axera_io((ggml_backend_axera_buffer_context *) w->buffer->context, w->data, size);
         }
-        return owned([&](void * d) {  // not in CMM (the GGUF mapping)
-            memcpy(d, w->data, size);
+        auto & c = own[{ il, kind + "/" + name }];
+        if (!c) {
+            const bool try_nvme = size >= axera::nvme_cmm::kPageBytes &&
+                                  axera::nvme_cmm::env_mode() != axera::nvme_cmm::Mode::OFF;
+            c = try_nvme ? axera_cmm_alloc_raw_aligned(size, axera::nvme_cmm::kPageBytes)
+                         : axera_cmm_alloc_raw(size);
+            if (!try_nvme || !axera_nvme_cmm_load_tensor(w, c.get(), c->vir, size)) {
+                memcpy(c->vir, w->data, size);
+                c->flush(c->vir, size);
+            }
+            if (c->size > size) {
+                memset((char *) c->vir + size, 0, c->size - size);
+                c->flush((char *) c->vir + size, c->size - size);
+            }
             axera_drop_mapped(w);
-        });
+        }
+        return axera_io(c, size);
     }
     if (p.convert == "bf16") {
         return bf16_of();

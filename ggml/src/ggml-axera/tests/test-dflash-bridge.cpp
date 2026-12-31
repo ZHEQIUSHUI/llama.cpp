@@ -146,7 +146,54 @@ int main() {
     assert(!dflash_bridge_skip_prefill_taps());
     assert(dflash_bridge_max_ctx_rows() == 0);
 
+    // 7. 8x4 / 8x8 and 16x4 / 16x8 multi-slot mode handshakes
+    assert(!dflash_bridge_has_8x4());
+    assert(dflash_bridge_has_8x8() == 0);
+    assert(!dflash_bridge_has_16x4());
+    assert(dflash_bridge_has_16x8() == 0);
+    dflash_bridge_set_target_8x4(true);
+    assert(!dflash_bridge_has_8x4());  // needs draft8x4 too
+    dflash_bridge_set_draft_8x4(true);
+    assert(dflash_bridge_has_8x4());
+    dflash_bridge_set_target_8x8_mode(1);  // auto
+    assert(dflash_bridge_has_8x8() == 0);  // needs draft8 too
+    dflash_bridge_set_draft_8x8(true);
+    assert(dflash_bridge_has_8x8() == 1);
+    dflash_bridge_set_target_8x8_mode(2);  // force 8x8
+    assert(dflash_bridge_has_8x8() == 2);
+    dflash_bridge_set_target_8x8_mode(0);  // force 8x4
+    assert(dflash_bridge_has_8x8() == 0);
+    dflash_bridge_set_target_8x8_mode(1);
+
+    dflash_bridge_set_target_16x4(true);
+    assert(!dflash_bridge_has_16x4());  // needs draft16x4 too
+    dflash_bridge_set_draft_16x4(true);
+    assert(dflash_bridge_has_16x4());
+    dflash_bridge_set_target_16x8_mode(1);  // auto
+    assert(dflash_bridge_has_16x8() == 0);  // needs draft16x8 too
+    dflash_bridge_set_draft_16x8(true);
+    assert(dflash_bridge_has_16x8() == 1);
+    dflash_bridge_set_target_16x8_mode(2);  // force 16x8
+    assert(dflash_bridge_has_16x8() == 2);
+    dflash_bridge_set_target_16x8_mode(0);  // force 16x4
+    assert(dflash_bridge_has_16x8() == 0);
+    dflash_bridge_set_target_16x8_mode(1);
+
     dflash_bridge_unregister_draft();
+    assert(!dflash_bridge_has_8x4());
+    assert(dflash_bridge_has_8x8() == 0);
+    assert(!dflash_bridge_has_16x4());
+    assert(dflash_bridge_has_16x8() == 0);
+
+    dflash_bridge_set_draft_16x4(true);
+    dflash_bridge_set_draft_16x8(true);
+    assert(dflash_bridge_has_16x4());
+    assert(dflash_bridge_has_16x8() == 1);
+    dflash_bridge_register_target(false);
+    assert(!dflash_bridge_has_16x4());
+    assert(dflash_bridge_has_16x8() == 0);
+
+    dflash_bridge_reset_for_test();
     assert(!dflash_bridge_zero_copy_taps());
     printf("test-dflash-bridge: ALL PASS\n");
     return 0;

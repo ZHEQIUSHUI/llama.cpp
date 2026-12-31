@@ -224,14 +224,17 @@ private:
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;
     kpool_state kpool_build_sizes() const;
-    void kpool_build_state(const llama_ubatch & ubatch);
+    void kpool_build_state(const llama_ubatch & ubatch) const;
     const kpool_state & kpool_cur() const;
 
-    // unique_ptr because kpool_state is incomplete here.
-    std::unique_ptr<kpool_state> kpool_st;
+    // unique_ptr because kpool_state is incomplete here (materialized lazily on first kpool query,
+    // so backend stub graphs that manage QSA indexing in CMM pay zero per-step kpool/mmap overhead).
+    mutable std::unique_ptr<kpool_state> kpool_st;
 
     // The ubatch kpool_st was built for, guards against reads before apply.
-    size_t i_kpool = SIZE_MAX;
+    mutable size_t i_kpool = SIZE_MAX;
+    size_t i_applied       = SIZE_MAX;
+    mutable bool kpool_stale_cleared = false;
 
     // Whether this context tracks k-pool states.
     bool kpool_track() const;

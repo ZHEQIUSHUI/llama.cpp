@@ -803,7 +803,8 @@ bool output_head::bind_combined4(const kernel & lm, const ggml_tensor * output_w
     e.R       = R;
     e.has_out = has_out;
     e.x   = axera_cmm_alloc((size_t) R * K * sizeof(ggml_bf16_t));
-    e.m   = axera_cmm_alloc(sizeof(int32_t));
+    e.m   = axera_cmm_alloc_nc(sizeof(int32_t));
+    memset(e.m->vir, 0, e.m->size);
     e.ids = axera_cmm_alloc((size_t) R * sizeof(int32_t));
     e.top = axera_cmm_alloc((size_t) R * sizeof(float));
     e.in.assign(e.k->info->nInputSize, AX_ENGINE_IO_BUFFER_T{});
@@ -1190,9 +1191,10 @@ output_head::combined_multi * output_head::pick_combined4(int T, bool prefer_arg
                 return &e;
             }
         }
-        // Prefer the smallest kernel with R >= T for T <= 32 (e.g. T=9..15 -> R=16, T=17..32 -> R=32
-        // so 3x8=24 and 5x4..8x4=20..32 read the 270 MB LM head ONCE and keep direct_xb=true).
-        if (T <= 32) {
+        // Prefer the smallest kernel with R >= T for T <= 128 (e.g. T=9..15 -> R=16, T=17..32 -> R=32,
+        // T=33..64 -> R=64, T=65..128 -> R=128 so 3x8=24, 5x4..8x4=20..32, 5x8..8x8 / 9x4..16x4=36..64,
+        // and 9x8..16x8=72..128 read the LM head ONCE and keep direct_xb=true).
+        if (T <= 128) {
             for (auto & e : c4) {
                 if (e.has_out == want_no_out) {
                     continue;
@@ -1258,16 +1260,65 @@ static void sync_combined4_argmax_only_cache(ggml_backend_axera_buffer_context *
 }
 
 // Materialize full-vocabulary logits for CPU samplers: invalidate NPU-written full rows and copy/flush tail rows.
+// In mixed greedy+sampled multi-slot batches (direct alias active), pure-greedy rows only sync their single
+// 64-byte argmax cache line instead of ~1 MiB full logits, cutting mixed-batch CPU sync by up to 4x.
 static void sync_combined4_full_logits_cache(ggml_backend_axera_buffer_context * dctx, axera_cmm & pad_cmm,
                                              ggml_tensor * logits, int vocab_n, int full_rows, int tail_rows,
-                                             bool published, int total_rows) {
+                                             bool published, int total_rows,
+                                             const int32_t * pids, const float * pvals) {
     static const bool par_inv = [] {
         const char * e = std::getenv("GGML_AXERA_PAR_INVALIDATE");
         return !e || std::atoi(e) != 0;
     }();
-    const size_t row_bytes = (size_t) vocab_n * sizeof(float);
+    const bool      use_row_greedy = published && axera::argmax_wanted() && axera::argmax_direct_alias_ok();
+    const size_t    row_bytes      = (size_t) vocab_n * sizeof(float);
+    const uintptr_t base_addr      = (uintptr_t) dctx->vir;
+    const uintptr_t end_addr       = base_addr + dctx->size;
+    auto sync_greedy_full = [&](int r) {
+        const int32_t id = pids[r];
+        if (id < 0 || id >= vocab_n) {
+            return;
+        }
+        char *          cell       = (char *) logits->data + (size_t) r * logits->nb[1] + (size_t) id * sizeof(float);
+        const uintptr_t line_addr  = std::max(base_addr, (uintptr_t) cell & ~(uintptr_t) 63);
+        const size_t    line_bytes = std::min<size_t>(64, end_addr - line_addr);
+        dctx->invalidate((void *) line_addr, line_bytes);
+    };
+    auto sync_greedy_tail = [&](int r) {
+        const int32_t id = pids[full_rows + r];
+        if (id < 0 || id >= vocab_n) {
+            return;
+        }
+        char *          cell       = (char *) logits->data + (size_t) (full_rows + r) * logits->nb[1] + (size_t) id * sizeof(float);
+        *(float *) cell            = pvals[full_rows + r];
+        const uintptr_t line_addr  = std::max(base_addr, (uintptr_t) cell & ~(uintptr_t) 63);
+        const size_t    line_bytes = std::min<size_t>(64, end_addr - line_addr);
+        dctx->flush((void *) line_addr, line_bytes);
+    };
+    bool skipped_any = false;
     if (full_rows > 0) {
-        if (par_inv && full_rows >= 2) {
+        if (use_row_greedy) {
+            std::vector<int> full_need;
+            full_need.reserve((size_t) full_rows);
+            for (int r = 0; r < full_rows; ++r) {
+                if (axera::argmax_row_is_greedy(r, total_rows)) {
+                    sync_greedy_full(r);
+                    skipped_any = true;
+                } else {
+                    full_need.push_back(r);
+                }
+            }
+            if (par_inv && full_need.size() >= 2) {
+                axera_host_pool().run((int64_t) full_need.size(), [&](int64_t i) {
+                    const int r = full_need[(size_t) i];
+                    dctx->invalidate((char *) logits->data + (size_t) r * logits->nb[1], row_bytes);
+                });
+            } else {
+                for (int r : full_need) {
+                    dctx->invalidate((char *) logits->data + (size_t) r * logits->nb[1], row_bytes);
+                }
+            }
+        } else if (par_inv && full_rows >= 2) {
             axera_host_pool().run(full_rows, [&](int64_t r) {
                 dctx->invalidate((char *) logits->data + (size_t) r * logits->nb[1], row_bytes);
             });
@@ -1277,7 +1328,36 @@ static void sync_combined4_full_logits_cache(ggml_backend_axera_buffer_context *
     }
     if (tail_rows > 0) {
         char * tail_dst = (char *) logits->data + (size_t) full_rows * logits->nb[1];
-        if (par_inv && tail_rows >= 2) {
+        if (use_row_greedy) {
+            std::vector<int> tail_need;
+            tail_need.reserve((size_t) tail_rows);
+            for (int r = 0; r < tail_rows; ++r) {
+                if (axera::argmax_row_is_greedy(full_rows + r, total_rows)) {
+                    sync_greedy_tail(r);
+                    skipped_any = true;
+                } else {
+                    tail_need.push_back(r);
+                }
+            }
+            if (par_inv && tail_need.size() >= 2) {
+                axera_host_pool().run((int64_t) tail_need.size(), [&](int64_t i) {
+                    const int    r         = tail_need[(size_t) i];
+                    const size_t off_bytes = (size_t) r * row_bytes;
+                    char *       row_dst   = tail_dst + (size_t) r * logits->nb[1];
+                    pad_cmm->invalidate((char *) pad_cmm->vir + off_bytes, row_bytes);
+                    memcpy(row_dst, (const char *) pad_cmm->vir + off_bytes, row_bytes);
+                    dctx->flush(row_dst, row_bytes);
+                });
+            } else {
+                for (int r : tail_need) {
+                    const size_t off_bytes = (size_t) r * row_bytes;
+                    char *       row_dst   = tail_dst + (size_t) r * logits->nb[1];
+                    pad_cmm->invalidate((char *) pad_cmm->vir + off_bytes, row_bytes);
+                    memcpy(row_dst, (const char *) pad_cmm->vir + off_bytes, row_bytes);
+                    dctx->flush(row_dst, row_bytes);
+                }
+            }
+        } else if (par_inv && tail_rows >= 2) {
             axera_host_pool().run(tail_rows, [&](int64_t r) {
                 const size_t off_bytes = (size_t) r * row_bytes;
                 char *       row_dst   = tail_dst + (size_t) r * logits->nb[1];
@@ -1292,7 +1372,7 @@ static void sync_combined4_full_logits_cache(ggml_backend_axera_buffer_context *
             dctx->flush(tail_dst, tail_bytes);
         }
     }
-    if (!published) {
+    if (!skipped_any) {
         dctx->clean_p     = (float *) logits->data;
         dctx->clean_n     = (size_t) total_rows * row_bytes;
         dctx->clean_epoch = axera_graph_epoch;
@@ -1332,8 +1412,18 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     }
     GGML_ASSERT(logits->nb[1] == N * sizeof(float));
     auto * dctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
-    std::vector<int32_t> pids((size_t) T);
-    std::vector<float>   pvals((size_t) T);
+    int32_t              pids_st[128];
+    float                pvals_st[128];
+    std::vector<int32_t> pids_vec;
+    std::vector<float>   pvals_vec;
+    int32_t *            pids  = pids_st;
+    float *              pvals = pvals_st;
+    if (T > 128) {
+        pids_vec.resize((size_t) T);
+        pvals_vec.resize((size_t) T);
+        pids  = pids_vec.data();
+        pvals = pvals_vec.data();
+    }
     for (int r0 = 0; r0 < T; r0 += R) {
         const int r_live = std::min(R, T - r0);
         *(int32_t *) h4.m->vir = r_live;
@@ -1396,11 +1486,56 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
         }
         h4.ids->invalidate(h4.ids->vir, (size_t) r_live * sizeof(int32_t));
         h4.top->invalidate(h4.top->vir, (size_t) r_live * sizeof(float));
-        memcpy(pids.data() + r0, h4.ids->vir, (size_t) r_live * sizeof(int32_t));
-        memcpy(pvals.data() + r0, h4.top->vir, (size_t) r_live * sizeof(float));
+        memcpy(pids + r0, h4.ids->vir, (size_t) r_live * sizeof(int32_t));
+        memcpy(pvals + r0, h4.top->vir, (size_t) r_live * sizeof(float));
     }
-    const bool published = publish_argmax && axera::argmax_publish(pids.data(), pvals.data(), T, logits->data,
+    const bool published = publish_argmax && axera::argmax_publish(pids, pvals, T, logits->data,
                                                                    (size_t) logits->nb[1]);
+    if (!h4.has_out && !published && publish_argmax) {
+        // An argmax-only head skipped full logits, and a row's top-1 hit a suppressed token (e.g. ignore_eos=true).
+        // Materialize exact full logits via the full-logits head so CPU sampling masks suppressed IDs cleanly.
+        if (combined_multi * full_c4 = pick_combined4(T, /*prefer_argmax_only=*/false); full_c4 && full_c4->has_out) {
+            run_combined4(g, names, h, T, /*publish_argmax=*/false, xb);
+            return;
+        }
+        GGML_ASSERT(ck != nullptr && "output_head: argmax-only suppress fallback requires full-logits lm_head");
+        if (gw != cgw) {
+            memcpy(cnorm->vir, gw, (size_t) K * sizeof(float));
+            cnorm->flush(cnorm->vir, (size_t) K * sizeof(float));
+            cgw = gw;
+        }
+        const bool have_xb = xb != nullptr && (*xb)->size >= (size_t) T * K * sizeof(ggml_bf16_t);
+        if (have_xb) {
+            (*xb)->invalidate((*xb)->vir, (size_t) T * K * sizeof(ggml_bf16_t));
+        }
+        for (int r = 0; r < T; ++r) {
+            if (have_xb) {
+                char * xptr = (char *) (*xb)->vir + (size_t) r * K * sizeof(ggml_bf16_t);
+                cin[ck->input("x")] = axera_io(xb->get(), xptr, (size_t) K * sizeof(ggml_bf16_t));
+            } else {
+                ggml_fp32_to_bf16_row(h.data() + (size_t) r * K, (ggml_bf16_t *) cx->vir, K);
+                cx->flush(cx->vir, (size_t) K * sizeof(ggml_bf16_t));
+                cin[ck->input("x")] = axera_io(cx, (size_t) K * sizeof(ggml_bf16_t));
+            }
+            float * o = (float *) ((char *) logits->data + (size_t) r * logits->nb[1]);
+            if (cVP > N) {
+                cout[ck->output("out")] = axera_io(cpad, (size_t) cVP * sizeof(float));
+                ck->run(cin, cout, "output head (combined suppress fallback)");
+                cpad->invalidate(cpad->vir, (size_t) cVP * sizeof(float));
+                memcpy(o, cpad->vir, (size_t) N * sizeof(float));
+            } else {
+                dctx->flush(o, (size_t) N * sizeof(float));
+                cout[ck->output("out")] = axera_io(dctx, o, (size_t) N * sizeof(float));
+                ck->run(cin, cout, "output head (combined suppress fallback)");
+                dctx->invalidate(o, (size_t) N * sizeof(float));
+            }
+        }
+        dctx->clean_p     = (float *) logits->data;
+        dctx->clean_n     = (size_t) T * N * sizeof(float);
+        dctx->clean_epoch = axera_graph_epoch;
+        after(g, names);
+        return;
+    }
     const int full_rows = h4.has_out ? ((T / R) * R) : 0;
     const int tail_rows = T - full_rows;
     // Skipping full-row invalidate/copy is safe only after argmax_publish() succeeds, when llama_context
@@ -1408,9 +1543,9 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     // AND every output row in this batch is consumed by a pure NPU-argmax greedy sampler.
     const bool skip_full_logits = !h4.has_out || (published && want_argmax_only);
     if (skip_full_logits) {
-        sync_combined4_argmax_only_cache(dctx, logits, N, full_rows, tail_rows, pids.data(), pvals.data());
+        sync_combined4_argmax_only_cache(dctx, logits, N, full_rows, tail_rows, pids, pvals);
     } else {
-        sync_combined4_full_logits_cache(dctx, h4.pad, logits, N, full_rows, tail_rows, published, T);
+        sync_combined4_full_logits_cache(dctx, h4.pad, logits, N, full_rows, tail_rows, published, T, pids, pvals);
     }
     after(g, names);
 }

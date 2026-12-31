@@ -1,6 +1,7 @@
 // Axera NPU backend core: the NPU runtime, CMM buffers, the host worker pool
 
 #include "runtime.h"
+#include "ax_nvme_cmm.h"
 
 #include "ggml-axera.h"
 #include "ggml-backend.h"
@@ -289,6 +290,123 @@ static int axera_file_fd(const std::string & path) {
 // tensor until the load's pages are released (axera_flush_file_pages). AXERA_PAGE_IN=0 turns it off.
 static std::set<std::pair<int, off_t>> g_paged_in;
 
+bool axera_tensor_file_loc(const ggml_tensor * t, std::string & path, uint64_t & file_off, size_t & nbytes) {
+    path.clear();
+    file_off = 0;
+    nbytes   = 0;
+    if (!t || !t->data) {
+        return false;
+    }
+    const ggml_tensor * s = t->view_src ? t->view_src : t;
+    const size_t        n = ggml_nbytes(t);
+    if (n == 0 || !s->buffer ||
+        strcmp(ggml_backend_buffer_name(s->buffer), GGML_AXERA_NAME "_Mapped") != 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_file_mappings_mu);
+    const uintptr_t             a = (uintptr_t) t->data;
+    const axera_file_mapping *  m = axera_find_file_mapping(a);
+    if (!m || a >= m->end) {
+        return false;
+    }
+    path     = m->path;
+    file_off = (uint64_t) (m->off + (off_t) (a - m->start));
+    nbytes   = n;
+    return true;
+}
+
+namespace {
+struct axera_nvme_cmm_cache {
+    std::mutex mu;
+    std::map<std::string, std::unique_ptr<axera::nvme_cmm::FileReader>> readers;
+    axera::nvme_cmm::ReadStats stats;
+    bool probe_logged = false;
+};
+
+axera_nvme_cmm_cache & nvme_cmm_cache() {
+    static axera_nvme_cmm_cache c;
+    return c;
+}
+}  // namespace
+
+bool axera_nvme_cmm_load_file_range(const std::string & path, uint64_t file_off,
+                                    ggml_backend_axera_buffer_context * dst_cmm, void * dst_vir, size_t bytes) {
+    const auto mode = axera::nvme_cmm::env_mode();
+    if (mode == axera::nvme_cmm::Mode::OFF) {
+        return false;
+    }
+    if (path.empty() || !dst_cmm || !dst_vir || dst_cmm->host_alloc || bytes < axera::nvme_cmm::kPageBytes) {
+        return false;
+    }
+    auto & cache = nvme_cmm_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    auto it = cache.readers.find(path);
+    if (it == cache.readers.end()) {
+        auto rdr = std::make_unique<axera::nvme_cmm::FileReader>();
+        std::string reason;
+        if (rdr->open(path, &reason)) {
+            if (!cache.probe_logged) {
+                GGML_LOG_INFO("axera: /dev/nvme_cmm direct-to-CMM enabled (bdev=%s, extents=%zu, mode=%s)\n",
+                              rdr->bdev_path().c_str(), rdr->extent_count(), axera::nvme_cmm::mode_str(mode));
+                cache.probe_logged = true;
+            }
+            it = cache.readers.emplace(path, std::move(rdr)).first;
+        } else {
+            if (!cache.probe_logged) {
+                if (mode == axera::nvme_cmm::Mode::ON) {
+                    GGML_LOG_WARN("axera: GGML_AXERA_NVME_CMM=1 unavailable (%s); falling back to pread/memcpy\n",
+                                  reason.c_str());
+                } else {
+                    GGML_LOG_INFO("axera: /dev/nvme_cmm inactive (%s); using pread/memcpy\n", reason.c_str());
+                }
+                cache.probe_logged = true;
+            }
+            ++cache.stats.fallback_count;
+            it = cache.readers.emplace(path, nullptr).first;
+        }
+    }
+    axera::nvme_cmm::FileReader * rdr = it->second.get();
+    if (!rdr || !rdr->ready()) {
+        return false;
+    }
+    const uint64_t dst_phy = (uint64_t) dst_cmm->phy_of(dst_vir);
+    return rdr->read_range(
+        file_off, dst_phy, dst_vir, bytes,
+        /*use_poll=*/false, /*max_inflight=*/64u,
+        axera::nvme_cmm::kDefaultDmaChunkBytes,
+        [dst_cmm](void * p, size_t n) { dst_cmm->invalidate(p, n); },
+        [dst_cmm](void * p, size_t n) { dst_cmm->flush(p, n); },
+        &cache.stats);
+}
+
+bool axera_nvme_cmm_load_tensor(const ggml_tensor * t,
+                                ggml_backend_axera_buffer_context * dst_cmm, void * dst_vir, size_t bytes) {
+    if (axera::nvme_cmm::env_mode() == axera::nvme_cmm::Mode::OFF) {
+        return false;
+    }
+    std::string path;
+    uint64_t    file_off = 0;
+    size_t      tnbytes  = 0;
+    if (!axera_tensor_file_loc(t, path, file_off, tnbytes) || bytes > tnbytes) {
+        return false;
+    }
+    return axera_nvme_cmm_load_file_range(path, file_off, dst_cmm, dst_vir, bytes);
+}
+
+void axera_nvme_cmm_release_readers() {
+    auto & cache = nvme_cmm_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (cache.readers.empty()) {
+        return;
+    }
+    if (cache.stats.dma_bytes > 0) {
+        GGML_LOG_INFO("axera: /dev/nvme_cmm direct-to-CMM summary: nvme_cmm_gb=%.3f gb_per_s=%.2f fallback_count=%llu\n",
+                      cache.stats.dma_gb(), cache.stats.gb_per_s(),
+                      (unsigned long long) cache.stats.fallback_count);
+    }
+    cache.readers.clear();
+}
+
 void axera_page_in(const ggml_tensor * t) {
     static const bool off = [] {
         const char * e = std::getenv("AXERA_PAGE_IN");
@@ -426,6 +544,7 @@ void axera_drop_file_range(const ggml_tensor * t, size_t off, size_t bytes) {
 }
 
 void axera_flush_file_pages() {
+    axera_nvme_cmm_release_readers();
     std::vector<axera_file_range> ranges;
     {
         std::lock_guard<std::mutex> lock(g_file_pages_mu);
@@ -599,6 +718,29 @@ axera_cmm axera_cmm_alloc_raw(size_t size) {
     }
     axera_mem_trace("alloc", "raw", b->phy, b->size);
     return b;
+}
+
+axera_cmm axera_cmm_try_alloc_raw_aligned(size_t size, size_t align) {
+    const size_t eff_align = std::max<size_t>(align, AXERA_ALIGNMENT);
+    auto b  = std::make_unique<ggml_backend_axera_buffer_context>();
+    b->size = GGML_PAD(std::max<size_t>(size, 1), eff_align);
+    if (axera_sys_alloc(&b->phy, &b->vir, b->size, (AX_U32) eff_align, (const AX_S8 *) "ggml-axera", true) != 0) {
+        return nullptr;
+    }
+    axera_mem_trace("alloc", "raw", b->phy, b->size);
+    return b;
+}
+
+axera_cmm axera_cmm_alloc_raw_aligned(size_t size, size_t align) {
+    auto b = axera_cmm_try_alloc_raw_aligned(size, align);
+    if (!b) {
+        GGML_ABORT("%s: failed to allocate %zu bytes (align %zu) of CMM\n", __func__, size, align);
+    }
+    return b;
+}
+
+axera_cmm axera_cmm_try_alloc_raw(size_t size) {
+    return axera_cmm_try_alloc_raw_aligned(size, AXERA_ALIGNMENT);
 }
 
 // a weight bank: zeroed on the host pool and not flushed, for a caller that fills it and flushes it once. (alloc's

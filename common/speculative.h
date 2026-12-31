@@ -95,6 +95,11 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 void common_speculative_set_observe(common_speculative * spec, bool observe);
 void common_speculative_set_dflash_taps(common_speculative * spec, bool enable);
 bool common_speculative_has_dflash_8x4(const common_speculative * spec);
+// 0 = no 8x8 / forced 8x4, 1 = auto (adaptive 8x4 <-> 8x8), 2 = forced 8x8
+int  common_speculative_has_dflash_8x8(const common_speculative * spec);
+bool common_speculative_has_dflash_16x4(const common_speculative * spec);
+// 0 = no 16x8 / forced 16x4, 1 = auto (adaptive 16x4 <-> 16x8), 2 = forced 16x8
+int  common_speculative_has_dflash_16x8(const common_speculative * spec);
 
 // run the batched catch-up queued by observe mode
 bool common_speculative_flush(common_speculative * spec);

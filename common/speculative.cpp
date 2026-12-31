@@ -331,6 +331,9 @@ struct common_speculative_impl {
     virtual void set_observe(bool /*observe*/) {}
     virtual void set_dflash_taps(bool /*enable*/) {}
     virtual bool has_dflash_8x4() const { return false; }
+    virtual int  has_dflash_8x8() const { return 0; }
+    virtual bool has_dflash_16x4() const { return false; }
+    virtual int  has_dflash_16x8() const { return 0; }
     virtual bool flush_observed() { return true; }
     virtual bool probe(llama_seq_id /*seq_id*/, llama_token /*id_last*/, llama_pos /*pos0*/, int /*n*/,
                        llama_token * /*out*/) { return false; }
@@ -1377,6 +1380,31 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return dflash_8x4_en && is_dflash2 && !is_lilicorr && !is_dspark && df && df->has_8x4 && df->has_8x4();
     }
 
+    int has_dflash_8x8() const override {
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        if (!is_dflash2 || is_lilicorr || is_dspark || !df || !df->has_8x8) {
+            return 0;
+        }
+        return df->has_8x8();
+    }
+
+    bool has_dflash_16x4() const override {
+        static const bool dflash_16x4_en = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_16X4");
+            return !v || std::atoi(v) != 0;
+        }();
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        return dflash_16x4_en && is_dflash2 && !is_lilicorr && !is_dspark && df && df->has_16x4 && df->has_16x4();
+    }
+
+    int has_dflash_16x8() const override {
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        if (!is_dflash2 || is_lilicorr || is_dspark || !df || !df->has_16x8) {
+            return 0;
+        }
+        return df->has_16x8();
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (!dflash_taps_enabled || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1560,17 +1588,37 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const ggml_axera_dflash * df = spec_axera_dflash_api();
         int32_t n_drafting_seqs = 0;
+        bool    all_slots_want_8x4 = true;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (dparams[seq_id].drafting) {
                 ++n_drafting_seqs;
+                if (dparams[seq_id].n_max < 0 || dparams[seq_id].n_max > 3) {
+                    all_slots_want_8x4 = false;
+                }
             }
         }
         static const bool dflash_8x4_en = []() {
             const char * v = std::getenv("LLAMA_DFLASH_8X4");
             return !v || std::atoi(v) != 0;
         }();
-        const bool use_8x4_mode = dflash_8x4_en && is_dflash2 && !is_lilicorr && !is_dspark &&
-                                  n_drafting_seqs >= 5 && df && df->has_8x4 && df->has_8x4();
+        static const bool dflash_16x4_en = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_16X4");
+            return !v || std::atoi(v) != 0;
+        }();
+        const bool df2_ok       = is_dflash2 && !is_lilicorr && !is_dspark && df != nullptr;
+        const bool have_16x4    = df2_ok && dflash_16x4_en && n_drafting_seqs >= 9 && df->has_16x4 && df->has_16x4();
+        const int  df_16x8_mode = (df2_ok && df->has_16x8) ? df->has_16x8() : 0;
+        const bool have_8x4     = df2_ok && dflash_8x4_en && n_drafting_seqs >= 5 && df->has_8x4 && df->has_8x4();
+        const int  df_8x8_mode  = (df2_ok && df->has_8x8) ? df->has_8x8() : 0;
+        bool use_4_mode = false;
+        if (n_drafting_seqs >= 9 && (have_16x4 || df_16x8_mode > 0)) {
+            use_4_mode = have_16x4 && (df_16x8_mode == 0 || (df_16x8_mode == 1 && all_slots_want_8x4));
+        } else {
+            // df_8x8_mode == 2: forced 8x8 -> never cap to 3;
+            // df_8x8_mode == 1: auto 3-tier -> cap to 3 only when caller (server-context) selected the 8x4 tier via dp.n_max <= 3;
+            // df_8x8_mode == 0: forced 8x4 (or no 8x8) -> always use 8x4 when have_8x4.
+            use_4_mode = have_8x4 && (df_8x8_mode == 0 || (df_8x8_mode == 1 && all_slots_want_8x4));
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1583,7 +1631,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const int32_t n = (int32_t) dp.pos0;
 
             const int32_t single_pass_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
-            const int32_t eff_n_max       = use_8x4_mode ? std::min<int32_t>(params.n_max, 3) : params.n_max;
+            const int32_t eff_n_max       = use_4_mode ? std::min<int32_t>(params.n_max, 3) : params.n_max;
             const int32_t n_draft         = std::min(eff_n_max, single_pass_max);
             const int32_t n_block_tokens  = is_lilicorr ? block_size : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.size();
@@ -1774,8 +1822,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const float * lattice = used_direct_dflash2 ? direct_lattice_buf.data() : llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
-                const int32_t eff_n_max = use_8x4_mode ? std::min<int32_t>(params.n_max, 3) : params.n_max;
-                const size_t  eff_n_min = use_8x4_mode ? std::min<size_t>((size_t) params.n_min, (size_t) eff_n_max)
+                const int32_t eff_n_max = use_4_mode ? std::min<int32_t>(params.n_max, 3) : params.n_max;
+                const size_t  eff_n_min = use_4_mode ? std::min<size_t>((size_t) params.n_min, (size_t) eff_n_max)
                                                        : (size_t) params.n_min;
 
                 float p1_prod = 1.0f;
@@ -1899,7 +1947,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
             }
 
-            const size_t eff_n_min_other = use_8x4_mode
+            const size_t eff_n_min_other = use_4_mode
                 ? std::min<size_t>((size_t) params.n_min, (size_t) std::min<int32_t>(params.n_max, 3))
                 : (size_t) params.n_min;
             if (result.size() < eff_n_min_other) {
@@ -3843,6 +3891,44 @@ bool common_speculative_has_dflash_8x4(const common_speculative * spec) {
         }
     }
     return false;
+}
+
+int common_speculative_has_dflash_8x8(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return 0;
+    }
+    for (const auto & impl : spec->impls) {
+        const int mode = impl->has_dflash_8x8();
+        if (mode > 0) {
+            return mode;
+        }
+    }
+    return 0;
+}
+
+bool common_speculative_has_dflash_16x4(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->has_dflash_16x4()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int common_speculative_has_dflash_16x8(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return 0;
+    }
+    for (const auto & impl : spec->impls) {
+        const int mode = impl->has_dflash_16x8();
+        if (mode > 0) {
+            return mode;
+        }
+    }
+    return 0;
 }
 
 bool common_speculative_flush(common_speculative * spec) {

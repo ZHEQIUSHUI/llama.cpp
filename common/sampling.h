@@ -55,8 +55,11 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
-// true when the sampler uses fused NPU argmax with no per-token logit bias suppressions
+// true when the sampler uses fused NPU argmax (pure greedy, optionally with -inf token suppressions such as ignore_eos)
 bool common_sampler_is_npu_argmax_pure(const struct common_sampler * gsmpl);
+
+// append this sampler's -inf suppressed token IDs (e.g. EOG tokens under ignore_eos) into out
+void common_sampler_npu_suppress_ids(const struct common_sampler * gsmpl, std::vector<int32_t> & out);
 
 // extended sampling implementation:
 //

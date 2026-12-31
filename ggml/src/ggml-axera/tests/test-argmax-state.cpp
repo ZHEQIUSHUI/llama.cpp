@@ -111,7 +111,101 @@ int main() {
     argmax_set_ubatch_mode(true, true);
     assert(argmax_direct_alias_ok());
 
-    // 6. Single-slot configure(false) resets enabled state and clears publications.
+    // 6. Per-batch suppress override (ignore_eos=-inf EOG fast path in multi-slot batches).
+    {
+        const int32_t eog_ids[2] = { 7, 15 };
+        // Default configure with no suppressions; per-batch override adds EOG {7, 15}.
+        assert(argmax_configure(true, nullptr, 0) == 128);
+        assert(!argmax_has_suppress());
+
+        // Override with EOG {7, 15}: rows without 7/15 publish cleanly!
+        argmax_set_batch_suppress(eog_ids, 2);
+        assert(argmax_has_suppress());
+        std::vector<float>   sup_logits((size_t) 4 * VOCAB, -1.0f);
+        std::vector<int32_t> ok_ids  = { 1, 2, 3, 4 };
+        std::vector<float>   ok_vals = { 5.0f, 6.0f, 7.0f, 8.0f };
+        for (int r = 0; r < 4; ++r) {
+            sup_logits[(size_t) r * VOCAB + (size_t) ok_ids[(size_t) r]] = ok_vals[(size_t) r];
+        }
+        assert(argmax_can_publish(ok_ids.data(), 4));
+        assert(argmax_publish(ok_ids.data(), ok_vals.data(), 4, sup_logits.data(), stride_bytes));
+        {
+            int32_t oid = -1;
+            float   ov  = 0.0f;
+            assert(argmax_take(2, sup_logits.data() + (size_t) 2 * VOCAB, &oid, &ov) == 1);
+            assert(oid == 3 && ov == 7.0f);
+        }
+
+        // If any row's top-1 hits a suppressed EOG ID (7), argmax_can_publish/publish reject cleanly so caller runs full-logits fallback.
+        std::vector<int32_t> hit_ids = { 1, 7, 3, 4 };
+        assert(!argmax_can_publish(hit_ids.data(), 4));
+        assert(!argmax_publish(hit_ids.data(), ok_vals.data(), 4, sup_logits.data(), stride_bytes));
+        assert(argmax_published() == 0);
+
+        // Explicit empty per-batch override (n == 0) overrides a configured suppress list for batches without ignore_eos.
+        assert(argmax_configure(true, eog_ids, 2) == 128);
+        argmax_set_batch_suppress(nullptr, 0);
+        assert(!argmax_has_suppress());
+        sup_logits[(size_t) 1 * VOCAB + 7] = ok_vals[1];
+        assert(argmax_publish(hit_ids.data(), ok_vals.data(), 4, sup_logits.data(), stride_bytes));
+
+        // Clearing per-batch override (n < 0) restores configured suppress list {7, 15}.
+        argmax_set_batch_suppress(nullptr, -1);
+        assert(argmax_has_suppress());
+        assert(!argmax_publish(hit_ids.data(), ok_vals.data(), 4, sup_logits.data(), stride_bytes));
+    }
+
+    // 7. Per-row greedy mask for mixed batches.
+    {
+        argmax_set_batch_greedy_mask(0b1010ULL, 4);
+        assert(!argmax_row_is_greedy(0, 4));
+        assert(argmax_row_is_greedy(1, 4));
+        assert(!argmax_row_is_greedy(2, 4));
+        assert(argmax_row_is_greedy(3, 4));
+        assert(!argmax_row_is_greedy(1, 8));  // total_rows mismatch rejected
+        argmax_set_batch_greedy_mask(0ULL, 0);
+        assert(!argmax_row_is_greedy(1, 4));
+
+        // NP=16 (16x8 = 128 rows): 128-bit per-row greedy mask + 128-row publication & suppress check.
+        g_test_n_seq_max = 16;
+        const uint64_t lo = (1ULL << 0) | (1ULL << 63);
+        const uint64_t hi = (1ULL << 0) | (1ULL << 63);  // rows 64 and 127
+        argmax_set_batch_greedy_mask128(lo, hi, 128);
+        assert(argmax_row_is_greedy(0, 128));
+        assert(!argmax_row_is_greedy(1, 128));
+        assert(argmax_row_is_greedy(63, 128));
+        assert(argmax_row_is_greedy(64, 128));
+        assert(!argmax_row_is_greedy(65, 128));
+        assert(argmax_row_is_greedy(127, 128));
+        assert(!argmax_row_is_greedy(128, 128));
+        assert(!argmax_row_is_greedy(64, 64));  // total_rows mismatch rejected
+        argmax_set_batch_greedy_mask128(0ULL, 0ULL, 0);
+        assert(!argmax_row_is_greedy(127, 128));
+
+        std::vector<int32_t> ids128(128, 5);
+        std::vector<float>   vals128(128, 9.0f);
+        std::vector<float>   buf128((size_t) 128 * 16, 0.0f);
+        for (int r = 0; r < 128; ++r) {
+            ids128[(size_t) r] = (r % 14) + 1;
+            buf128[(size_t) r * 16 + (size_t) ids128[(size_t) r]] = 9.0f;
+        }
+        argmax_set_ubatch_mode(true, true);
+        const int32_t sup128[1] = { 15 };
+        argmax_set_batch_suppress(sup128, 1);
+        ids128[127] = 15;  // suppressed EOG on final row of 16x8 batch must reject publication
+        assert(!argmax_publish(ids128.data(), vals128.data(), 128, buf128.data(), 16 * sizeof(float)));
+        ids128[127] = 7;
+        buf128[(size_t) 127 * 16 + 7] = 9.0f;
+        assert(argmax_publish(ids128.data(), vals128.data(), 128, buf128.data(), 16 * sizeof(float)));
+        assert(argmax_published() == 128);
+        int32_t out_id = -1;
+        float   out_v  = 0.0f;
+        assert(argmax_take(127, &buf128[(size_t) 127 * 16], &out_id, &out_v) == 1);
+        assert(out_id == 7 && out_v == 9.0f);
+        argmax_set_batch_suppress(nullptr, -1);
+    }
+
+    // 8. Single-slot configure(false) resets enabled state and clears publications.
     g_test_n_seq_max = 1;
     assert(argmax_configure(false, nullptr, 0) == 0);
     assert(!argmax_wanted());

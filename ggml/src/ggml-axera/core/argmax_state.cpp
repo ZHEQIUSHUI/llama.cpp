@@ -34,6 +34,8 @@ struct state {
     int32_t              R = 0;
     std::vector<publication> pubs;
     std::vector<int32_t> suppress;
+    bool                 batch_suppress_set = false;
+    std::vector<int32_t> batch_suppress;
 };
 
 state & s() {
@@ -51,6 +53,9 @@ static argmax_chain_direct_fn g_chain_direct_fn = nullptr;
 static void *                 g_chain_direct_user = nullptr;
 static int                    g_chain_max = 0;
 static std::atomic<bool>      g_batch_all_greedy{ false };
+static std::atomic<uint64_t>  g_batch_greedy_mask_lo{ 0 };
+static std::atomic<uint64_t>  g_batch_greedy_mask_hi{ 0 };
+static std::atomic<int>       g_batch_greedy_n{ 0 };
 
 }  // namespace
 
@@ -142,6 +147,29 @@ bool argmax_batch_all_greedy() {
     return g_batch_all_greedy.load(std::memory_order_acquire);
 }
 
+void argmax_set_batch_greedy_mask(uint64_t mask, int n_rows) {
+    g_batch_greedy_mask_lo.store(mask, std::memory_order_relaxed);
+    g_batch_greedy_mask_hi.store(0ULL, std::memory_order_relaxed);
+    g_batch_greedy_n.store(n_rows, std::memory_order_release);
+}
+
+void argmax_set_batch_greedy_mask128(uint64_t mask_lo, uint64_t mask_hi, int n_rows) {
+    g_batch_greedy_mask_lo.store(mask_lo, std::memory_order_relaxed);
+    g_batch_greedy_mask_hi.store(mask_hi, std::memory_order_relaxed);
+    g_batch_greedy_n.store(n_rows, std::memory_order_release);
+}
+
+bool argmax_row_is_greedy(int row, int total_rows) {
+    const int n = g_batch_greedy_n.load(std::memory_order_acquire);
+    if (n <= 0 || n != total_rows || row < 0 || row >= ARGMAX_MAX_ROWS || row >= n) {
+        return false;
+    }
+    if (row < 64) {
+        return ((g_batch_greedy_mask_lo.load(std::memory_order_relaxed) >> (unsigned) row) & 1ULL) != 0;
+    }
+    return ((g_batch_greedy_mask_hi.load(std::memory_order_relaxed) >> (unsigned) (row - 64)) & 1ULL) != 0;
+}
+
 void argmax_set_ubatch_mode(bool publish_ok, bool direct_alias_ok) {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
@@ -153,6 +181,45 @@ bool argmax_direct_alias_ok() {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
     return v.ubatch_direct_alias_ok;
+}
+
+void argmax_set_batch_suppress(const int32_t * ids, int32_t n) {
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    v.batch_suppress.clear();
+    if (n < 0) {
+        v.batch_suppress_set = false;
+        return;
+    }
+    v.batch_suppress_set = true;
+    if (ids && n > 0) {
+        v.batch_suppress.assign(ids, ids + n);
+        std::sort(v.batch_suppress.begin(), v.batch_suppress.end());
+        v.batch_suppress.erase(
+            std::unique(v.batch_suppress.begin(), v.batch_suppress.end()),
+            v.batch_suppress.end());
+    }
+}
+
+bool argmax_has_suppress() {
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    return v.batch_suppress_set ? !v.batch_suppress.empty() : !v.suppress.empty();
+}
+
+bool argmax_can_publish(const int32_t * ids, int32_t rows) {
+    state & v = s();
+    std::lock_guard<std::mutex> lk(v.mu);
+    if (!v.ubatch_publish_ok || !ids || rows <= 0 || rows > v.R) {
+        return false;
+    }
+    const auto & sup = v.batch_suppress_set ? v.batch_suppress : v.suppress;
+    for (int32_t r = 0; r < rows; ++r) {
+        if (std::binary_search(sup.begin(), sup.end(), ids[r])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
@@ -198,6 +265,12 @@ void argmax_reset() {
     v.R = ARGMAX_MAX_ROWS;
     v.pubs.clear();
     v.suppress.clear();
+    v.batch_suppress_set = false;
+    v.batch_suppress.clear();
+    g_batch_all_greedy.store(false, std::memory_order_relaxed);
+    g_batch_greedy_mask_lo.store(0ULL, std::memory_order_relaxed);
+    g_batch_greedy_mask_hi.store(0ULL, std::memory_order_relaxed);
+    g_batch_greedy_n.store(0, std::memory_order_release);
 }
 
 bool argmax_wanted() {
@@ -224,8 +297,9 @@ bool argmax_publish(const int32_t * ids, const float * logits, int32_t rows, con
         drop_rows();
         return false;
     }
+    const auto & sup = v.batch_suppress_set ? v.batch_suppress : v.suppress;
     for (int32_t r = 0; r < rows; ++r) {
-        if (std::binary_search(v.suppress.begin(), v.suppress.end(), ids[r])) {
+        if (std::binary_search(sup.begin(), sup.end(), ids[r])) {
             drop_rows();
             return false;
         }

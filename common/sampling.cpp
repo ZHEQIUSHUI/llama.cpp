@@ -1068,7 +1068,18 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 }
 
 bool common_sampler_is_npu_argmax_pure(const struct common_sampler * gsmpl) {
-    return gsmpl && gsmpl->npu_argmax && gsmpl->fast_bias.empty();
+    return gsmpl && gsmpl->npu_argmax;
+}
+
+void common_sampler_npu_suppress_ids(const struct common_sampler * gsmpl, std::vector<int32_t> & out) {
+    if (!gsmpl || !gsmpl->npu_argmax) {
+        return;
+    }
+    for (const auto & b : gsmpl->fast_bias) {
+        if (std::isinf(b.bias) && b.bias < 0.0f) {
+            out.push_back((int32_t) b.token);
+        }
+    }
 }
 
 // the largest value of x[0 .. n) (NaN ignored)

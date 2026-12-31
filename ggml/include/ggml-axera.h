@@ -75,10 +75,16 @@ typedef struct ggml_axera_argmax {
     int  (*chain_max_n)(void);
     // multi-slot server hint: 1 iff every output row in the upcoming target batch uses a pure NPU-argmax greedy sampler
     void (*set_batch_all_greedy)(int all_greedy);
+    // per-output-row greedy bitmask for mixed batches (bit r = 1 iff output row r uses a pure NPU-argmax greedy sampler, r < 64)
+    void (*set_batch_greedy_mask)(uint64_t mask, int n_rows);
     // per-ubatch hint from llama_context::decode:
     //   publish_ok      = 1 iff this is the sole ubatch of the logical batch and output rows need no reorder swaps
     //   direct_alias_ok = 1 iff publish_ok and llama_context aliases logits.data = t_logits->data (no host copy)
     void (*set_ubatch_mode)(int publish_ok, int direct_alias_ok);
+    // per-batch -INFINITY suppress token IDs for multi-slot greedy batches (n < 0 clears per-batch override)
+    void (*set_batch_suppress)(const int32_t * ids, int32_t n);
+    // per-output-row 128-bit greedy bitmask for mixed batches up to NP=16 (16x8 = 128 rows)
+    void (*set_batch_greedy_mask128)(uint64_t mask_lo, uint64_t mask_hi, int n_rows);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address
@@ -117,8 +123,14 @@ typedef struct ggml_axera_dflash {
                           int32_t mask_token_id,
                           float * out_lattice,
                           int32_t out_stride);
-    // 1 when BOTH target decode.verify.batch8x4 and draft dflash.draft8x4 are loaded (NP=5..8 native 8x4 mode).
+    // 1 when BOTH target decode.verify.batch8x4/dflash8x4 and draft dflash.draft8x4 are loaded (NP=5..8 native 8x4 mode).
     int  (*has_8x4)(void);
+    // Multi-slot 8x8 DFlash2 mode (NP=5..8): 0=off/absent, 1=auto (adaptive 8x4<->8x8<->batch8), 2=forced 8x8.
+    int  (*has_8x8)(void);
+    // 1 when BOTH target decode.verify.dflash16x4 and draft dflash.draft16x4 are loaded (NP=9..16 native 16x4 mode).
+    int  (*has_16x4)(void);
+    // Multi-slot 16x8 DFlash2 mode (NP=9..16): 0=off/absent, 1=auto (adaptive 16x4<->16x8<->batch16), 2=forced 16x8.
+    int  (*has_16x8)(void);
 } ggml_axera_dflash;
 
 // Native in-process DSpark 3L MTP + AVX2 Markov + P0 N-Gram drafter (DeepSeek-V4.1-Flash),

@@ -19,6 +19,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "ggml-axera.h"
+#include "ggml/src/ggml-axera/core/dflash_tier8.h"
 #include "../src/llama-ext.h" // llama_set_embeddings_nextn (target h_nextn while drafting)
 #include "log.h"
 #include "sampling.h"
@@ -479,6 +480,7 @@ struct server_slot {
         bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+            prompt_clear();
         }
 
         return res;
@@ -564,6 +566,20 @@ struct server_slot {
     bool  spec_mtp             = false;
     bool  spec_dflash          = false;
     bool  spec_adaptive        = true;
+    // 3-tier multi-user DFlash2 scheduler:
+    //   NP=5..8:  8x4-start <-> 8x8  <-> batch8
+    //   NP=9..16: 16x4-start <-> 16x8 <-> batch16
+    static bool mu_8x8_start_enabled() {
+        const char * v = getenv("LLAMA_DFLASH_MU_8X8_START");
+        return v && atoi(v) != 0;
+    }
+    static bool mu_16x8_start_enabled() {
+        const char * v = getenv("LLAMA_DFLASH_MU_16X8_START");
+        return v && atoi(v) != 0;
+    }
+    bool  spec_mu_use_8x8       = mu_8x8_start_enabled();
+    bool  spec_mu_use_16x8      = mu_16x8_start_enabled();
+    int   spec_mu_tier_cooldown = 0;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -641,6 +657,9 @@ struct server_slot {
         spec_retry_at           = 0;
         spec_retry_one          = false;
         spec_structured         = false;
+        spec_mu_use_8x8         = mu_8x8_start_enabled();
+        spec_mu_use_16x8        = mu_16x8_start_enabled();
+        spec_mu_tier_cooldown   = 0;
         spec_nextn_on     = true;
         // the next request's prompt primes the draft KV, which needs the target's h_nextn rows; a dormant
         // request turned them off to run the target at plain speed
@@ -840,7 +859,7 @@ struct server_slot {
         generated_token_probs.push_back(token);
     }
 
-    int get_n_draft_max() {
+    int get_n_draft_max(int n_active_gen = 1) {
         GGML_ASSERT(task);
 
         if (!can_speculate()) {
@@ -996,6 +1015,26 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, spec_probe_n);
         }
 
+        if (spec_dflash && spec && n_active_gen >= 9) {
+            const bool has_16x4     = common_speculative_has_dflash_16x4(spec);
+            const int  df_16x8_mode = common_speculative_has_dflash_16x8(spec);
+            if (has_16x4 && (df_16x8_mode == 0 || (df_16x8_mode == 1 && !spec_mu_use_16x8))) {
+                n_draft_max = std::min(n_draft_max, 3);
+            } else if (!has_16x4 && df_16x8_mode == 0) {
+                const bool has_8x4     = common_speculative_has_dflash_8x4(spec);
+                const int  df_8x8_mode = common_speculative_has_dflash_8x8(spec);
+                if (has_8x4 && (df_8x8_mode == 0 || (df_8x8_mode == 1 && !spec_mu_use_8x8))) {
+                    n_draft_max = std::min(n_draft_max, 3);
+                }
+            }
+        } else if (spec_dflash && spec && n_active_gen >= 5) {
+            const bool has_8x4     = common_speculative_has_dflash_8x4(spec);
+            const int  df_8x8_mode = common_speculative_has_dflash_8x8(spec);
+            if (has_8x4 && (df_8x8_mode == 0 || (df_8x8_mode == 1 && !spec_mu_use_8x8))) {
+                n_draft_max = std::min(n_draft_max, 3);
+            }
+        }
+
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
@@ -1070,6 +1109,9 @@ struct server_slot {
             spec_window_all_draft   += n_draft;
             spec_window_pos = (spec_window_pos + 1) % spec_window_cap;
             spec_window_rounds++;
+            if (spec_mu_tier_cooldown > 0) {
+                spec_mu_tier_cooldown--;
+            }
 
             if (n_active_gen == 1 && spec_window_rounds >= min_rounds && spec_window_n > 0) {
                 const float win_tau = 1.0f + (float) spec_window_total_acc / (float) spec_window_n;
@@ -1816,6 +1858,8 @@ private:
     std::vector<server_slot> slots;
     size_t prefill_rr_cursor = 0;
     std::vector<server_slot *> prefill_rr_order;
+    bool mu_group_use_8x8  = server_slot::mu_8x8_start_enabled();
+    bool mu_group_use_16x8 = server_slot::mu_16x8_start_enabled();
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -4721,8 +4765,13 @@ private:
         if (spec) {
             static const bool   df_adapt     = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
             static const char * df_max_c_env = getenv("LLAMA_DFLASH_MAX_CONC");
+            const bool          has_df_8x4   = common_speculative_has_dflash_8x4(spec.get());
+            const int           df_8x8_mode  = common_speculative_has_dflash_8x8(spec.get());
+            const bool          has_df_16x4  = common_speculative_has_dflash_16x4(spec.get());
+            const int           df_16x8_mode = common_speculative_has_dflash_16x8(spec.get());
             const int           df_max_c     = df_max_c_env ? atoi(df_max_c_env)
-                                                            : (common_speculative_has_dflash_8x4(spec.get()) ? 8 : 4);
+                                                            : ((has_df_16x4 || df_16x8_mode > 0) ? 16 :
+                                                               (has_df_8x4  || df_8x8_mode  > 0) ? 8 : 4);
             if (df_adapt && df_max_c > 0) {
                 int n_busy = 0;
                 for (const auto & sl : slots) {
@@ -4754,6 +4803,42 @@ private:
             }
         }
 
+        int n_active_gen_pre = 0;
+        for (const auto & sl : slots) {
+            if (sl.state == SLOT_STATE_GENERATING) {
+                ++n_active_gen_pre;
+            }
+        }
+        if (spec) {
+            const bool has_df_8x4   = common_speculative_has_dflash_8x4(spec.get());
+            const int  df_8x8_mode  = common_speculative_has_dflash_8x8(spec.get());
+            const bool has_df_16x4  = common_speculative_has_dflash_16x4(spec.get());
+            const int  df_16x8_mode = common_speculative_has_dflash_16x8(spec.get());
+            if (n_active_gen_pre < 5) {
+                mu_group_use_8x8  = server_slot::mu_8x8_start_enabled();
+                mu_group_use_16x8 = server_slot::mu_16x8_start_enabled();
+            } else if (n_active_gen_pre <= 8) {
+                mu_group_use_16x8 = server_slot::mu_16x8_start_enabled();
+                if (df_8x8_mode == 2 || !has_df_8x4) {
+                    mu_group_use_8x8 = true;
+                } else if (df_8x8_mode == 0) {
+                    mu_group_use_8x8 = false;
+                }
+            } else {
+                if (df_16x8_mode == 2 || !has_df_16x4) {
+                    mu_group_use_16x8 = true;
+                } else if (df_16x8_mode == 0) {
+                    mu_group_use_16x8 = false;
+                }
+            }
+            for (auto & sl : slots) {
+                if (sl.state == SLOT_STATE_GENERATING && sl.spec_dflash) {
+                    sl.spec_mu_use_8x8  = mu_group_use_8x8;
+                    sl.spec_mu_use_16x8 = mu_group_use_16x8;
+                }
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING) {
@@ -4775,7 +4860,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = slot.get_n_draft_max(n_active_gen_pre);
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -5545,6 +5630,12 @@ private:
                         const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE_STEP");
                         return e ? std::max<int64_t>(0, atoll(e)) : (int64_t) 512;
                     }();
+                    // Do not split tiny (<256-token) prompts at N-1 just to anchor a recurrent checkpoint:
+                    // splitting adds an extra forward pass + checkpoint copy that exceeds recomputing short prompts.
+                    static const int64_t ckpt_tail_one_min = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_TAIL_ONE_MIN");
+                        return e ? std::max<int64_t>(2, atoll(e)) : (int64_t) 256;
+                    }();
                     bool broke_for_tail_one = false;
 
                     // add prompt tokens for processing in the current batch
@@ -5649,7 +5740,7 @@ private:
                                 break;
                             }
                         }
-                        if (do_checkpoint && ckpt_tail_one && slot.task->n_tokens() >= 2 &&
+                        if (do_checkpoint && ckpt_tail_one && slot.task->n_tokens() >= ckpt_tail_one_min &&
                                 slot.prompt.n_tokens() + 1 == slot.task->n_tokens() &&
                                 input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL) {
                             const int64_t last_ckpt = slot.prompt.checkpoints.empty() ? -1 : slot.prompt.checkpoints.back().n_tokens;
@@ -5930,19 +6021,46 @@ private:
         }();
         const bool set_argmax_hint = has_output && ax_am && ax_am->set_batch_all_greedy;
         if (set_argmax_hint) {
-            bool all_greedy = true;
+            bool                 all_greedy     = true;
+            uint64_t             greedy_mask_lo = 0;
+            uint64_t             greedy_mask_hi = 0;
+            int                  out_idx        = 0;
+            std::vector<int32_t> batch_suppress;
+            std::vector<uint8_t> slot_sup_seen(slots.size(), 0);
             for (int i = off; i < off + batch.view.size(); ++i) {
                 const auto & bt = batch.tokens[i];
                 if (!bt.output) {
                     continue;
                 }
-                if (bt.id_slot < 0 || (size_t) bt.id_slot >= slots.size() ||
-                    !common_sampler_is_npu_argmax_pure(slots[bt.id_slot].smpl.get())) {
+                const bool row_greedy = bt.id_slot >= 0 && (size_t) bt.id_slot < slots.size() &&
+                                        common_sampler_is_npu_argmax_pure(slots[bt.id_slot].smpl.get());
+                if (!row_greedy) {
                     all_greedy = false;
-                    break;
+                } else {
+                    if (out_idx < 64) {
+                        greedy_mask_lo |= (1ULL << (unsigned) out_idx);
+                    } else if (out_idx < 128) {
+                        greedy_mask_hi |= (1ULL << (unsigned) (out_idx - 64));
+                    }
+                    if (!slot_sup_seen[(size_t) bt.id_slot]) {
+                        slot_sup_seen[(size_t) bt.id_slot] = 1;
+                        common_sampler_npu_suppress_ids(slots[bt.id_slot].smpl.get(), batch_suppress);
+                    }
                 }
+                ++out_idx;
             }
             ax_am->set_batch_all_greedy(all_greedy ? 1 : 0);
+            if (ax_am->set_batch_greedy_mask128) {
+                ax_am->set_batch_greedy_mask128(out_idx <= 128 ? greedy_mask_lo : 0ULL,
+                                                out_idx <= 128 ? greedy_mask_hi : 0ULL,
+                                                out_idx <= 128 ? out_idx : 0);
+            } else if (ax_am->set_batch_greedy_mask) {
+                ax_am->set_batch_greedy_mask(out_idx <= 64 ? greedy_mask_lo : 0ULL, out_idx <= 64 ? out_idx : 0);
+            }
+            if (ax_am->set_batch_suppress) {
+                ax_am->set_batch_suppress(batch_suppress.empty() ? nullptr : batch_suppress.data(),
+                                          (int32_t) batch_suppress.size());
+            }
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
@@ -5956,6 +6074,14 @@ private:
         });
         if (set_argmax_hint) {
             ax_am->set_batch_all_greedy(0);
+            if (ax_am->set_batch_greedy_mask128) {
+                ax_am->set_batch_greedy_mask128(0ULL, 0ULL, 0);
+            } else if (ax_am->set_batch_greedy_mask) {
+                ax_am->set_batch_greedy_mask(0ULL, 0);
+            }
+            if (ax_am->set_batch_suppress) {
+                ax_am->set_batch_suppress(nullptr, -1);
+            }
         }
         if (skip_nontail_taps) {
             ax_df->set_skip_prefill_taps(0);
@@ -6449,33 +6575,159 @@ private:
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
 
-        // Multi-slot group adaptive DFlash2 gate: when >= 2 generating DFlash slots are active and
-        // EVERY remaining active DFlash slot has low acceptance (below batch_decode break-even),
-        // switch the group off together so they run lockstep in fast decode.batch without splitting batches.
+        // Multi-slot group adaptive DFlash2 gate + 3-tier 8x4-start <-> 8x8 <-> batch8 scheduler (NP=5..8).
         {
             static const bool df_grp_adapt = getenv("LLAMA_DFLASH_GROUP_ADAPTIVE") == nullptr ||
                 atoi(getenv("LLAMA_DFLASH_GROUP_ADAPTIVE")) != 0;
             const int min_rounds = getenv("LLAMA_DFLASH_GROUP_WINDOW_MIN")
                 ? std::max(4, atoi(getenv("LLAMA_DFLASH_GROUP_WINDOW_MIN"))) : 6;
+            const int tier_min_rounds = getenv("LLAMA_DFLASH_MU_8X8_MIN_ROUNDS")
+                ? std::max(2, atoi(getenv("LLAMA_DFLASH_MU_8X8_MIN_ROUNDS"))) : 3;
             if (df_grp_adapt && spec && slots.size() > 1) {
                 std::vector<server_slot *> active_df;
-                bool all_ready = true;
-                double sum_win_tau = 0.0;
+                bool   all_ready      = true;
+                bool   all_tier_ready = true;
+                bool   cooldown_done  = true;
+                double sum_win_tau    = 0.0;
+                double sum_all_tau    = 0.0;
                 for (auto & sl : slots) {
                     if (sl.state == SLOT_STATE_GENERATING && sl.spec_dflash && !sl.spec_gate_locked) {
                         active_df.push_back(&sl);
+                        if (sl.spec_mu_tier_cooldown > 0) {
+                            cooldown_done = false;
+                        }
                         if (sl.spec_window_rounds < min_rounds || sl.spec_window_n <= 0) {
                             all_ready = false;
-                        } else {
+                        }
+                        if (sl.spec_window_rounds < tier_min_rounds || sl.spec_window_n <= 0) {
+                            all_tier_ready = false;
+                        }
+                        if (sl.spec_window_n > 0 && sl.spec_window_rounds > 0) {
                             sum_win_tau += 1.0 + (double) sl.spec_window_total_acc / (double) sl.spec_window_n;
+                            sum_all_tau += 1.0 + (double) sl.spec_window_all_acc   / (double) sl.spec_window_rounds;
                         }
                     }
                 }
-                if (active_df.size() >= 2 && all_ready) {
+                const bool is_dense_27b = model_tgt && llama_model_n_embd(model_tgt) >= 5120 && llama_model_n_layer(model_tgt) >= 64;
+                if (active_df.size() >= 9 && (all_ready || all_tier_ready)) {
+                    const float mean_win = (float) (sum_win_tau / (double) active_df.size());
+                    const float mean_all = (float) (sum_all_tau / (double) active_df.size());
+                    axera::dflash_tier8::thresholds thr = axera::dflash_tier8::thresholds_16();
+                    thr.min_rounds      = min_rounds;
+                    thr.tier_min_rounds = tier_min_rounds;
+                    if (const char * e = getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")) {
+                        thr.close_tau = (float) atof(e);
+                    } else if (const char * e = getenv("LLAMA_DFLASH_MU_CLOSE_TAU16")) {
+                        thr.close_tau = (float) atof(e);
+                    }
+                    if (const char * e = getenv("LLAMA_DFLASH_MU_16X8_UP_TAU")) {
+                        thr.up_tau = (float) atof(e);
+                    }
+                    if (const char * e = getenv("LLAMA_DFLASH_MU_16X8_DOWN_TAU")) {
+                        thr.down_tau = (float) atof(e);
+                    }
+                    const bool has_16x4     = common_speculative_has_dflash_16x4(spec.get());
+                    const int  df_16x8_mode = common_speculative_has_dflash_16x8(spec.get());
+                    const auto act = axera::dflash_tier8::evaluate(
+                        df_16x8_mode, has_16x4, mu_group_use_16x8,
+                        all_ready, all_tier_ready, cooldown_done,
+                        mean_win, mean_all, thr);
+                    if (act == axera::dflash_tier8::action::close_to_batch8) {
+                        for (auto * sl : active_df) {
+                            sl->spec_gate_on     = false;
+                            sl->spec_gate_locked = true;
+                            sl->spec_draft.clear();
+                            SLT_INF(*sl, "adaptive DFlash group off (n=%zu, mean_win_tau=%.2f, mean_all_tau=%.2f < %.2f -> batch16)\n",
+                                    active_df.size(), (double) mean_win, (double) mean_all, (double) thr.close_tau);
+                        }
+                    } else if (act == axera::dflash_tier8::action::promote_8x8 ||
+                               act == axera::dflash_tier8::action::demote_8x4) {
+                        const bool next_16x8 = (act == axera::dflash_tier8::action::promote_8x8);
+                        mu_group_use_16x8    = next_16x8;
+                        for (auto * sl : active_df) {
+                            sl->spec_mu_use_16x8        = next_16x8;
+                            sl->spec_mu_tier_cooldown   = next_16x8 ? 0 : thr.cooldown_rounds;
+                            sl->spec_draft.clear();
+                            for (int wi = 0; wi < server_slot::spec_window_cap; ++wi) {
+                                sl->spec_window_acc[wi]   = 0;
+                                sl->spec_window_draft[wi] = 0;
+                            }
+                            sl->spec_window_n           = 0;
+                            sl->spec_window_pos         = 0;
+                            sl->spec_window_rounds      = 0;
+                            sl->spec_window_total_acc   = 0;
+                            sl->spec_window_total_draft = 0;
+                            sl->spec_window_all_acc     = 0;
+                            sl->spec_window_all_draft   = 0;
+                            SLT_INF(*sl, "adaptive DFlash tier %s (n=%zu, mean_win_tau=%.2f, mean_all_tau=%.2f)\n",
+                                    next_16x8 ? "16x4 -> 16x8" : "16x8 -> 16x4",
+                                    active_df.size(), (double) mean_win, (double) mean_all);
+                        }
+                    }
+                } else if (active_df.size() >= 5 && (all_ready || all_tier_ready)) {
+                    const float mean_win = (float) (sum_win_tau / (double) active_df.size());
+                    const float mean_all = (float) (sum_all_tau / (double) active_df.size());
+                    axera::dflash_tier8::thresholds thr;  // Qwen3.6 defaults: close=1.85, up=3.45, down=4.65, cooldown=16
+                    thr.min_rounds      = min_rounds;
+                    thr.tier_min_rounds = tier_min_rounds;
+                    if (is_dense_27b) {
+                        thr.up_tau   = 3.30f;
+                        thr.down_tau = 4.50f;
+                    }
+                    if (const char * e = getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")) {
+                        thr.close_tau = (float) atof(e);
+                    } else if (const char * e = getenv("LLAMA_DFLASH_MU_CLOSE_TAU8")) {
+                        thr.close_tau = (float) atof(e);
+                    }
+                    if (const char * e = getenv("LLAMA_DFLASH_MU_8X8_UP_TAU")) {
+                        thr.up_tau = (float) atof(e);
+                    }
+                    if (const char * e = getenv("LLAMA_DFLASH_MU_8X8_DOWN_TAU")) {
+                        thr.down_tau = (float) atof(e);
+                    }
+                    const bool has_8x4     = common_speculative_has_dflash_8x4(spec.get());
+                    const int  df_8x8_mode = common_speculative_has_dflash_8x8(spec.get());
+                    const auto act = axera::dflash_tier8::evaluate(
+                        df_8x8_mode, has_8x4, mu_group_use_8x8,
+                        all_ready, all_tier_ready, cooldown_done,
+                        mean_win, mean_all, thr);
+                    if (act == axera::dflash_tier8::action::close_to_batch8) {
+                        for (auto * sl : active_df) {
+                            sl->spec_gate_on     = false;
+                            sl->spec_gate_locked = true;
+                            sl->spec_draft.clear();
+                            SLT_INF(*sl, "adaptive DFlash group off (n=%zu, mean_win_tau=%.2f, mean_all_tau=%.2f < %.2f -> batch8)\n",
+                                    active_df.size(), (double) mean_win, (double) mean_all, (double) thr.close_tau);
+                        }
+                    } else if (act == axera::dflash_tier8::action::promote_8x8 ||
+                               act == axera::dflash_tier8::action::demote_8x4) {
+                        const bool next_8x8 = (act == axera::dflash_tier8::action::promote_8x8);
+                        mu_group_use_8x8    = next_8x8;
+                        for (auto * sl : active_df) {
+                            sl->spec_mu_use_8x8         = next_8x8;
+                            sl->spec_mu_tier_cooldown   = next_8x8 ? 0 : thr.cooldown_rounds;
+                            sl->spec_draft.clear();
+                            for (int wi = 0; wi < server_slot::spec_window_cap; ++wi) {
+                                sl->spec_window_acc[wi]   = 0;
+                                sl->spec_window_draft[wi] = 0;
+                            }
+                            sl->spec_window_n           = 0;
+                            sl->spec_window_pos         = 0;
+                            sl->spec_window_rounds      = 0;
+                            sl->spec_window_total_acc   = 0;
+                            sl->spec_window_total_draft = 0;
+                            sl->spec_window_all_acc     = 0;
+                            sl->spec_window_all_draft   = 0;
+                            SLT_INF(*sl, "adaptive DFlash tier %s (n=%zu, mean_win_tau=%.2f, mean_all_tau=%.2f)\n",
+                                    next_8x8 ? "8x4 -> 8x8" : "8x8 -> 8x4",
+                                    active_df.size(), (double) mean_win, (double) mean_all);
+                        }
+                    }
+                } else if (active_df.size() >= 2 && active_df.size() <= 4 && all_ready) {
                     const double mean_tau = sum_win_tau / (double) active_df.size();
-                    const double def_thr  = active_df.size() >= 5 ? 1.70
-                                          : active_df.size() <= 2 ? 2.00
-                                                                  : 2.05;
+                    const double def_thr  = is_dense_27b
+                                          ? (active_df.size() <= 2 ? 1.20 : 1.38)
+                                          : (active_df.size() <= 2 ? 2.00 : 2.05);
                     const double grp_thr  = getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")
                         ? atof(getenv("LLAMA_DFLASH_GROUP_CLOSE_TAU")) : def_thr;
                     if (mean_tau < grp_thr) {
