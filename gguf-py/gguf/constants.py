@@ -6362,6 +6362,7 @@ class VisionProjectorType:
     INTERNVL = "internvl"
     QWEN2A = "qwen2a" # audio
     QWEN3A = "qwen3a" # audio
+    FUN_ASR_NANO = "fun_asr_nano" # audio
     GLMA = "glma" # audio
     QWEN25O = "qwen2.5o" # omni
     VOXTRAL = "voxtral"

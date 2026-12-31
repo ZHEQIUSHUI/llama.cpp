@@ -68,7 +68,7 @@ struct composite final : model {
         if (vit && (vit_graph(g) || minicpm_ocr_vit_graph(g))) {
             return vit.get();
         }
-        if (audio && qwen3_asr_graph(g)) {
+        if (audio && (qwen3_asr_graph(g) || fun_asr_nano_graph(g))) {
             return audio.get();
         }
         if (gen && !llm_graph(g)) {
@@ -228,6 +228,7 @@ constexpr adapter_row adapters[] = {
     { "qwen3vl4b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false, false },
     { "qwen3vl8b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false, false },
     { "qwen3",          make_qwen3,          nullptr,                   false, false, false, false },
+    { "fun_asr_nano",   make_qwen3,          nullptr,                   false, false, false, false },
     { "cosyvoice3_llm", make_phase_dense,    nullptr,                   false, false, false, false },
     { "cpm5",           make_cpm5,           nullptr,                   true,  false, false, false },
     // the base LM is on the NPU only with its prefill kernel (else llama.cpp runs it on the CPU): see model_caps_of
@@ -267,7 +268,7 @@ static std::shared_ptr<model> make_model_of(const manifest & m) {
     auto c    = std::make_shared<composite>();
     c->llm    = llm;
     c->vit    = (m.model == "unlimited_svg" && vision) ? row.vit(m) : vision1 ? row.vit(m) : vision ? make_qwen35_vit(m) : nullptr;
-    c->audio  = audio ? make_qwen3_asr(m) : nullptr;
+    c->audio  = audio ? (m.model == "fun_asr_nano" ? make_fun_asr_nano(m) : make_qwen3_asr(m)) : nullptr;
     c->gen    = gen ? make_qwen3_tts(m) : nullptr;
     c->dflash = dflash ? make_dflash(m) : nullptr;
     return c;
@@ -311,6 +312,9 @@ bool kq_mask_check() {
 bool mmproj_host_weights(const manifest & m) {
     if (m.model == "unlimited_svg") return true;
     if (m.model == "qwen3_omni_moe" && m.has("vit") && m.has("audio.enc")) {
+        return true;
+    }
+    if (m.model == "fun_asr_nano" && m.has("audio.enc")) {
         return true;
     }
     bool whole = false, other = false;

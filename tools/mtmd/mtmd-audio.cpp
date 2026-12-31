@@ -1874,3 +1874,211 @@ bool mtmd_audio_preprocessor_muse_spark_audio::preprocess(
     output.push_back(std::move(mel));
     return true;
 }
+
+//
+// mtmd_audio_preprocessor_fun_asr_nano
+//
+// Deterministic Kaldi 80-mel Hamming fbank (16 kHz, 25 ms / 400 samples, 10 ms / 160 hop,
+// n_fft=512, preemph=0.97, remove_dc_offset=True, dither=0, snip_edges=True, *32768.0, no CMVN),
+// LFR (m=7, n=6 -> 560-dim), scaled by sqrt(512) + FP32 Sinusoidal PE (pos=1..T_lfr, depth=560).
+// Output layout: n_len = 560 (nx, fastest-varying), n_mel = T_lfr (ny, rows).
+//
+
+static void fun_asr_fft_512(float * re, float * im) {
+    constexpr int N = 512;
+    // bit-reversal permutation
+    for (int i = 1, j = 0; i < N; ++i) {
+        int bit = N >> 1;
+        for (; j & bit; bit >>= 1) {
+            j ^= bit;
+        }
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    for (int len = 2; len <= N; len <<= 1) {
+        const float ang  = -2.0f * (float) M_PI / (float) len;
+        const float wlen_r = std::cos(ang);
+        const float wlen_i = std::sin(ang);
+        for (int i = 0; i < N; i += len) {
+            float wr = 1.0f, wi = 0.0f;
+            const int half = len >> 1;
+            for (int j = 0; j < half; ++j) {
+                const float ur = re[i + j];
+                const float ui = im[i + j];
+                const float vr = re[i + j + half] * wr - im[i + j + half] * wi;
+                const float vi = re[i + j + half] * wi + im[i + j + half] * wr;
+                re[i + j]        = ur + vr;
+                im[i + j]        = ui + vi;
+                re[i + j + half] = ur - vr;
+                im[i + j + half] = ui - vi;
+                const float nwr  = wr * wlen_r - wi * wlen_i;
+                wi               = wr * wlen_i + wi * wlen_r;
+                wr               = nwr;
+            }
+        }
+    }
+}
+
+void mtmd_audio_preprocessor_fun_asr_nano::initialize() {
+    const int win_len  = hparams.audio_window_len > 0 ? hparams.audio_window_len : 400;
+    const int n_fft    = hparams.audio_n_fft > 0 ? hparams.audio_n_fft : 512;
+    const int n_bins   = n_fft / 2 + 1;
+    const int n_mel    = hparams.n_mel_bins > 0 ? hparams.n_mel_bins : 80;
+    const int sr       = hparams.audio_sample_rate > 0 ? hparams.audio_sample_rate : 16000;
+
+    window.resize((size_t) win_len);
+    for (int i = 0; i < win_len; ++i) {
+        window[(size_t) i] = 0.54f - 0.46f * std::cos(2.0f * (float) M_PI * (float) i / (float) (win_len - 1));
+    }
+
+    auto hz_to_mel = [](double f) { return 1127.0 * std::log(1.0 + f / 700.0); };
+    const double mel_low  = hz_to_mel(20.0);
+    const double mel_high = hz_to_mel(0.5 * (double) sr);
+    std::vector<double> pts((size_t) (n_mel + 2));
+    for (int i = 0; i < n_mel + 2; ++i) {
+        pts[(size_t) i] = mel_low + (mel_high - mel_low) * (double) i / (double) (n_mel + 1);
+    }
+
+    mel_fb.assign((size_t) n_mel * (size_t) n_bins, 0.0f);
+    for (int b = 0; b < n_bins; ++b) {
+        const double m_bin = hz_to_mel((double) b * ((double) sr / (double) n_fft));
+        for (int m = 0; m < n_mel; ++m) {
+            const double L = pts[(size_t) m];
+            const double C = pts[(size_t) (m + 1)];
+            const double R = pts[(size_t) (m + 2)];
+            double v = std::min((m_bin - L) / (C - L), (R - m_bin) / (R - C));
+            if (v > 0.0) {
+                mel_fb[(size_t) m * (size_t) n_bins + (size_t) b] = (float) v;
+            }
+        }
+    }
+}
+
+bool mtmd_audio_preprocessor_fun_asr_nano::preprocess(
+        const float * samples,
+        size_t n_samples,
+        std::vector<mtmd_audio_mel> & output) const {
+    if (n_samples == 0 || window.empty() || mel_fb.empty()) {
+        return false;
+    }
+    const int sr       = hparams.audio_sample_rate > 0 ? hparams.audio_sample_rate : 16000;
+    const int win_len  = hparams.audio_window_len > 0 ? hparams.audio_window_len : 400;
+    const int hop_len  = hparams.audio_hop_len > 0 ? hparams.audio_hop_len : 160;
+    const int n_fft    = hparams.audio_n_fft > 0 ? hparams.audio_n_fft : 512;
+    const int n_bins   = n_fft / 2 + 1;
+    const int n_mel    = hparams.n_mel_bins > 0 ? hparams.n_mel_bins : 80;
+    const int lfr_m    = hparams.fun_asr_lfr_m > 0 ? hparams.fun_asr_lfr_m : 7;
+    const int lfr_n    = hparams.fun_asr_lfr_n > 0 ? hparams.fun_asr_lfr_n : 6;
+    const int in_dim   = n_mel * lfr_m; // 560
+    const float scale  = std::sqrt((float) (hparams.n_embd > 0 ? hparams.n_embd : 512));
+
+    int chunk_sec = hparams.audio_chunk_len > 0 ? hparams.audio_chunk_len : 15;
+    if (const char * env = std::getenv("FUNASR_CHUNK_SEC")) {
+        int v = std::atoi(env);
+        if (v >= 5 && v <= 30) {
+            chunk_sec = v;
+        }
+    }
+    const size_t chunk_samples = (size_t) chunk_sec * (size_t) sr;
+
+    // Precompute sinusoidal PE timescales for depth = in_dim (560):
+    // half = 280; log_inc = log(10000) / (half - 1); inv_t[i] = exp(-i * log_inc)
+    const int half = in_dim / 2;
+    std::vector<double> inv_t((size_t) half);
+    const double log_inc = std::log(10000.0) / (double) (half - 1);
+    for (int i = 0; i < half; ++i) {
+        inv_t[(size_t) i] = std::exp(-(double) i * log_inc);
+    }
+
+    output.clear();
+    for (size_t offset = 0; offset < n_samples; offset += chunk_samples) {
+        const size_t len = std::min(chunk_samples, n_samples - offset);
+        if ((int) len < win_len) {
+            if (!output.empty()) {
+                break; // ignore tiny trailing sub-frame remainder
+            }
+            // Pad very short clip to win_len
+        }
+        std::vector<float> wav(std::max<size_t>(len, (size_t) win_len), 0.0f);
+        for (size_t i = 0; i < len; ++i) {
+            wav[i] = samples[offset + i] * 32768.0f;
+        }
+
+        const int T = (int) ((wav.size() - (size_t) win_len) / (size_t) hop_len + 1);
+        if (T <= 0) {
+            continue;
+        }
+
+        std::vector<float> fbank((size_t) T * (size_t) n_mel);
+        std::vector<float> frame((size_t) win_len);
+        std::vector<float> re((size_t) n_fft);
+        std::vector<float> im((size_t) n_fft);
+        std::vector<float> pwr((size_t) n_bins);
+        constexpr float flt_eps = 1.1920928955078125e-07f; // np.finfo(np.float32).eps
+
+        for (int t = 0; t < T; ++t) {
+            const float * src = wav.data() + (size_t) t * (size_t) hop_len;
+            double mean = 0.0;
+            for (int i = 0; i < win_len; ++i) {
+                mean += (double) src[i];
+            }
+            const float fmean = (float) (mean / (double) win_len);
+            for (int i = 0; i < win_len; ++i) {
+                frame[(size_t) i] = src[i] - fmean;
+            }
+            std::fill(re.begin(), re.end(), 0.0f);
+            std::fill(im.begin(), im.end(), 0.0f);
+            re[0] = frame[0] * (1.0f - 0.97f) * window[0];
+            for (int i = 1; i < win_len; ++i) {
+                re[(size_t) i] = (frame[(size_t) i] - 0.97f * frame[(size_t) (i - 1)]) * window[(size_t) i];
+            }
+            fun_asr_fft_512(re.data(), im.data());
+            for (int b = 0; b < n_bins; ++b) {
+                pwr[(size_t) b] = re[(size_t) b] * re[(size_t) b] + im[(size_t) b] * im[(size_t) b];
+            }
+            float * dst = fbank.data() + (size_t) t * (size_t) n_mel;
+            for (int m = 0; m < n_mel; ++m) {
+                const float * fb_row = mel_fb.data() + (size_t) m * (size_t) n_bins;
+                float acc = 0.0f;
+                for (int b = 0; b < n_bins; ++b) {
+                    acc += pwr[(size_t) b] * fb_row[b];
+                }
+                dst[m] = std::log(std::max(acc, flt_eps));
+            }
+        }
+
+        // LFR (m=7, n=6) with edge replication
+        const int pad_l = (lfr_m - 1) / 2;
+        const int T_lfr = (T + lfr_n - 1) / lfr_n;
+        mtmd_audio_mel mel;
+        mel.n_len     = in_dim; // nx = 560 (fastest-varying)
+        mel.n_len_org = T_lfr;
+        mel.n_mel     = T_lfr;  // ny = T_lfr (rows)
+        mel.data.resize((size_t) T_lfr * (size_t) in_dim);
+
+        for (int i = 0; i < T_lfr; ++i) {
+            float * out_row = mel.data.data() + (size_t) i * (size_t) in_dim;
+            const double pos = (double) (i + 1); // 1-indexed sinusoidal PE
+            for (int k = 0; k < lfr_m; ++k) {
+                int src_t = i * lfr_n + k - pad_l;
+                if (src_t < 0) src_t = 0;
+                if (src_t >= T) src_t = T - 1;
+                const float * frow = fbank.data() + (size_t) src_t * (size_t) n_mel;
+                for (int m = 0; m < n_mel; ++m) {
+                    out_row[k * n_mel + m] = frow[m] * scale;
+                }
+            }
+            // Add sinusoidal PE: [sin(pos * inv_t[0..half-1]), cos(pos * inv_t[0..half-1])]
+            for (int d = 0; d < half; ++d) {
+                const double ang = pos * inv_t[(size_t) d];
+                out_row[d]        += (float) std::sin(ang);
+                out_row[half + d] += (float) std::cos(ang);
+            }
+        }
+        output.push_back(std::move(mel));
+    }
+    return !output.empty();
+}
