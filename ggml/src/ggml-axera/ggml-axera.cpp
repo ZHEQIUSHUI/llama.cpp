@@ -615,9 +615,13 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
     if (axera::axcl_multichip_env_active()) {
         if (const char * e = std::getenv("GGML_AXERA_MAX_SLOTS")) {
             const int v = std::atoi(e);
-            if (v >= 1 && v <= 8) {
+            if (v >= 1 && v <= 32) {
                 return (uint32_t) v;
             }
+        }
+        // DSV41 Multibatch Mega-Verify supports up to B=16 concurrent sequences; keep 8 default otherwise.
+        if (const char * mb = std::getenv("GGML_AXERA_DSV41_MB_MEGA"); mb && mb[0] == '1' && mb[1] == '\0') {
+            return 16u;
         }
         return 8u;
     }

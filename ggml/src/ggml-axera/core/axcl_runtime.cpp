@@ -100,10 +100,158 @@ static_assert(sizeof(ax_shmem_signal_addr_info_abi) == 56, "axShmemSignalAddrInf
 static_assert(offsetof(ax_shmem_signal_addr_info_abi, hw_slot) == 28, "axShmemSignalAddrInfo::hwSlot offset mismatch");
 static_assert(offsetof(ax_shmem_signal_addr_info_abi, flags) == 36, "axShmemSignalAddrInfo::flags offset mismatch");
 
-constexpr const char * kNeulinkSigNames[8] = {
-    "even_s1_b", "even_s1_a", "even_s2_b", "even_s2_a",
-    "odd_s1_b",  "odd_s1_a",  "odd_s2_b",  "odd_s2_a",
+// 18 named NeuLink signals: 0..7 legacy SB, 8..13 Mega Verify/MoE, 14..17 Mega Prefill AG1.
+constexpr const char * kNeulinkSigNames[kNeulinkNumSignals] = {
+    "even_s1_b",    "even_s1_a",    "even_s2_b",    "even_s2_a",
+    "odd_s1_b",     "odd_s1_a",     "odd_s2_b",     "odd_s2_a",
+    "v2_cw_0",      "v2_ccw_0",     "v2_cw_1",      "v2_ccw_1",
+    "v2_cw_2",      "v2_ccw_2",
+    "pf_ag1_r1_cw", "pf_ag1_r1_ccw","pf_ag1_r2_cw", "pf_ag1_r2_ccw",
 };
+
+bool resolve_neulink_resource_val(const std::string &         res_name,
+                                  int                         peer,
+                                  int                         rank,
+                                  const neulink_patch_addrs & addrs,
+                                  const neulink_patch_addrs * addrs_moe,
+                                  uint64_t &                  out_val64) {
+    auto check_buf_pa = [&](uint64_t pa_div32) -> bool {
+        if (pa_div32 == 0) {
+            std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d zero PA for %s peer=%d\n",
+                         rank, res_name.c_str(), peer);
+            return false;
+        }
+        out_val64 = pa_div32;
+        return true;
+    };
+
+    if (res_name == "partial" || res_name == "buffer" ||
+        res_name == "partial_attn" || res_name == "attn_partial") {
+        return check_buf_pa(addrs.buf_pa_div32[peer]);
+    }
+    if (res_name == "partial_moe" || res_name == "moe_partial" || res_name == "moe_partial_ddr") {
+        const neulink_patch_addrs & m_addrs = addrs_moe ? *addrs_moe : addrs;
+        return check_buf_pa(m_addrs.buf_pa_div32[peer]);
+    }
+    if (res_name == "attn_u8" || res_name == "attn_bf16" ||
+        res_name == "attn_fp32" || res_name == "attn_i32") {
+        return check_buf_pa(addrs.mega_attn_pkt_pa_div32[peer]);
+    }
+    if (res_name == "moe_x" || res_name == "moe_i32") {
+        return check_buf_pa(addrs.mega_moe_pkt_pa_div32[peer]);
+    }
+    if (res_name == "sync_buf") {
+        return check_buf_pa(addrs.mega_sync_buf_pa_div32[peer]);
+    }
+
+    int sig_idx = -1;
+    for (int i = 0; i < kNeulinkNumSignals; ++i) {
+        if (res_name == kNeulinkSigNames[i]) {
+            sig_idx = i;
+            break;
+        }
+    }
+    if (sig_idx < 0) {
+        std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d unknown patch resource '%s'\n",
+                     rank, res_name.c_str());
+        return false;
+    }
+    const uint64_t sig_v = addrs.sig_val[sig_idx][peer];
+    if (peer != rank && sig_v == 0) {
+        std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d zero signal PA for %s peer=%d\n",
+                     rank, res_name.c_str(), peer);
+        return false;
+    }
+    out_val64 = sig_v;
+    return true;
+}
+
+bool apply_sig_imm_line(std::vector<uint8_t> & blob,
+                        const std::string &    line,
+                        int                    rank,
+                        uint16_t               sig_base) {
+    // Strip optional trailing `# comment` before parsing `SIG_IMM <offset_bytes> <delta>`.
+    const size_t       hash = line.find('#');
+    std::istringstream iss(hash == std::string::npos ? line : line.substr(0, hash));
+    std::string        tag;
+    size_t             offset_bytes = 0;
+    int64_t            delta        = -1;
+    if (!(iss >> tag >> offset_bytes >> delta) || tag != "SIG_IMM" || delta < 0 || delta > 0xFFFF) {
+        std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d malformed SIG_IMM line: %s\n",
+                     rank, line.c_str());
+        return false;
+    }
+    const uint32_t patched_u32 = static_cast<uint32_t>(sig_base) + static_cast<uint32_t>(delta);
+    if (patched_u32 > 0xFFFFu) {
+        std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d SIG_IMM overflow (sig_base=%u delta=%lld)\n",
+                     rank, static_cast<unsigned>(sig_base), static_cast<long long>(delta));
+        return false;
+    }
+    if (offset_bytes + sizeof(uint16_t) > blob.size()) {
+        std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d SIG_IMM offset %zu out of bounds (size=%zu)\n",
+                     rank, offset_bytes, blob.size());
+        return false;
+    }
+    // Instruction_fields_sync_neulink.value occupies bits 48:63 (LE uint16_t at bytes +6..+7).
+    const uint16_t imm16   = static_cast<uint16_t>(patched_u32);
+    blob[offset_bytes]     = static_cast<uint8_t>(imm16 & 0xFFu);
+    blob[offset_bytes + 1] = static_cast<uint8_t>((imm16 >> 8) & 0xFFu);
+    return true;
+}
+
+bool apply_set_imm_line(std::vector<uint8_t> &      blob,
+                        const std::string &         line,
+                        int                         rank,
+                        const neulink_patch_addrs & addrs,
+                        const neulink_patch_addrs * addrs_moe,
+                        bool &                      out_applied) {
+    out_applied = false;
+    const size_t hash = line.find('#');
+    if (hash == std::string::npos) return true;
+
+    size_t offset_bytes = 0;
+    {
+        std::istringstream iss(line.substr(0, hash));
+        if (!(iss >> offset_bytes)) return true;
+    }
+
+    std::string res_name;
+    int         peer = -1;
+    int         hi   = -1;
+    {
+        std::istringstream iss(line.substr(hash + 1));
+        std::string        tok;
+        iss >> res_name;
+        while (iss >> tok) {
+            if (tok.rfind("peer=", 0) == 0) {
+                peer = std::atoi(tok.c_str() + 5);
+            } else if (tok.rfind("hi=", 0) == 0) {
+                hi = std::atoi(tok.c_str() + 3);
+            }
+        }
+    }
+    if (res_name.empty() || peer < 0 || peer >= 4 || (hi != 0 && hi != 1)) {
+        std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d malformed patch line: %s\n", rank, line.c_str());
+        return false;
+    }
+
+    uint64_t val64 = 0;
+    if (!resolve_neulink_resource_val(res_name, peer, rank, addrs, addrs_moe, val64)) {
+        return false;
+    }
+    if (offset_bytes + sizeof(uint32_t) > blob.size()) {
+        std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d patch offset %zu out of bounds (size=%zu)\n",
+                     rank, offset_bytes, blob.size());
+        return false;
+    }
+    // Instruction_fields_add_neulink.imm occupies bits 32:63 (LE uint32_t at bytes +4..+7).
+    const uint32_t imm = (hi == 0)
+        ? static_cast<uint32_t>(val64 & 0xFFFFFFFFULL)
+        : static_cast<uint32_t>(val64 >> 32);
+    std::memcpy(blob.data() + offset_bytes, &imm, sizeof(uint32_t));
+    out_applied = true;
+    return true;
+}
 
 bool dfs_ham_ring(const uint8_t * adj, int world, int depth, std::vector<uint8_t> & used, std::vector<int32_t> & path) {
     if (depth == world) {
@@ -144,7 +292,8 @@ bool patch_neulink_axmodel_blob(std::vector<uint8_t> &      blob,
                                 int                         rank,
                                 const neulink_patch_addrs & addrs,
                                 int                         expected_sites,
-                                const neulink_patch_addrs * addrs_moe) {
+                                const neulink_patch_addrs * addrs_moe,
+                                uint16_t                    sig_base) {
     if (rank < 0 || rank >= 4 || blob.empty()) {
         return false;
     }
@@ -152,80 +301,18 @@ bool patch_neulink_axmodel_blob(std::vector<uint8_t> &      blob,
     std::string        line;
     int                patched = 0;
     while (std::getline(tf, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        const size_t hash = line.find('#');
-        if (hash == std::string::npos) continue;
-
-        size_t offset = 0;
-        {
-            std::istringstream iss(line.substr(0, hash));
-            if (!(iss >> offset)) continue;
+        const size_t first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const std::string trimmed = line.substr(first);
+        if (trimmed.rfind("SIG_IMM", 0) == 0 &&
+            (trimmed.size() == 7 || trimmed[7] == ' ' || trimmed[7] == '\t')) {
+            if (!apply_sig_imm_line(blob, trimmed, rank, sig_base)) return false;
+            ++patched;
+            continue;
         }
-
-        std::string res_name;
-        int         peer = -1;
-        int         hi   = -1;
-        {
-            std::istringstream iss(line.substr(hash + 1));
-            std::string        tok;
-            iss >> res_name;
-            while (iss >> tok) {
-                if (tok.rfind("peer=", 0) == 0) {
-                    peer = std::atoi(tok.c_str() + 5);
-                } else if (tok.rfind("hi=", 0) == 0) {
-                    hi = std::atoi(tok.c_str() + 3);
-                }
-            }
-        }
-        if (res_name.empty() || peer < 0 || peer >= 4 || (hi != 0 && hi != 1)) {
-            std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d malformed patch line: %s\n", rank, line.c_str());
-            return false;
-        }
-
-        uint64_t val64 = 0;
-        if (res_name == "partial" || res_name == "buffer" || res_name == "partial_attn") {
-            val64 = addrs.buf_pa_div32[peer];
-            if (val64 == 0) {
-                std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d zero PA for %s peer=%d\n", rank, res_name.c_str(), peer);
-                return false;
-            }
-        } else if (res_name == "partial_moe") {
-            const neulink_patch_addrs & m_addrs = addrs_moe ? *addrs_moe : addrs;
-            val64 = m_addrs.buf_pa_div32[peer];
-            if (val64 == 0) {
-                std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d zero PA for %s peer=%d\n", rank, res_name.c_str(), peer);
-                return false;
-            }
-        } else {
-            int sidx = -1;
-            for (int i = 0; i < 8; ++i) {
-                if (res_name == kNeulinkSigNames[i]) {
-                    sidx = i;
-                    break;
-                }
-            }
-            if (sidx < 0) {
-                std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d unknown patch resource '%s'\n", rank, res_name.c_str());
-                return false;
-            }
-            val64 = addrs.sig_val[sidx][peer];
-            if (peer != rank && val64 == 0) {
-                std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d zero signal PA for %s peer=%d\n",
-                             rank, res_name.c_str(), peer);
-                return false;
-            }
-        }
-
-        if (offset + sizeof(uint32_t) > blob.size()) {
-            std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d patch offset %zu out of bounds (size=%zu)\n",
-                         rank, offset, blob.size());
-            return false;
-        }
-        const uint32_t imm = (hi == 0)
-            ? static_cast<uint32_t>(val64 & 0xFFFFFFFFULL)
-            : static_cast<uint32_t>(val64 >> 32);
-        std::memcpy(blob.data() + offset, &imm, sizeof(uint32_t));
-        ++patched;
+        bool applied = false;
+        if (!apply_set_imm_line(blob, trimmed, rank, addrs, addrs_moe, applied)) return false;
+        if (applied) ++patched;
     }
 
     if (expected_sites > 0 && patched != expected_sites) {
@@ -268,6 +355,68 @@ bool discover_1hop_c2c_ring(const uint8_t * adj_matrix, int world, std::vector<i
     }
     out_ring = std::move(path);
     return true;
+}
+
+mc_hw_health_report evaluate_hw_health_and_topology(const uint8_t *          adj_matrix,
+                                                    int                      world,
+                                                    const mc_hw_probe_info * dev_info) {
+    mc_hw_health_report rep;
+    if (!adj_matrix || world <= 0) return rep;
+    for (int u = 0; u < world; ++u) {
+        for (int v = u + 1; v < world; ++v) {
+            if (adj_matrix[u * world + v] != adj_matrix[v * world + u]) rep.c2c_adj_symmetric = false;
+        }
+    }
+    rep.c2c_ring_ok = discover_1hop_c2c_ring(adj_matrix, world, rep.ring_order);
+    if (!dev_info) return rep;
+
+    int      bw_cnt        = 0;
+    double   bw_sum        = 0.0;
+    uint32_t max_cur_speed = 0;
+    uint32_t max_cur_width = 0;
+    for (int d = 0; d < world; ++d) {
+        if (dev_info[d].bw_probe_ok && dev_info[d].h2d_mbps > 0.0) {
+            const double bw = dev_info[d].h2d_mbps;
+            if (bw_cnt == 0 || bw < rep.h2d_min_mbps) rep.h2d_min_mbps = bw;
+            if (bw_cnt == 0 || bw > rep.h2d_max_mbps) rep.h2d_max_mbps = bw;
+            bw_sum += bw;
+            ++bw_cnt;
+        }
+        if (dev_info[d].pcie_info_ok) {
+            max_cur_speed = std::max(max_cur_speed, dev_info[d].pcie_cur_speed_mts);
+            max_cur_width = std::max(max_cur_width, dev_info[d].pcie_cur_width);
+        }
+    }
+    if (bw_cnt > 0) rep.h2d_mean_mbps = bw_sum / static_cast<double>(bw_cnt);
+
+    std::string warn;
+    for (int d = 0; d < world; ++d) {
+        const auto & info     = dev_info[d];
+        bool         bw_bad   = false;
+        bool         link_bad = false;
+        if (info.bw_probe_ok && bw_cnt >= 2) {
+            const double peer_mean = (bw_sum - info.h2d_mbps) / static_cast<double>(bw_cnt - 1);
+            bw_bad                 = (peer_mean > 0.0 && info.h2d_mbps < 0.50 * peer_mean);
+        }
+        if (info.pcie_info_ok) {
+            if (max_cur_speed > 0 && info.pcie_cur_speed_mts > 0 && info.pcie_cur_speed_mts < max_cur_speed) link_bad = true;
+            if (max_cur_width > 0 && info.pcie_cur_width > 0 && info.pcie_cur_width < max_cur_width) link_bad = true;
+        }
+        if (!bw_bad && !link_bad) continue;
+        rep.pcie_degraded_any = true;
+        rep.degraded_devs.push_back(d);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "dev%d(cur=%.1fGT/sx%u,H2D=%.0fMB/s)",
+                      d, info.pcie_cur_speed_mts / 1000.0, info.pcie_cur_width, info.h2d_mbps);
+        if (!warn.empty()) warn += ", ";
+        warn += buf;
+    }
+    if (!rep.c2c_adj_symmetric) {
+        if (!warn.empty()) warn += "; ";
+        warn += "asymmetric 1-hop C2C adjacency";
+    }
+    rep.warning_summary = std::move(warn);
+    return rep;
 }
 
 struct mc_device_runtime::axcl_api {
@@ -582,9 +731,14 @@ void mc_device_runtime::destroy_rank(rank_ctx & r, bool reset_dev) {
 
 void mc_device_runtime::teardown_shmem() {
     if (!shmem_active_ && !shmem_sig_ && !sym_attn_partial_ && !sym_moe_partial_ &&
+        !sym_mega_attn_pkt_ && !sym_mega_moe_pkt_ && !sym_mega_sync_buf_ &&
         (!api_ || (!api_->shmem_inited && !api_->shmem_so))) {
         return;
     }
+    void ** const sym_ptrs[5] = {
+        &sym_mega_sync_buf_, &sym_mega_moe_pkt_, &sym_mega_attn_pkt_,
+        &sym_moe_partial_,   &sym_attn_partial_,
+    };
     if (kind_ == mc_backend_kind::AXCL && api_) {
         if (!ranks_.empty() && ranks_[0] && ranks_[0]->context) {
             api_->set_current_context(ranks_[0]->context);
@@ -598,13 +752,11 @@ void mc_device_runtime::teardown_shmem() {
             api_->shmem_signal_free(shmem_sig_);
             shmem_sig_ = nullptr;
         }
-        if (sym_moe_partial_ && api_->shmem_free) {
-            api_->shmem_free(sym_moe_partial_);
-            sym_moe_partial_ = nullptr;
-        }
-        if (sym_attn_partial_ && api_->shmem_free) {
-            api_->shmem_free(sym_attn_partial_);
-            sym_attn_partial_ = nullptr;
+        for (void ** sp : sym_ptrs) {
+            if (*sp && api_->shmem_free) {
+                api_->shmem_free(*sp);
+                *sp = nullptr;
+            }
         }
         if (api_->shmem_inited && api_->shmem_finalize) {
             api_->shmem_finalize();
@@ -615,20 +767,21 @@ void mc_device_runtime::teardown_shmem() {
             api_->shmem_so = nullptr;
         }
     } else {
-        if (sym_moe_partial_) {
-            std::free(sym_moe_partial_);
-            sym_moe_partial_ = nullptr;
-        }
-        if (sym_attn_partial_) {
-            std::free(sym_attn_partial_);
-            sym_attn_partial_ = nullptr;
+        for (void ** sp : sym_ptrs) {
+            if (*sp) {
+                std::free(*sp);
+                *sp = nullptr;
+            }
         }
         shmem_sig_ = nullptr;
     }
-    sym_partial_bytes_ = 0;
-    shmem_attn_addrs_  = {};
-    shmem_moe_addrs_   = {};
-    shmem_active_      = false;
+    sym_heap_bytes_         = 0;
+    sym_partial_bytes_      = 0;
+    sym_moe_partial_bytes_  = 0;
+    sym_mega_moe_pkt_bytes_ = 0;
+    shmem_attn_addrs_       = {};
+    shmem_moe_addrs_        = {};
+    shmem_active_           = false;
 }
 
 void mc_device_runtime::finalize() {
@@ -1275,23 +1428,94 @@ bool mc_device_runtime::register_ccl_buffer(int rank, void * ptr, size_t bytes) 
 }
 
 bool mc_device_runtime::is_shmem_ptr(const void * ptr) const {
-    if (!ptr || sym_partial_bytes_ == 0) return false;
+    if (!ptr) return false;
     const auto p = reinterpret_cast<uintptr_t>(ptr);
-    auto in_range = [&](const void * base) -> bool {
-        if (!base) return false;
+    auto in_range = [&](const void * base, size_t len_bytes) -> bool {
+        if (!base || len_bytes == 0) return false;
         const auto b = reinterpret_cast<uintptr_t>(base);
-        return p >= b && p < b + sym_partial_bytes_;
+        return p >= b && p < b + len_bytes;
     };
-    return in_range(sym_attn_partial_) || in_range(sym_moe_partial_);
+    return in_range(sym_attn_partial_,  sym_partial_bytes_) ||
+           in_range(sym_moe_partial_,   sym_moe_partial_bytes_) ||
+           in_range(sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) ||
+           in_range(sym_mega_moe_pkt_,  sym_mega_moe_pkt_bytes_) ||
+           in_range(sym_mega_sync_buf_, kShmemMegaSyncBufBytes);
 }
+
+namespace {
+
+bool axcl_mega_prefill_t8192_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
+bool axcl_mega_prefill_t16384_env_enabled() {
+    const char * e = std::getenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384");
+    return e && e[0] == '1' && e[1] == '\0';
+}
+
+#if defined(__linux__)
+void probe_device_pcie_and_h2d_bw(void * axcl_so, int32_t dev_id, mc_hw_probe_info & hw) {
+    const auto t_probe0 = std::chrono::steady_clock::now();
+    hw        = {};
+    hw.dev_id = dev_id;
+    int32_t (*fn_get_info)(int32_t, int32_t, uint64_t *) = nullptr;
+    int32_t (*fn_malloc)(void **, size_t, int32_t)       = nullptr;
+    int32_t (*fn_free)(void *)                           = nullptr;
+    int32_t (*fn_memcpy)(void *, const void *, size_t, int32_t) = nullptr;
+    fn_get_info = reinterpret_cast<decltype(fn_get_info)>(dlsym(axcl_so, "axclrtGetDeviceInfo"));
+    fn_malloc   = reinterpret_cast<decltype(fn_malloc)>(dlsym(axcl_so, "axclrtMalloc"));
+    fn_free     = reinterpret_cast<decltype(fn_free)>(dlsym(axcl_so, "axclrtFree"));
+    fn_memcpy   = reinterpret_cast<decltype(fn_memcpy)>(dlsym(axcl_so, "axclrtMemcpy"));
+
+    if (fn_get_info) {
+        uint64_t dom = 0, bus = 0, dev = 0, fn = 0, max_s = 0, max_w = 0, cur_s = 0, cur_w = 0;
+        const bool ok_bdf = (fn_get_info(dev_id, 3, &dom) == kAxclSucc && fn_get_info(dev_id, 4, &bus) == kAxclSucc &&
+                             fn_get_info(dev_id, 5, &dev) == kAxclSucc && fn_get_info(dev_id, 6, &fn) == kAxclSucc);
+        const bool ok_lnk = (fn_get_info(dev_id, 11, &max_s) == kAxclSucc && fn_get_info(dev_id, 12, &max_w) == kAxclSucc &&
+                             fn_get_info(dev_id, 13, &cur_s) == kAxclSucc && fn_get_info(dev_id, 14, &cur_w) == kAxclSucc);
+        if (ok_bdf) {
+            hw.pcie_domain = static_cast<uint32_t>(dom); hw.pcie_bus  = static_cast<uint32_t>(bus);
+            hw.pcie_dev    = static_cast<uint32_t>(dev); hw.pcie_func = static_cast<uint32_t>(fn);
+        }
+        if (ok_lnk) {
+            hw.pcie_max_speed_mts = static_cast<uint32_t>(max_s); hw.pcie_max_width = static_cast<uint32_t>(max_w);
+            hw.pcie_cur_speed_mts = static_cast<uint32_t>(cur_s); hw.pcie_cur_width = static_cast<uint32_t>(cur_w);
+            hw.pcie_info_ok       = 1u;
+        }
+    }
+    if (!fn_malloc || !fn_free || !fn_memcpy) return;
+    constexpr size_t kProbeBytes = 4u * 1024u * 1024u;
+    void * dev_buf = nullptr;
+    if (fn_malloc(&dev_buf, kProbeBytes, kAxclMallocHugeFirst) != kAxclSucc || !dev_buf) return;
+    std::vector<uint8_t> host_buf(kProbeBytes, 0x5Au);
+    const bool warm_ok = (fn_memcpy(dev_buf, host_buf.data(), kProbeBytes, kAxclMemcpyH2D) == kAxclSucc);
+    if (warm_ok) {
+        const auto t0  = std::chrono::steady_clock::now();
+        const bool ok1 = (fn_memcpy(dev_buf, host_buf.data(), kProbeBytes, kAxclMemcpyH2D) == kAxclSucc);
+        const bool ok2 = ok1 && (fn_memcpy(dev_buf, host_buf.data(), kProbeBytes, kAxclMemcpyH2D) == kAxclSucc);
+        const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (ok2 && dt_s > 0.0) {
+            hw.h2d_mbps    = (2.0 * static_cast<double>(kProbeBytes)) / (1e6 * dt_s);
+            hw.bw_probe_ok = 1u;
+        }
+    }
+    fn_free(dev_buf);
+    hw.probe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_probe0).count();
+}
+#endif
+
+}  // namespace
 
 bool mc_device_runtime::probe_shmem_1hop_peers(int32_t                       dev_id,
                                                int                           world,
                                                uint8_t                       uid_buf[128],
                                                const std::function<void()> & barrier,
-                                               uint8_t                       out_row[4]) {
+                                               uint8_t                       out_row[4],
+                                               mc_hw_probe_info *            out_hw) {
     if (!out_row || world <= 1 || world > 4 || dev_id < 0 || dev_id >= world) return false;
     for (int i = 0; i < 4; ++i) out_row[i] = 0u;
+    if (out_hw) { *out_hw = {}; out_hw->dev_id = dev_id; }
 #if !defined(__linux__)
     (void) uid_buf;
     (void) barrier;
@@ -1369,6 +1593,7 @@ bool mc_device_runtime::probe_shmem_1hop_peers(int32_t                       dev
         if (fn_set_dev(dev_id) == kAxclSucc &&
             fn_create_ctx(&ctx, dev_id) == kAxclSucc &&
             fn_set_ctx(ctx) == kAxclSucc) {
+            if (out_hw) probe_device_pcie_and_h2d_bw(axcl_so, dev_id, *out_hw);
             bool uid_ok = true;
             if (dev_id == 0) {
                 std::memset(uid_buf, 0, 128u);
@@ -1450,26 +1675,55 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
         rk.ccl_use_shm = true;
     }
 
+    // 3-tier AXSHMEM symmetric heap sizing (28 MiB allocator headroom in every tier):
+    //   Default:  144 MiB heap (24 +  44 + 4 +  44 MiB + 4 KiB sync = 116.004 MiB, T=4096)
+    //   T8192=1:  224 MiB heap (24 +  84 + 4 +  84 MiB + 4 KiB sync = 196.004 MiB, T=8192)
+    //   T16384=1: 384 MiB heap (24 + 164 + 4 + 164 MiB + 4 KiB sync = 356.004 MiB, T=16384)
+    const bool   enable_t16384      = axcl_mega_prefill_t16384_env_enabled();
+    const bool   enable_t8192       = !enable_t16384 && axcl_mega_prefill_t8192_env_enabled();
+    const size_t heap_bytes         = enable_t16384 ? kShmemHeapBytesT16384
+                                    : (enable_t8192 ? kShmemHeapBytesT8192 : kShmemHeapBytes);
+    const size_t moe_partial_bytes  = enable_t16384 ? kShmemMoePartialBytesT16384
+                                    : (enable_t8192 ? kShmemMoePartialBytesT8192 : kShmemMoePartialBytes);
+    const size_t mega_moe_pkt_bytes = enable_t16384 ? kShmemMegaMoePktBytesT16384
+                                    : (enable_t8192 ? kShmemMegaMoePktBytesT8192 : kShmemMegaMoePktBytes);
+
     if (kind_ != mc_backend_kind::AXCL) {
-        void * pa = nullptr;
-        void * pm = nullptr;
-        if (posix_memalign(&pa, kAlignBytes, kShmemPartialBytes) != 0 ||
-            posix_memalign(&pm, kAlignBytes, kShmemPartialBytes) != 0) {
-            std::free(pa);
-            std::free(pm);
+        auto alloc_sim_sym = [&](void *& out_ptr, size_t len_bytes) -> bool {
+            if (posix_memalign(&out_ptr, kAlignBytes, len_bytes) != 0 || !out_ptr) return false;
+            std::memset(out_ptr, 0, len_bytes);
+            return true;
+        };
+        if (!alloc_sim_sym(sym_attn_partial_,  kShmemPartialBytes) ||
+            !alloc_sim_sym(sym_moe_partial_,   moe_partial_bytes) ||
+            !alloc_sim_sym(sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) ||
+            !alloc_sim_sym(sym_mega_moe_pkt_,  mega_moe_pkt_bytes) ||
+            !alloc_sim_sym(sym_mega_sync_buf_, kShmemMegaSyncBufBytes)) {
+            teardown_shmem();
             return false;
         }
-        std::memset(pa, 0, kShmemPartialBytes);
-        std::memset(pm, 0, kShmemPartialBytes);
-        sym_attn_partial_  = pa;
-        sym_moe_partial_   = pm;
-        sym_partial_bytes_ = kShmemPartialBytes;
-        shmem_attn_addrs_  = {};
-        shmem_moe_addrs_   = {};
+        sym_heap_bytes_         = heap_bytes;
+        sym_partial_bytes_      = kShmemPartialBytes;
+        sym_moe_partial_bytes_  = moe_partial_bytes;
+        sym_mega_moe_pkt_bytes_ = mega_moe_pkt_bytes;
+        shmem_attn_addrs_       = {};
+        shmem_moe_addrs_        = {};
+        // Non-overlapping synthetic peer PA layout (512 MiB/peer stride accommodates all 144/224/384 MiB tiers).
+        const uint64_t off_moe_partial = 0x2000000ULL;
+        const uint64_t off_attn_pkt    = off_moe_partial + moe_partial_bytes;
+        const uint64_t off_moe_pkt     = off_attn_pkt + kShmemMegaAttnPktBytes;
+        const uint64_t off_sync_buf    = off_moe_pkt + mega_moe_pkt_bytes;
         for (int p = 0; p < global_world; ++p) {
-            shmem_attn_addrs_.buf_pa_div32[p] = (0x200000000ULL + (uint64_t) p * 0x10000000ULL) >> 5;
-            shmem_moe_addrs_.buf_pa_div32[p]  = (0x204000000ULL + (uint64_t) p * 0x10000000ULL) >> 5;
-            for (int s = 0; s < 8; ++s) {
+            const uint64_t base_p = 0x200000000ULL + static_cast<uint64_t>(p) * 0x20000000ULL;
+            shmem_attn_addrs_.buf_pa_div32[p]           = (base_p + 0x0000000ULL) >> 5;
+            shmem_moe_addrs_.buf_pa_div32[p]            = (base_p + off_moe_partial) >> 5;
+            shmem_attn_addrs_.mega_attn_pkt_pa_div32[p] = (base_p + off_attn_pkt) >> 5;
+            shmem_moe_addrs_.mega_attn_pkt_pa_div32[p]  = shmem_attn_addrs_.mega_attn_pkt_pa_div32[p];
+            shmem_attn_addrs_.mega_moe_pkt_pa_div32[p]  = (base_p + off_moe_pkt) >> 5;
+            shmem_moe_addrs_.mega_moe_pkt_pa_div32[p]   = shmem_attn_addrs_.mega_moe_pkt_pa_div32[p];
+            shmem_attn_addrs_.mega_sync_buf_pa_div32[p] = (base_p + off_sync_buf) >> 5;
+            shmem_moe_addrs_.mega_sync_buf_pa_div32[p]  = shmem_attn_addrs_.mega_sync_buf_pa_div32[p];
+            for (int s = 0; s < kNeulinkNumSignals; ++s) {
                 const uint64_t v = (p == global_rank)
                     ? static_cast<uint64_t>(0x80u + (uint32_t) s)
                     : (0x4800000000ULL + (uint64_t) p * 0x100000000ULL + (uint64_t) s * 4ULL);
@@ -1546,67 +1800,81 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
         std::fprintf(stderr, "axera axcl: ERROR: axShmemSetAttrUniqueIdArgs failed rank=%d\n", global_rank);
         return false;
     }
-    attr.symmetric_heap_size = 64ULL * 1024ULL * 1024ULL;
+    attr.symmetric_heap_size = heap_bytes;
     attr.symmetric_sig_count = 64u;
     const int32_t rc_init = api_->shmem_init_with_attr(&attr);
     if (rc_init != kAxclSucc) {
-        std::fprintf(stderr, "axera axcl: ERROR: axShmemInitWithAttr failed rank=%d dev=%d rc=0x%08x\n",
-                     global_rank, rk.device_id, static_cast<unsigned>(rc_init));
+        std::fprintf(stderr, "axera axcl: ERROR: axShmemInitWithAttr(%zu MiB) failed rank=%d dev=%d rc=0x%08x\n",
+                     heap_bytes / (1024u * 1024u), global_rank, rk.device_id, static_cast<unsigned>(rc_init));
         return false;
     }
     api_->shmem_inited = true;
     if (barrier) barrier();
 
-    if (api_->shmem_malloc(&sym_attn_partial_, kShmemPartialBytes) != kAxclSucc || !sym_attn_partial_ ||
-        api_->shmem_malloc(&sym_moe_partial_, kShmemPartialBytes) != kAxclSucc || !sym_moe_partial_ ||
-        api_->shmem_signal_alloc(&shmem_sig_, 16u) != kAxclSucc || !shmem_sig_) {
-        std::fprintf(stderr, "axera axcl: ERROR: axShmemMalloc(2x24MB)/axShmemSignalAlloc(16) failed rank=%d\n",
-                     global_rank);
+    if (api_->shmem_malloc(&sym_attn_partial_,  kShmemPartialBytes)     != kAxclSucc || !sym_attn_partial_ ||
+        api_->shmem_malloc(&sym_moe_partial_,   moe_partial_bytes)      != kAxclSucc || !sym_moe_partial_ ||
+        api_->shmem_malloc(&sym_mega_attn_pkt_, kShmemMegaAttnPktBytes) != kAxclSucc || !sym_mega_attn_pkt_ ||
+        api_->shmem_malloc(&sym_mega_moe_pkt_,  mega_moe_pkt_bytes)     != kAxclSucc || !sym_mega_moe_pkt_ ||
+        api_->shmem_malloc(&sym_mega_sync_buf_, kShmemMegaSyncBufBytes) != kAxclSucc || !sym_mega_sync_buf_ ||
+        api_->shmem_signal_alloc(&shmem_sig_, kShmemTotalSignals) != kAxclSucc || !shmem_sig_) {
+        const size_t total_mb = (kShmemPartialBytes + moe_partial_bytes + kShmemMegaAttnPktBytes + mega_moe_pkt_bytes) / (1024u * 1024u);
+        std::fprintf(stderr, "axera axcl: ERROR: axShmemMalloc(%zuMB)/axShmemSignalAlloc(%u) failed rank=%d\n",
+                     total_mb, kShmemTotalSignals, global_rank);
         teardown_shmem();
         return false;
     }
-    sym_partial_bytes_ = kShmemPartialBytes;
-    if (api_->shmem_signal_clear_local(shmem_sig_, 0u, 16u) != kAxclSucc) {
-        std::fprintf(stderr, "axera axcl: ERROR: axShmemSignalClearLocal(0, 16) failed rank=%d\n", global_rank);
+    sym_heap_bytes_         = heap_bytes;
+    sym_partial_bytes_      = kShmemPartialBytes;
+    sym_moe_partial_bytes_  = moe_partial_bytes;
+    sym_mega_moe_pkt_bytes_ = mega_moe_pkt_bytes;
+    if (api_->shmem_signal_clear_local(shmem_sig_, 0u, kShmemTotalSignals) != kAxclSucc) {
+        std::fprintf(stderr, "axera axcl: ERROR: axShmemSignalClearLocal(0, %u) failed rank=%d\n",
+                     kShmemTotalSignals, global_rank);
         teardown_shmem();
         return false;
     }
 
     shmem_attn_addrs_ = {};
     shmem_moe_addrs_  = {};
+    auto query_sym_pa_div32 = [&](void * sym_ptr, int peer, const char * tag, uint64_t & out_pa_div32) -> bool {
+        ax_shmem_peer_addr_info_abi info{};
+        if (api_->shmem_ptr(sym_ptr, peer, &info) != kAxclSucc ||
+            (info.flags & kAxShmemPeerDirectAccess) == 0u ||
+            (info.flags & kAxShmemPeerMultiHop) != 0u ||
+            info.local_window_pa == 0u || (info.local_window_pa % 32u) != 0u) {
+            std::fprintf(stderr,
+                         "axera axcl: ERROR: rank=%d dev=%d bad 1-hop %s sym PA for peer=%d "
+                         "(pa=0x%llx flags=0x%x)\n",
+                         global_rank, rk.device_id, tag, peer,
+                         static_cast<unsigned long long>(info.local_window_pa), info.flags);
+            return false;
+        }
+        out_pa_div32 = info.local_window_pa >> 5;
+        return true;
+    };
+
     const int prev_pe = (global_rank + global_world - 1) % global_world;
     const int next_pe = (global_rank + 1) % global_world;
     for (int p : { global_rank, prev_pe, next_pe }) {
-        ax_shmem_peer_addr_info_abi info_a{};
-        ax_shmem_peer_addr_info_abi info_m{};
-        if (api_->shmem_ptr(sym_attn_partial_, p, &info_a) != kAxclSucc ||
-            (info_a.flags & kAxShmemPeerDirectAccess) == 0u ||
-            (info_a.flags & kAxShmemPeerMultiHop) != 0u ||
-            info_a.local_window_pa == 0u || (info_a.local_window_pa % 32u) != 0u) {
-            std::fprintf(stderr,
-                         "axera axcl: ERROR: rank=%d dev=%d bad 1-hop attn sym PA for peer=%d "
-                         "(pa=0x%llx flags=0x%x)\n",
-                         global_rank, rk.device_id, p,
-                         static_cast<unsigned long long>(info_a.local_window_pa), info_a.flags);
+        uint64_t pa_attn = 0, pa_moe = 0, pa_mega_attn = 0, pa_mega_moe = 0, pa_mega_sync = 0;
+        if (!query_sym_pa_div32(sym_attn_partial_,  p, "attn_partial",  pa_attn) ||
+            !query_sym_pa_div32(sym_moe_partial_,   p, "moe_partial",   pa_moe) ||
+            !query_sym_pa_div32(sym_mega_attn_pkt_, p, "mega_attn_pkt", pa_mega_attn) ||
+            !query_sym_pa_div32(sym_mega_moe_pkt_,  p, "mega_moe_pkt",  pa_mega_moe) ||
+            !query_sym_pa_div32(sym_mega_sync_buf_, p, "mega_sync_buf", pa_mega_sync)) {
             teardown_shmem();
             return false;
         }
-        if (api_->shmem_ptr(sym_moe_partial_, p, &info_m) != kAxclSucc ||
-            (info_m.flags & kAxShmemPeerDirectAccess) == 0u ||
-            (info_m.flags & kAxShmemPeerMultiHop) != 0u ||
-            info_m.local_window_pa == 0u || (info_m.local_window_pa % 32u) != 0u) {
-            std::fprintf(stderr,
-                         "axera axcl: ERROR: rank=%d dev=%d bad 1-hop moe sym PA for peer=%d "
-                         "(pa=0x%llx flags=0x%x)\n",
-                         global_rank, rk.device_id, p,
-                         static_cast<unsigned long long>(info_m.local_window_pa), info_m.flags);
-            teardown_shmem();
-            return false;
-        }
-        shmem_attn_addrs_.buf_pa_div32[p] = info_a.local_window_pa >> 5;
-        shmem_moe_addrs_.buf_pa_div32[p]  = info_m.local_window_pa >> 5;
+        shmem_attn_addrs_.buf_pa_div32[p]           = pa_attn;
+        shmem_moe_addrs_.buf_pa_div32[p]            = pa_moe;
+        shmem_attn_addrs_.mega_attn_pkt_pa_div32[p] = pa_mega_attn;
+        shmem_moe_addrs_.mega_attn_pkt_pa_div32[p]  = pa_mega_attn;
+        shmem_attn_addrs_.mega_moe_pkt_pa_div32[p]  = pa_mega_moe;
+        shmem_moe_addrs_.mega_moe_pkt_pa_div32[p]   = pa_mega_moe;
+        shmem_attn_addrs_.mega_sync_buf_pa_div32[p] = pa_mega_sync;
+        shmem_moe_addrs_.mega_sync_buf_pa_div32[p]  = pa_mega_sync;
 
-        for (uint32_t s = 0; s < 8u; ++s) {
+        for (uint32_t s = 0; s < static_cast<uint32_t>(kNeulinkNumSignals); ++s) {
             ax_shmem_signal_addr_info_abi si{};
             if (api_->shmem_signal_ptr(shmem_sig_, s, p, &si) != kAxclSucc) {
                 std::fprintf(stderr, "axera axcl: ERROR: axShmemSignalPtr failed rank=%d sig=%u peer=%d\n",
@@ -1640,8 +1908,12 @@ bool mc_device_runtime::init_shmem_mp_from_uid(int                           glo
     if (global_rank == 0) {
         std::fprintf(stderr,
                      "axera axcl: 4-process AXSHMEM NeuLink initialized across %d ranks "
-                     "(2x%zu MiB sym buffers, 8 HW signals, 1-hop verified, 0 libaxccl)\n",
-                     global_world, kShmemPartialBytes / (1024u * 1024u));
+                     "(%zu MiB heap: %zu+%zu+4+%zu MiB sym buffers, %u/%u HW signals, 1-hop verified, 0 libaxccl)\n",
+                     global_world, heap_bytes / (1024u * 1024u),
+                     kShmemPartialBytes / (1024u * 1024u),
+                     moe_partial_bytes / (1024u * 1024u),
+                     mega_moe_pkt_bytes / (1024u * 1024u),
+                     static_cast<unsigned>(kNeulinkNumSignals), kShmemTotalSignals);
         std::fflush(stderr);
     }
     return true;
@@ -1732,19 +2004,28 @@ bool mc_device_runtime::shmem_clear_all_signals() {
     if (kind_ != mc_backend_kind::AXCL || !shmem_active_ || !shmem_sig_ || !api_ || !api_->shmem_signal_clear_local) {
         return true;
     }
-    return api_->shmem_signal_clear_local(shmem_sig_, 0u, 16u) == kAxclSucc;
+    return api_->shmem_signal_clear_local(shmem_sig_, 0u, kShmemTotalSignals) == kAxclSucc;
+}
+
+bool mc_device_runtime::clear_neulink_mega_signals() {
+    if (kind_ != mc_backend_kind::AXCL || !shmem_active_ || !shmem_sig_ || !api_ || !api_->shmem_signal_clear_local) {
+        return true;
+    }
+    return api_->shmem_signal_clear_local(shmem_sig_, kShmemMegaSigBase, kShmemMegaSigCount) == kAxclSucc;
 }
 
 void mc_device_runtime::shmem_dump_signals(int global_rank, const char * tag) const {
     if (kind_ != mc_backend_kind::AXCL || !shmem_active_ || !shmem_sig_ || !api_ || !api_->shmem_signal_read_local) {
         return;
     }
-    uint16_t vals[16] = {};
-    if (api_->shmem_signal_read_local(shmem_sig_, 0u, 16u, vals) == kAxclSucc) {
-        std::fprintf(stderr, "[dsv41-sig] r%d %s: [%u,%u,%u,%u | %u,%u,%u,%u | %u,%u,%u,%u | %u,%u,%u,%u]\n",
+    uint16_t vals[kNeulinkNumSignals] = {};
+    if (api_->shmem_signal_read_local(shmem_sig_, 0u, static_cast<uint32_t>(kNeulinkNumSignals), vals) == kAxclSucc) {
+        std::fprintf(stderr,
+                     "[dsv41-sig] r%d %s: [leg:%u,%u,%u,%u,%u,%u,%u,%u | v2:%u,%u,%u,%u,%u,%u | pf:%u,%u,%u,%u]\n",
                      global_rank, tag ? tag : "",
                      vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7],
-                     vals[8], vals[9], vals[10], vals[11], vals[12], vals[13], vals[14], vals[15]);
+                     vals[8], vals[9], vals[10], vals[11], vals[12], vals[13],
+                     vals[14], vals[15], vals[16], vals[17]);
         std::fflush(stderr);
     }
 }
@@ -2113,11 +2394,14 @@ bool mc_device_runtime::execute_raw(const mc_kernel_handle & h,
         }
     } else {
         bind_thread(h.rank);
-        // Hardware contract: axclrtEngineExecuteAsyncV2 fails (0x80060088) on NeuLink/AXSHMEM-bound models,
-        // and legacy ExecuteAsync requires RecordEvent/StreamWaitEvent(AXCL_EVENT_DISABLE_TIMING) to prevent
-        // stream reordering between consecutive distinct model_ids.
-        bool use_legacy_ordered = h.neulink_fused;
-        if (!use_legacy_ordered && shmem_active_) {
+        // AXCL 3.4.0 verified: axShmemMalloc returns RT Token-VAs, so opt-in GGML_AXERA_NEULINK_EXEC_V2=1
+        // routes 4-chip NeuLink models through ExecuteAsyncV2 (zero SetIO + zero event fence: -3.31ms/40L).
+        static const bool allow_neulink_v2 = []() {
+            const char * v = std::getenv("GGML_AXERA_NEULINK_EXEC_V2");
+            return v && v[0] != 0 && v[0] != 48;
+        }();
+        bool use_legacy_ordered = !allow_neulink_v2 && h.neulink_fused;
+        if (!allow_neulink_v2 && !use_legacy_ordered && shmem_active_) {
             for (size_t i = 0; i < n_inputs; ++i) {
                 if (is_shmem_ptr(inputs[i].ptr)) {
                     use_legacy_ordered = true;

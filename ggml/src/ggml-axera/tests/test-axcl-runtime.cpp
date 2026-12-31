@@ -264,7 +264,7 @@ void test_1hop_c2c_ring_discovery() {
     assert(discover_1hop_c2c_ring(adj_id, 4, ring));
     assert(ring == (std::vector<int32_t>{ 0, 1, 2, 3 }));
 
-    // 2. Real-silicon 236.49 topology: 0 <-> 1 <-> 3 <-> 2 <-> 0 (0-3 and 1-2 are 2-hop!).
+    // 2. Permuted 4-chip ring topology: 0 <-> 1 <-> 3 <-> 2 <-> 0 (0-3 and 1-2 are 2-hop!).
     const uint8_t adj_0132[16] = {
         1, 1, 1, 0,
         1, 1, 0, 1,
@@ -298,16 +298,23 @@ void test_1hop_c2c_ring_discovery() {
 }
 
 void test_shmem_mutual_exclusion_and_host_sim_lifecycle() {
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384");
     mc_device_runtime rt;
     assert(rt.init(/*world=*/1, /*prefer_axcl=*/false));
     uint8_t uid[128] = {};
     assert(rt.init_shmem_mp_from_uid(/*global_rank=*/0, /*global_world=*/4, uid, "", nullptr));
     assert(rt.shmem_active());
+    assert(rt.shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytes);
     assert(rt.shmem_attn_partial() != nullptr);
     assert(rt.shmem_moe_partial() != nullptr);
     assert(rt.shmem_partial_bytes() == mc_device_runtime::kShmemPartialBytes);
+    assert(rt.shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytes);
+    assert(rt.shmem_moe_partial_bytes() >= 4097u * 5120u * 2u);
+    assert(rt.shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytes);
+    assert(rt.shmem_mega_moe_pkt_bytes() >= 4u * 10534912u);
     assert(rt.is_shmem_ptr(rt.shmem_attn_partial()));
-    assert(rt.is_shmem_ptr(static_cast<uint8_t *>(rt.shmem_moe_partial()) + 1024));
+    assert(rt.is_shmem_ptr(static_cast<uint8_t *>(rt.shmem_moe_partial()) + 40u * 1024u * 1024u));
 
     // Strict mutual exclusion: AXCCL init paths MUST fail while AXSHMEM is active.
     assert(!rt.init_ccl_mp(0, 4, "/tmp/unused"));
@@ -328,6 +335,72 @@ void test_shmem_mutual_exclusion_and_host_sim_lifecycle() {
     rt.unload_kernel(h);
     rt.finalize();
     assert(!rt.shmem_active());
+    assert(rt.shmem_heap_bytes() == 0);
+
+    // Dynamic T=8192 opt-in sizing: 224 MiB heap with 84 MiB moe_partial & 84 MiB mega_moe_pkt.
+    setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192", "1", 1);
+    {
+        mc_device_runtime rt8k;
+        assert(rt8k.init(/*world=*/1, /*prefer_axcl=*/false));
+        assert(rt8k.init_shmem_mp_from_uid(/*global_rank=*/0, /*global_world=*/4, uid, "", nullptr));
+        assert(rt8k.shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytesT8192);
+        assert(rt8k.shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytesT8192);
+        assert(rt8k.shmem_moe_partial_bytes() >= 8193u * 5120u * 2u);
+        assert(rt8k.shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytesT8192);
+        assert(rt8k.shmem_mega_moe_pkt_bytes() >= 4u * 21069824u);
+        assert(rt8k.is_shmem_ptr(static_cast<uint8_t *>(rt8k.shmem_moe_partial()) + 80u * 1024u * 1024u));
+        assert(rt8k.is_shmem_ptr(static_cast<uint8_t *>(rt8k.shmem_mega_moe_pkt()) + 80u * 1024u * 1024u));
+        rt8k.finalize();
+        assert(!rt8k.shmem_active() && rt8k.shmem_heap_bytes() == 0);
+    }
+    // Dynamic T=16384 opt-in sizing: 384 MiB heap with 164 MiB moe_partial & 164 MiB mega_moe_pkt.
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+    setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384", "1", 1);
+    {
+        mc_device_runtime rt16k;
+        assert(rt16k.init(/*world=*/1, /*prefer_axcl=*/false));
+        assert(rt16k.init_shmem_mp_from_uid(/*global_rank=*/0, /*global_world=*/4, uid, "", nullptr));
+        assert(rt16k.shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytesT16384);
+        assert(rt16k.shmem_heap_bytes() == 384ULL * 1024ULL * 1024ULL);
+        assert(rt16k.shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytesT16384);
+        assert(rt16k.shmem_moe_partial_bytes() >= 16385u * 5120u * 2u);
+        assert(rt16k.shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytesT16384);
+        assert(rt16k.shmem_mega_moe_pkt_bytes() >= 4u * 42139648u);
+        assert(rt16k.is_shmem_ptr(static_cast<uint8_t *>(rt16k.shmem_moe_partial()) + 160u * 1024u * 1024u));
+        assert(rt16k.is_shmem_ptr(static_cast<uint8_t *>(rt16k.shmem_mega_moe_pkt()) + 160u * 1024u * 1024u));
+        assert(!rt16k.is_shmem_ptr(static_cast<uint8_t *>(rt16k.shmem_moe_partial()) + rt16k.shmem_moe_partial_bytes()));
+        assert(!rt16k.is_shmem_ptr(static_cast<uint8_t *>(rt16k.shmem_mega_moe_pkt()) + rt16k.shmem_mega_moe_pkt_bytes()));
+        // Verify HOST_SIM synthetic peer PA ranges are strictly ordered and non-overlapping at 384 MiB.
+        const auto & pa_attn = rt16k.shmem_patch_addrs(/*is_moe_slot=*/false);
+        const auto & pa_moe  = rt16k.shmem_patch_addrs(/*is_moe_slot=*/true);
+        for (int p = 0; p < 4; ++p) {
+            const uint64_t b_attn = pa_attn.buf_pa_div32[p] << 5;
+            const uint64_t b_moe  = pa_moe.buf_pa_div32[p] << 5;
+            const uint64_t b_apkt = pa_attn.mega_attn_pkt_pa_div32[p] << 5;
+            const uint64_t b_mpkt = pa_attn.mega_moe_pkt_pa_div32[p] << 5;
+            const uint64_t b_sync = pa_attn.mega_sync_buf_pa_div32[p] << 5;
+            assert(b_attn + mc_device_runtime::kShmemPartialBytes <= b_moe);
+            assert(b_moe  + mc_device_runtime::kShmemMoePartialBytesT16384 <= b_apkt);
+            assert(b_apkt + mc_device_runtime::kShmemMegaAttnPktBytes <= b_mpkt);
+            assert(b_mpkt + mc_device_runtime::kShmemMegaMoePktBytesT16384 <= b_sync);
+        }
+        rt16k.finalize();
+        assert(!rt16k.shmem_active() && rt16k.shmem_heap_bytes() == 0);
+    }
+    // Explicit T16384=0 && T8192=0 restores default 144 MiB / 44 MiB (T=4096) sizing.
+    setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384", "0", 1);
+    setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192", "0", 1);
+    {
+        mc_device_runtime rt4k;
+        assert(rt4k.init(/*world=*/1, /*prefer_axcl=*/false));
+        assert(rt4k.init_shmem_mp_from_uid(/*global_rank=*/0, /*global_world=*/4, uid, "", nullptr));
+        assert(rt4k.shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytes);
+        assert(rt4k.shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytes);
+        assert(rt4k.shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytes);
+        rt4k.finalize();
+    }
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384");
+    unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
     std::printf("[PASS] test_shmem_mutual_exclusion_and_host_sim_lifecycle\n");
 }
 
@@ -404,6 +477,49 @@ static void test_dev_pa_and_u64_addr_u32_descriptor() {
     std::printf("[PASS] test_dev_pa_and_u64_addr_u32_descriptor\n");
 }
 
+static void test_hw_health_and_topology_probe() {
+    // 1. Symmetric healthy 4-chip board with non-identity 1-hop C2C ring [0, 1, 3, 2] (Gen4 x4 on Gen5 chip).
+    const uint8_t adj_0132[16] = {
+        1, 1, 1, 0,
+        1, 1, 0, 1,
+        1, 0, 1, 1,
+        0, 1, 1, 1,
+    };
+    mc_hw_probe_info healthy[4]{};
+    for (int d = 0; d < 4; ++d) {
+        healthy[d] = { d, 0, 0x86u + (uint32_t) d, 0, 0, 16000u, 32000u, 4u, 4u, 4100.0 + d * 40.0, 1u, 1u };
+    }
+    const auto r_ok = evaluate_hw_health_and_topology(adj_0132, 4, healthy);
+    assert(r_ok.c2c_ring_ok && r_ok.c2c_adj_symmetric && !r_ok.pcie_degraded_any);
+    assert(r_ok.ring_order == std::vector<int32_t>({ 0, 1, 3, 2 }));
+    assert(r_ok.degraded_devs.empty());
+
+    // 2. Single-slot PCIe bandwidth degradation (< 50% of peer mean) triggers prominent warning.
+    mc_hw_probe_info bw_deg[4];
+    for (int d = 0; d < 4; ++d) bw_deg[d] = healthy[d];
+    bw_deg[2].h2d_mbps = 950.0;
+    const auto r_bw = evaluate_hw_health_and_topology(adj_0132, 4, bw_deg);
+    assert(r_bw.c2c_ring_ok && r_bw.pcie_degraded_any);
+    assert(r_bw.degraded_devs == std::vector<int32_t>({ 2 }));
+    assert(r_bw.warning_summary.find("dev2") != std::string::npos);
+
+    // 3. Single-slot PCIe lane downgrade (x1 vs peers x4) flagged even if BW probe disabled.
+    mc_hw_probe_info lnk_deg[4];
+    for (int d = 0; d < 4; ++d) { lnk_deg[d] = healthy[d]; lnk_deg[d].bw_probe_ok = 0u; }
+    lnk_deg[1].pcie_cur_width = 1u;
+    const auto r_lnk = evaluate_hw_health_and_topology(adj_0132, 4, lnk_deg);
+    assert(r_lnk.pcie_degraded_any && r_lnk.degraded_devs == std::vector<int32_t>({ 1 }));
+
+    // 4. Asymmetric 1-hop adjacency matrix flagged cleanly.
+    uint8_t adj_asym[16];
+    std::memcpy(adj_asym, adj_0132, sizeof(adj_asym));
+    adj_asym[0 * 4 + 1] = 0u;
+    const auto r_asym = evaluate_hw_health_and_topology(adj_asym, 4, healthy);
+    assert(!r_asym.c2c_adj_symmetric);
+    assert(r_asym.warning_summary.find("asymmetric") != std::string::npos);
+    std::printf("[PASS] test_hw_health_and_topology_probe\n");
+}
+
 int main() {
     test_ccl_inplace_d2d_staging_call_order();
     test_ccl_inplace_auto_fallback_to_shm_on_0x80305b04();
@@ -412,6 +528,7 @@ int main() {
     test_1hop_c2c_ring_discovery();
     test_shmem_mutual_exclusion_and_host_sim_lifecycle();
     test_dev_pa_and_u64_addr_u32_descriptor();
+    test_hw_health_and_topology_probe();
     std::printf("test-axcl-runtime: ALL PASS\n");
     return 0;
 }

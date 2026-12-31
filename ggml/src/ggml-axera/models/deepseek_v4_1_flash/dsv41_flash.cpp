@@ -171,11 +171,15 @@ struct dsv41_flash_model final : model {
         std::vector<dsv41_mp_commit_desc> mp_commits;
         self->collect_worker_staged_commits(mp_commits, n_seqs == 1 ? std::clamp(seq_ids[0] % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1) : -1);
 
-        const bool has_t6 = self->engine.batched_attn_carry_ready(DSV41_BUCKET_IDX_T6);
+        const bool has_t6      = self->engine.batched_attn_carry_ready(DSV41_BUCKET_IDX_T6);
+        const int  mb_req_rows = self->engine.mb_mega_active_req_rows();
+        const int  mb_max_seqs = self->engine.mb_mega_max_seqs(mb_req_rows);
+        const bool mb_mega_on  = (n_seqs >= 2) && (self->engine.select_mb_mega_batch((int) n_seqs, mb_req_rows) > 0);
         for (int32_t i = 0; i < n_seqs; ++i) {
             out_n_drafts[i] = 0;
             const int sl     = std::clamp(seq_ids[i] % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1);
-            const int base_k = dsv41_adaptive_draft_k((int) n_seqs, (int) n_max_per_seq[i]);
+            const int base_k = dsv41_adaptive_draft_k((int) n_seqs, (int) n_max_per_seq[i],
+                                                      mb_mega_on, mb_req_rows, mb_max_seqs);
             if (base_k <= 0 || !out_drafts[i]) continue;
             (void) prompt_tokens;
             (void) n_prompts;
@@ -224,6 +228,14 @@ struct dsv41_flash_model final : model {
         }
     }
 
+    static bool spec_trace_enabled() {
+        static const bool on = []() {
+            const char * v = std::getenv("GGML_AXERA_DSV41_SPEC_TRACE");
+            return v && v[0] && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+
     static void cb_dspark_accept(void * ud, int32_t seq_id, int32_t n_accepted) {
         auto * self = static_cast<dsv41_flash_model *>(ud);
         if (!self || !self->ready) return;
@@ -231,6 +243,10 @@ struct dsv41_flash_model final : model {
         auto &    sd = self->slot_seed[(size_t) sl];
         if (sd.pending_commit && sd.worker_staged && sd.n_rows > 0) {
             sd.accepted_to_commit = std::clamp(n_accepted + 1, 1, sd.n_rows);
+            if (spec_trace_enabled()) {
+                std::fprintf(stderr, "[dsv41-spec] accept   sl=%d n_acc=%d commit=%d base_pos=%d n_rows=%d\n",
+                             sl, n_accepted, sd.accepted_to_commit, sd.base_pos, sd.n_rows);
+            }
         }
     }
 
@@ -238,6 +254,18 @@ struct dsv41_flash_model final : model {
         auto * self = static_cast<dsv41_flash_model *>(ud);
         if (!self) return;
         const int sl = std::clamp(seq_id % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1);
+        // common_speculative_begin() calls on_reset(seq_id, 0) AFTER prefill completes.
+        // True cold resets (pos==0) already ran before prefill via memory_seq_rm(sl, 0, -1)
+        // and partition_seq_spans(p_i==0). Preserving prefill-committed MTP window KV, odd-prompt
+        // carry state, slot_tokens, and staged short-prompt seeds avoids post-prefill wipes.
+        if (pos_from <= 0 && self->slot_tx[(size_t) sl].committed_pos > 0) {
+            if (spec_trace_enabled()) {
+                std::fprintf(stderr, "[dsv41-spec] begin_keep sl=%d committed_pos=%lld pending=%d\n",
+                             sl, (long long) self->slot_tx[(size_t) sl].committed_pos,
+                             self->slot_seed[(size_t) sl].pending_commit ? 1 : 0);
+            }
+            return;
+        }
         self->slot_seed[(size_t) sl] = {};
         if (pos_from <= 0) {
             self->slot_tokens[(size_t) sl].clear();
@@ -265,6 +293,10 @@ struct dsv41_flash_model final : model {
         dsv41_engine_config cfg;
         dsv41_aot_manifest  aot;
         if (!aot_path.empty() && dsv41_load_aot_manifest_file(aot_path, comm->world(), aot)) {
+            if (dsv41_mb_mega_env_enabled() || dsv41_mega_prefill_env_enabled()) {
+                const std::string mega_dir = dsv41_resolve_mega_dir(man.dir);
+                if (!mega_dir.empty()) (void) dsv41_merge_mega_manifest_file(mega_dir, comm->world(), aot);
+            }
             cfg         = dsv41_engine_config_from_aot_manifest(aot, man.dir, comm->world(), comm->world() > 1);
             context_len = aot.context_len > 0 ? aot.context_len : context_len;
         } else {
@@ -276,6 +308,7 @@ struct dsv41_flash_model final : model {
         }
 
         const int max_slots = std::clamp((int) std::max<uint32_t>(1u, axera_n_seq_max()), 1, DSV41_MAX_SLOTS);
+        cfg.max_slots       = max_slots;
         cfg.double_buf      = (max_slots >= 2);
 
         const char * ckpt = std::getenv("GGML_AXERA_DSV41_CHECKPOINT");
@@ -323,6 +356,7 @@ struct dsv41_flash_model final : model {
     // Compute helpers (flat, single-responsibility, unified C=1..8 path)
     // -------------------------------------------------------------------------
     std::vector<uint16_t> pipe_emb_buf_[2];
+    int                   pipe_emb_chunk_rows_ = 2048;
     std::atomic<int>      pipe_emb_ready_chunks_{ 0 };
     std::atomic<int>      pipe_emb_consumed_chunks_{ 0 };
     std::atomic<bool>     pipe_emb_cancel_{ false };
@@ -350,6 +384,32 @@ struct dsv41_flash_model final : model {
         pipe_emb_consumed_chunks_.store(chunk_idx + 1, std::memory_order_release);
     }
 
+    // Resolve BF16 embeddings for a macro prefill chunk (T=16384, T=8192, T=4096, T=2048, or partial tail) with explicit bounds checking.
+    const uint16_t * resolve_macro_emb_ptr(bool use_pipe_chunks, int row_off, int chunk_rows) {
+        if (chunk_rows <= 0 || row_off < 0) return nullptr;
+        if (use_pipe_chunks) {
+            const int ci     = row_off / pipe_emb_chunk_rows_;
+            const int in_off = row_off % pipe_emb_chunk_rows_;
+            if (in_off + chunk_rows > pipe_emb_chunk_rows_) return nullptr;
+            const uint16_t * ptr = acquire_pipe_chunk(ci);
+            const size_t end_el  = static_cast<size_t>(in_off + chunk_rows) * DSV41_HIDDEN;
+            return (ptr && pipe_emb_buf_[ci & 1].size() >= end_el)
+                ? (ptr + static_cast<size_t>(in_off) * DSV41_HIDDEN) : nullptr;
+        }
+        const size_t end_el = (static_cast<size_t>(row_off) + static_cast<size_t>(chunk_rows)) * DSV41_HIDDEN;
+        if (end_el > host_emb_scratch.size()) return nullptr;
+        return host_emb_scratch.data() + static_cast<size_t>(row_off) * DSV41_HIDDEN;
+    }
+
+    void release_pipe_chunk_if_done(bool use_pipe_chunks, int row_off, int chunk_rows, int n_tok) {
+        if (!use_pipe_chunks) return;
+        const int ci     = row_off / pipe_emb_chunk_rows_;
+        const int in_off = row_off % pipe_emb_chunk_rows_;
+        if (in_off + chunk_rows >= pipe_emb_chunk_rows_ || row_off + chunk_rows >= n_tok) {
+            release_pipe_chunk(ci);
+        }
+    }
+
     const char * active_embed_key() const {
         return ckpt_index.find("embed.weight") ? "embed.weight" : "model.embed_tokens.weight";
     }
@@ -362,11 +422,12 @@ struct dsv41_flash_model final : model {
             active_embed_key(), tids, stage_rows, DSV41_HIDDEN, host_emb_scratch.data());
     }
 
-    bool start_pipe_embed(const char * emb_key, const int32_t * tids, int stage_rows) {
-        constexpr size_t kChunkEl = 2048u * (size_t) DSV41_HIDDEN;
-        if (pipe_emb_buf_[0].size() < kChunkEl) pipe_emb_buf_[0].resize(kChunkEl);
-        if (pipe_emb_buf_[1].size() < kChunkEl) pipe_emb_buf_[1].resize(kChunkEl);
-        const int first_n = std::min(2048, stage_rows);
+    bool start_pipe_embed(const char * emb_key, const int32_t * tids, int stage_rows, int chunk_rows) {
+        pipe_emb_chunk_rows_      = chunk_rows;
+        const size_t chunk_el     = static_cast<size_t>(chunk_rows) * (size_t) DSV41_HIDDEN;
+        if (pipe_emb_buf_[0].size() < chunk_el) pipe_emb_buf_[0].resize(chunk_el);
+        if (pipe_emb_buf_[1].size() < chunk_el) pipe_emb_buf_[1].resize(chunk_el);
+        const int first_n = std::min(chunk_rows, stage_rows);
         if (!ckpt_index.pread_embedding_rows_bf16(emb_key, tids, first_n, DSV41_HIDDEN, pipe_emb_buf_[0].data())) {
             return false;
         }
@@ -375,17 +436,17 @@ struct dsv41_flash_model final : model {
         pipe_emb_cancel_.store(false, std::memory_order_release);
         pipe_emb_ok_.store(true, std::memory_order_relaxed);
         pipe_emb_active_ = true;
-        if (stage_rows <= 2048) return true;
-        pipe_emb_thr_ = std::thread([this, emb_key, tids, stage_rows]() {
-            const int n_chunks = (stage_rows + 2047) / 2048;
+        if (stage_rows <= chunk_rows) return true;
+        pipe_emb_thr_ = std::thread([this, emb_key, tids, stage_rows, chunk_rows]() {
+            const int n_chunks = (stage_rows + chunk_rows - 1) / chunk_rows;
             for (int ci = 1; ci < n_chunks; ++ci) {
                 while (pipe_emb_consumed_chunks_.load(std::memory_order_acquire) < ci - 1) {
                     if (pipe_emb_cancel_.load(std::memory_order_acquire)) return;
                     std::this_thread::yield();
                 }
                 if (pipe_emb_cancel_.load(std::memory_order_acquire)) return;
-                const int off = ci * 2048;
-                const int blk = std::min(2048, stage_rows - off);
+                const int off = ci * chunk_rows;
+                const int blk = std::min(chunk_rows, stage_rows - off);
                 if (!ckpt_index.pread_embedding_rows_bf16(
                         emb_key, tids + off, blk, DSV41_HIDDEN, pipe_emb_buf_[ci & 1].data())) {
                     pipe_emb_ok_.store(false, std::memory_order_relaxed);
@@ -417,13 +478,20 @@ struct dsv41_flash_model final : model {
         out_pos  = (t_pos && t_pos->data && t_pos->type == GGML_TYPE_I32) ? static_cast<const int32_t *>(t_pos->data) : nullptr;
 
         if (ckpt_index.loaded() && out_tids) {
+            const bool can_16384 = engine.mega_prefill_16384_ready(true) || engine.mega_prefill_16384_ready(false);
+            const bool can_8192  = engine.mega_prefill_8192_ready(true) || engine.mega_prefill_8192_ready(false);
+            const bool can_4096  = engine.mega_prefill_4096_ready(true) || engine.mega_prefill_4096_ready(false);
+            const int  max_pipe  = can_16384 ? 16384 : (can_8192 ? 8192 : (can_4096 ? 4096 : 2048));
+            const int  pipe_rows = (stage_rows >= 16384 && can_16384) ? 16384
+                                 : ((stage_rows >= 8192 && can_8192) ? 8192
+                                 : ((stage_rows >= 4096 && can_4096) ? 4096 : 2048));
             if (pipe_emb_buf_[0].empty() && engine.macro_prefill_2048_ready()) {
-                constexpr size_t kChunkEl = 2048u * (size_t) DSV41_HIDDEN;
-                pipe_emb_buf_[0].resize(kChunkEl);
-                pipe_emb_buf_[1].resize(kChunkEl);
+                const size_t init_el = static_cast<size_t>(max_pipe) * (size_t) DSV41_HIDDEN;
+                pipe_emb_buf_[0].resize(init_el);
+                pipe_emb_buf_[1].resize(init_el);
             }
             const bool use_pipe = (stage_rows >= 2048) && engine.macro_prefill_2048_ready();
-            if (use_pipe) return start_pipe_embed(active_embed_key(), out_tids, stage_rows);
+            if (use_pipe) return start_pipe_embed(active_embed_key(), out_tids, stage_rows, pipe_rows);
             if (stage_host_embeddings_sync(out_tids, stage_rows)) return true;
         }
         if (x0 && x0->data && (int) x0->ne[0] >= DSV41_HIDDEN) {
@@ -491,12 +559,47 @@ struct dsv41_flash_model final : model {
                            bool run_tails, bool need_logits, bool staged_emb, int stage_rows,
                            bool in_graph_comm, const std::vector<int> & row_to_oi,
                            bool is_prefill_commit, bool & pub_filled) {
-        const int bucket_rows = DSV41_BUCKET_ROWS[bucket_idx];
+        // Multibatch Mega-Verify fast-path (N >= 2, V4 req_rows=4 or V8 req_rows=8, B in {2,4,8,16}).
+        // N == 1 ALWAYS stays on existing 12-launch sb_*_t{1,4,6,8} Super-Blocks (0 regression!).
+        int mega_b        = 0;
+        int mega_req_rows = 4;
+        if (group.size() >= 2 && engine.mp_active()) {
+            int  max_vt      = 0;
+            bool all_pos_ge2 = true;
+            for (const auto & ps : group) {
+                max_vt = std::max(max_vt, ps.st.valid_tokens);
+                if (ps.st.start_pos < 2) { all_pos_ge2 = false; break; }
+            }
+            if (all_pos_ge2 && max_vt <= 8) {
+                const int env_rr = dsv41_mb_mega_req_rows_env();
+                if (env_rr == 8) {
+                    mega_b        = engine.select_mb_mega_batch((int) group.size(), 8);
+                    mega_req_rows = 8;
+                } else if (env_rr == 4) {
+                    if (max_vt <= 4) {
+                        mega_b        = engine.select_mb_mega_batch((int) group.size(), 4);
+                        mega_req_rows = 4;
+                    }
+                } else {
+                    if (max_vt <= 4) {
+                        mega_b        = engine.select_mb_mega_batch((int) group.size(), 4);
+                        mega_req_rows = 4;
+                    }
+                    if (mega_b == 0) {
+                        mega_b        = engine.select_mb_mega_batch((int) group.size(), 8);
+                        mega_req_rows = 8;
+                    }
+                }
+            }
+        }
+        const int bucket_rows = (mega_b > 0) ? (mega_b * mega_req_rows) : DSV41_BUCKET_ROWS[bucket_idx];
         std::vector<dsv41_batched_seq_item> b_items;
         b_items.reserve(group.size());
         int row_off = 0;
-        for (const auto & ps : group) {
-            b_items.push_back({ ps.slot_id, ps.st.start_pos, ps.st.valid_tokens, row_off });
+        for (size_t ii = 0; ii < group.size(); ++ii) {
+            const auto & ps   = group[ii];
+            const int    off  = (mega_b > 0) ? ((int) ii * mega_req_rows) : row_off;
+            b_items.push_back({ ps.slot_id, ps.st.start_pos, ps.st.valid_tokens, off });
             row_off += ps.st.valid_tokens;
         }
 
@@ -507,7 +610,8 @@ struct dsv41_flash_model final : model {
                 for (size_t k = 0; k < group[ii].batch_rows.size(); ++k) {
                     const int br   = group[ii].batch_rows[k];
                     const int dstR = dst0 + (int) k;
-                    if (br < stage_rows && dstR < bucket_rows) {
+                    const size_t src_end_el = (br >= 0) ? ((size_t) br + 1u) * DSV41_HIDDEN : SIZE_MAX;
+                    if (br >= 0 && br < stage_rows && dstR < bucket_rows && src_end_el <= host_emb_scratch.size()) {
                         std::memcpy(step_emb_scratch.data() + (size_t) dstR * DSV41_HIDDEN,
                                     host_emb_scratch.data() + (size_t) br * DSV41_HIDDEN,
                                     (size_t) DSV41_HIDDEN * sizeof(uint16_t));
@@ -518,8 +622,11 @@ struct dsv41_flash_model final : model {
 
         flush_worker_staged_commits(group.size() == 1 ? group[0].slot_id : -1);
 
-        const bool want_dspark = enable_dspark && engine.dspark_mtp_ready() &&
-                                 dsv41_adaptive_draft_k((int) group.size(), 5) > 0;
+        const int  mb_req_rows   = engine.mb_mega_active_req_rows();
+        const int  mb_max_seqs   = engine.mb_mega_max_seqs(mb_req_rows);
+        const bool mb_mega_ready = engine.mp_active() && engine.mb_mega_verify_any_ready();
+        const bool want_dspark   = enable_dspark && engine.dspark_mtp_ready() &&
+                                   dsv41_adaptive_draft_k((int) group.size(), 7, mb_mega_ready, mb_req_rows, mb_max_seqs) > 0;
         std::vector<dsv41_mp_seed_stage_desc> s_descs;
         bool stage_in_worker = false;
         if (run_tails && !is_prefill_commit && want_dspark) {
@@ -538,11 +645,17 @@ struct dsv41_flash_model final : model {
 
         const bool skip_topk_d2h = argmax_wanted() && (axera_n_seq_max() <= 1 || argmax_batch_all_greedy());
         std::vector<vocab_shard_top1> mega_top1;
-        if (!engine.run_batched_mega_mp(DSV41_SHARED_BANK, staged_emb ? step_emb_scratch.data() : nullptr,
-                                        bucket_rows, b_items, bucket_idx, context_len,
-                                        in_graph_comm, run_tails, /*use_carry_pool=*/true,
-                                        need_logits && run_tails, s_descs, mega_top1, want_dspark,
-                                        skip_topk_d2h ? nullptr : &mega_topk_scratch)) {
+        const bool exec_ok = (mega_b > 0)
+            ? engine.run_mb_mega_verify_mp(DSV41_SHARED_BANK, mega_b, mega_req_rows,
+                                           staged_emb ? step_emb_scratch.data() : nullptr,
+                                           b_items, context_len, run_tails, need_logits && run_tails, s_descs,
+                                           mega_top1, want_dspark, skip_topk_d2h ? nullptr : &mega_topk_scratch)
+            : engine.run_batched_mega_mp(DSV41_SHARED_BANK, staged_emb ? step_emb_scratch.data() : nullptr,
+                                         bucket_rows, b_items, bucket_idx, context_len,
+                                         in_graph_comm, run_tails, /*use_carry_pool=*/true,
+                                         need_logits && run_tails, s_descs, mega_top1, want_dspark,
+                                         skip_topk_d2h ? nullptr : &mega_topk_scratch);
+        if (!exec_ok) {
             std::fprintf(stderr, "[dsv41] ERROR: run_batched_mega_mp failed (n_seq=%zu, T=%d, bi=%d, tails=%d)\n",
                          b_items.size(), bucket_rows, bucket_idx, run_tails ? 1 : 0);
             std::fflush(stderr);
@@ -572,6 +685,11 @@ struct dsv41_flash_model final : model {
             for (size_t ii = 0; ii < group.size(); ++ii) {
                 const auto & ps = group[ii];
                 const int    sl = std::clamp(ps.slot_id, 0, DSV41_MAX_SLOTS - 1);
+                if (spec_trace_enabled()) {
+                    std::fprintf(stderr, "[dsv41-spec] verify   sl=%d n_grp=%zu mega_b=%d bi=%d pos=%d n_tok=%d stage=%d\n",
+                                 sl, group.size(), mega_b, bucket_idx, ps.orig_start_pos, ps.st.valid_tokens,
+                                 stage_in_worker ? 1 : 0);
+                }
                 if (stage_in_worker) {
                     slot_seed[(size_t) sl] = { (int) ps.batch_rows.size(), ps.orig_start_pos,
                                                !ps.batch_rows.empty(), !ps.batch_rows.empty(), 0 };
@@ -590,46 +708,69 @@ struct dsv41_flash_model final : model {
         if (out_dec_tail_rows) *out_dec_tail_rows = 0;
         if (!engine.macro_prefill_2048_ready()) return 0;
         const bool use_ced_macro = engine.ced_macro_prefill_2048_ready();
+        const int  pos_lim_ced   = engine.macro_prefill_max_pos(/*ced_only=*/true);
+        const int  pos_lim_full  = engine.macro_prefill_max_pos(/*ced_only=*/false);
+        const int  eff_pos_lim   = use_ced_macro ? pos_lim_ced : pos_lim_full;
+        if (start_pos + kSp4PartialMin > eff_pos_lim) return 0;
+
         const bool allow_partial = engine.mp_active() || engine.sp4_prefill_2048_ready();
         const bool dec_tail_on   = use_ced_macro && need_logits && allow_partial && engine.mp_active();
         const int  tail_mod      = n_tok % 2048;
-        const bool can_dec_tail  = dec_tail_on && ((start_pos & 1) == 0) &&
+        const bool can_dec_tail  = dec_tail_on && ((start_pos & 1) == 0) && (start_pos + n_tok <= pos_lim_ced) &&
                                    (n_tok >= std::max(kSp4PartialMin, kCedDecTailRows)) &&
                                    (tail_mod == 0 || tail_mod >= std::max(kSp4PartialMin, kCedDecTailRows));
         const int  reserve_tail  = can_dec_tail ? 0 : (need_logits ? 1 : 0);
         int        consumed      = 0;
 
         const bool use_pipe_chunks = pipe_emb_active_ && (emb_offset == 0);
-        int pipe_ci = 0;
+        const int  ced_margin      = dec_tail_on ? 1 : DSV41_CED_REPLAY_ROWS;
+        const dsv41_mega_wave_caps wave_caps = {
+            engine.mega_prefill_16384_ready(/*ced_only=*/true),
+            engine.mega_prefill_16384_ready(/*ced_only=*/false),
+            engine.mega_prefill_8192_ready(/*ced_only=*/true),
+            engine.mega_prefill_8192_ready(/*ced_only=*/false),
+            engine.mega_prefill_4096_ready(/*ced_only=*/true),
+            engine.mega_prefill_4096_ready(/*ced_only=*/false),
+        };
         while ((n_tok - consumed) >= 2048 + reserve_tail && ((start_pos + consumed) & 1) == 0) {
-            const uint16_t * emb_ptr = use_pipe_chunks
-                ? acquire_pipe_chunk(pipe_ci)
-                : (host_emb_scratch.data() + (size_t) (emb_offset + consumed) * DSV41_HIDDEN);
+            const int max_pipe_wave = use_pipe_chunks
+                ? (pipe_emb_chunk_rows_ - ((emb_offset + consumed) % pipe_emb_chunk_rows_))
+                : 16384;
+            const auto wave = dsv41_select_mega_prefill_wave(
+                start_pos + consumed, n_tok - consumed, reserve_tail, need_logits, use_ced_macro,
+                can_dec_tail, ced_margin, pos_lim_ced, pos_lim_full, wave_caps, max_pipe_wave);
+            if (wave.wave_rows <= 0) break;
+            const int  wave_rows    = wave.wave_rows;
+            const bool ced_enc_only = wave.ced_enc_only;
+
+            const uint16_t * emb_ptr = resolve_macro_emb_ptr(use_pipe_chunks, emb_offset + consumed, wave_rows);
             if (!emb_ptr) return -1;
-            const int        rem_after    = n_tok - (consumed + 2048);
-            const bool       even_after   = (((start_pos + consumed + 2048) & 1) == 0);
-            const bool       next_full    = even_after && (rem_after >= 2048 + reserve_tail);
+            const int        next_pos     = start_pos + consumed + wave_rows;
+            const int        rem_after    = n_tok - (consumed + wave_rows);
+            const bool       next_ced     = can_dec_tail || (use_ced_macro && (!need_logits || rem_after >= 2048 + ced_margin));
+            const int        lim_after    = std::max(0, (next_ced ? pos_lim_ced : pos_lim_full) - next_pos);
+            const bool       even_after   = ((next_pos & 1) == 0);
+            const bool       next_full    = even_after && (rem_after >= 2048 + reserve_tail) && (lim_after >= 2048);
             const bool       next_partial = allow_partial && even_after && !next_full &&
-                                            (can_dec_tail ? (rem_after >= std::max(kSp4PartialMin, kCedDecTailRows)) : (rem_after >= kSp4PartialMin + reserve_tail));
+                                            (can_dec_tail ? (rem_after >= std::max(kSp4PartialMin, kCedDecTailRows) && (pos_lim_ced - next_pos) >= rem_after)
+                                                          : (std::min(rem_after - reserve_tail, lim_after) >= kSp4PartialMin));
             const bool       is_first_c   = (consumed == 0);
             const bool       is_last_c    = !(next_full || next_partial);
-            const bool       ced_enc_only = can_dec_tail ||
-                                            (use_ced_macro && (!need_logits || (n_tok - consumed) >= 2048 + (dec_tail_on ? 1 : DSV41_CED_REPLAY_ROWS)));
             const int        dt_bits      = (can_dec_tail && is_last_c) ? ((kCedDecTailRows & 0xFF) << 20) : 0;
-            const int        sp4_flags    = (is_first_c ? 1 : 0) | (is_last_c ? 2 : 0) | 4 | dt_bits;
+            const int        sp4_flags    = (is_first_c ? 1 : 0) | (is_last_c ? 2 : 0) | 4 | dt_bits | wave.sp4_size_flag;
             if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
                                                               context_len, *comm, *sched, in_graph_comm, ced_enc_only, sp4_flags)) {
                 return -1;
             }
-            if (use_pipe_chunks) { release_pipe_chunk(pipe_ci); ++pipe_ci; }
-            consumed += 2048;
+            release_pipe_chunk_if_done(use_pipe_chunks, emb_offset + consumed, wave_rows, n_tok);
+            consumed += wave_rows;
             if (can_dec_tail && is_last_c && out_dec_tail_rows) *out_dec_tail_rows = kCedDecTailRows;
         }
-        if (allow_partial && ((start_pos + consumed) & 1) == 0) {
+        if (allow_partial && ((start_pos + consumed) & 1) == 0 && (start_pos + consumed + kSp4PartialMin <= eff_pos_lim)) {
             const int tail_n = run_macro_prefill_partial_tail(
                 slot_id, start_pos, n_tok, consumed, reserve_tail, emb_offset,
                 need_logits, in_graph_comm, use_ced_macro, can_dec_tail,
-                use_pipe_chunks, pipe_ci, out_dec_tail_rows);
+                use_pipe_chunks, out_dec_tail_rows);
             if (tail_n < 0) return -1;
             consumed += tail_n;
         }
@@ -638,39 +779,28 @@ struct dsv41_flash_model final : model {
 
     int run_macro_prefill_partial_tail(int slot_id, int start_pos, int n_tok, int consumed, int reserve_tail,
                                        int emb_offset, bool need_logits, bool in_graph_comm, bool use_ced_macro,
-                                       bool can_dec_tail, bool use_pipe_chunks, int & pipe_ci,
-                                       int * out_dec_tail_rows) {
-        // Final partial SP4 chunk: consumes ALL remaining tokens (even or odd!) in 20L CED when dec_tail active.
-        const int rem = n_tok - consumed - reserve_tail;
-        if (can_dec_tail && rem >= std::max(kSp4PartialMin, kCedDecTailRows) && rem < 2048) {
-            const uint16_t * emb_ptr = use_pipe_chunks
-                ? acquire_pipe_chunk(pipe_ci)
-                : (host_emb_scratch.data() + (size_t) (emb_offset + consumed) * DSV41_HIDDEN);
-            if (!emb_ptr) return -1;
-            const int t1024_bit = (rem <= 1024) ? (1 << 28) : 0;
-            const int sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | ((rem & 0xFFF) << 8) | ((kCedDecTailRows & 0xFF) << 20) | t1024_bit;
-            if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
-                                                              context_len, *comm, *sched, in_graph_comm,
-                                                              /*ced_enc_only=*/true, sp4_flags)) {
-                return -1;
-            }
-            if (use_pipe_chunks) { release_pipe_chunk(pipe_ci); ++pipe_ci; }
-            if (out_dec_tail_rows) *out_dec_tail_rows = kCedDecTailRows;
-            return rem;
-        }
-        if (can_dec_tail || rem < kSp4PartialMin || rem >= 2048) return 0;
-        const int  ced_rem   = n_tok - consumed - DSV41_CED_REPLAY_ROWS;
-        const bool use_pced  = use_ced_macro && (!need_logits || ced_rem >= kSp4PartialMin);
-        const int  partial_n = use_pced ? ((std::min(rem, need_logits ? ced_rem : rem) / 2) * 2) : ((rem / 256) * 256);
-        if (partial_n < kSp4PartialMin) return 0;
-        const uint16_t * emb_ptr   = host_emb_scratch.data() + (size_t) (emb_offset + consumed) * DSV41_HIDDEN;
-        const int        sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | ((partial_n & 0xFFF) << 8);
+                                       bool can_dec_tail, bool use_pipe_chunks, int * out_dec_tail_rows) {
+        // Final partial SP4/Mega chunk: bounded by macro_prefill_max_pos so >128K in 40L falls back cleanly to T=32/T=8.
+        const auto plan = dsv41_plan_macro_partial_tail(
+            start_pos, n_tok, consumed, reserve_tail, need_logits, use_ced_macro, can_dec_tail,
+            engine.mega_prefill_ready(/*ced_only=*/false), enable_dspark && engine.dspark_mtp_ready(),
+            engine.macro_prefill_max_pos(/*ced_only=*/true), engine.macro_prefill_max_pos(/*ced_only=*/false),
+            kSp4PartialMin, kCedDecTailRows);
+        if (plan.partial_n <= 0) return 0;
+
+        const uint16_t * emb_ptr = resolve_macro_emb_ptr(use_pipe_chunks, emb_offset + consumed, plan.partial_n);
+        if (!emb_ptr) return -1;
+        const int t1024_bit = (plan.partial_n <= 1024) ? (1 << 28) : 0;
+        const int dt_bits   = plan.is_dec_tail ? ((plan.dec_tail_rows & 0xFF) << 20) : 0;
+        const int sp4_flags = (consumed == 0 ? 1 : 0) | 2 | 4 | ((plan.partial_n & 0xFFF) << 8) | dt_bits | t1024_bit;
         if (!engine.run_macro_prefill_2048_all_ranks_slot(slot_id, start_pos + consumed, emb_ptr,
                                                           context_len, *comm, *sched, in_graph_comm,
-                                                          use_pced, sp4_flags)) {
+                                                          plan.ced_enc_only, sp4_flags)) {
             return -1;
         }
-        return partial_n;
+        release_pipe_chunk_if_done(use_pipe_chunks, emb_offset + consumed, plan.partial_n, n_tok);
+        if (plan.is_dec_tail && out_dec_tail_rows) *out_dec_tail_rows = plan.dec_tail_rows;
+        return plan.partial_n;
     }
 
     bool run_ced_decoder_tail_l20(const dsv41_seq_span & sp, int dec_tail_k, bool in_graph_comm,
@@ -787,7 +917,11 @@ struct dsv41_flash_model final : model {
         const auto spans = partition_seq_spans(n_tok, tids, pos_ptr);
         const int  max_prefill_b = std::min(engine.max_loaded_bucket_rows(0),
                                             engine.max_batched_bucket_rows(/*need_tails=*/false, /*require_carry=*/true));
-        const int  max_grp_rows  = std::min(64, engine.max_batched_bucket_rows(need_logits, /*require_carry=*/true));
+        // Keep SB bucket row ceiling separate from Mega-Verify B=2/4/8 sequence capacity
+        // so multi-seq prefill tails (e.g. 3x6=18) never overflow T=16 while N=5..8 verify still hits B=8.
+        const int  max_sb_grp_rows = std::min(64, engine.max_batched_bucket_rows(need_logits, /*require_carry=*/true));
+        const int  sb_max_slots    = std::min(DSV41_MAX_SLOTS, std::max(1, engine.compiled_sb_carry_slots()));
+        const int  max_mega_seqs   = std::min(DSV41_MAX_SLOTS, engine.mb_mega_max_seqs(0));
         bool       pub_filled    = false;
 
         // Fast-path: single-sequence long prefill chunks via Macro-2048 + Official CED 20L.
@@ -796,11 +930,13 @@ struct dsv41_flash_model final : model {
         int macro_consumed = 0;
         if (spans.size() == 1 && staged_emb) {
             int align_prefix = 0;
+            const int align_lim = engine.macro_prefill_max_pos(engine.ced_macro_prefill_2048_ready());
             if (((spans[0].start_pos & 1) != 0) && n_tok >= kSp4PartialMin + 2 &&
+                spans[0].start_pos + 1 + kSp4PartialMin <= align_lim &&
                 engine.macro_prefill_2048_ready() && !spans[0].rows.empty()) {
                 if (pipe_emb_active_) {
                     join_pipe_embed();
-                    stage_host_embeddings_sync(tids, stage_rows);
+                    if (!stage_host_embeddings_sync(tids, stage_rows)) return GGML_STATUS_FAILED;
                 }
                 const int bi1 = select_carry_bucket(1, /*allow_t1_t6=*/true);
                 if (bi1 >= 0) {
@@ -839,14 +975,14 @@ struct dsv41_flash_model final : model {
 
         if (pipe_emb_active_) {
             join_pipe_embed();
-            stage_host_embeddings_sync(tids, stage_rows);
+            if (!stage_host_embeddings_sync(tids, stage_rows)) return GGML_STATUS_FAILED;
         }
         // Plan per-sequence chunks & pack multi-seq mid-length prefill waves.
         int mid_cnt = 0;
         for (const auto & sp : spans) {
             if (sp.rows.size() > 32 && sp.rows.size() <= 128) ++mid_cnt;
         }
-        const bool pack_mid_prefill = (spans.size() >= 2 && max_grp_rows >= 64 && mid_cnt >= 2);
+        const bool pack_mid_prefill = (spans.size() >= 2 && max_sb_grp_rows >= 64 && mid_cnt >= 2);
 
         std::vector<dsv41_pending_step>              ready_steps;
         std::vector<std::vector<dsv41_pending_step>> prefill_waves;
@@ -858,7 +994,7 @@ struct dsv41_flash_model final : model {
             const int  sp_pos0    = sp.start_pos + sp_off;
             const bool wave_split = pack_mid_prefill && n_sp > 32 && n_sp <= 128;
             const int  sp_cap     = wave_split ? 32 : max_prefill_b;
-            const int  sp_final   = wave_split ? 32 : (need_logits ? max_grp_rows : 0);
+            const int  sp_final   = wave_split ? 32 : (need_logits ? max_sb_grp_rows : 0);
 
             auto tb_plan = dsv41_plan_tribucket_steps(sp_pos0, n_sp, context_len, sp_cap, /*zero_replay_carry=*/true, sp_final);
             if (wave_split && tb_plan.ok && tb_plan.steps.size() >= 2 && tb_plan.steps.back().valid_tokens < DSV41_DSPARK_WIN_SIZE) {
@@ -893,7 +1029,7 @@ struct dsv41_flash_model final : model {
                         prefill_waves[si].push_back(std::move(ps));
                     } else {
                         const int  bi          = select_carry_bucket(st.valid_tokens, /*allow_t1_t6=*/false);
-                        const bool in_dspark_w = engine.dspark_mtp_ready() && DSV41_BUCKET_ROWS[bi] <= 64 &&
+                        const bool in_dspark_w = bi >= 0 && engine.dspark_mtp_ready() && DSV41_BUCKET_ROWS[bi] <= 64 &&
                                                  (st.start_pos + st.valid_tokens > sp.start_pos + (int) sp.rows.size() - DSV41_DSPARK_WIN_SIZE);
                         if (bi < 0 || !run_batched_group({ ps }, bi, in_dspark_w, false,
                                                          staged_emb, stage_rows, in_graph_comm, row_to_oi,
@@ -918,7 +1054,7 @@ struct dsv41_flash_model final : model {
                 int span_rows = 0;
                 while (wi < wave.size()) {
                     const int act = wave[wi].st.valid_tokens;
-                    if (!grp.empty() && (span_rows + act > max_grp_rows || (int) grp.size() >= DSV41_MAX_SLOTS)) break;
+                    if (!grp.empty() && (span_rows + act > max_sb_grp_rows || (int) grp.size() >= sb_max_slots)) break;
                     grp.push_back(wave[wi++]);
                     span_rows += act;
                 }
@@ -930,16 +1066,27 @@ struct dsv41_flash_model final : model {
             }
         }
 
-        // Execute final ready steps packed into optimal T=1/6/8/16/32/64 groups (unified C=1..8!).
-        for (size_t gi = 0; gi < ready_steps.size(); ) {
+        // Execute final ready steps packed into Mega-Verify (V4/V8, B=2/4/8/16) or SB (T=1/4/6/8/16/32/64) groups.
+        const bool mega_avail = engine.mp_active() && engine.mb_mega_verify_any_ready();
+        const int  env_rr     = dsv41_mb_mega_req_rows_env();
+        const int  mb_req_cap = (env_rr == 4) ? 4 : (engine.mb_mega_verify_any_ready(8) ? 8 : 4);
+        bool       any_v8_req = (env_rr == 8);
+        std::vector<dsv41_ready_step_desc> step_descs;
+        step_descs.reserve(ready_steps.size());
+        for (const auto & ps : ready_steps) {
+            const bool elig = mega_avail && ps.st.valid_tokens <= mb_req_cap && ps.st.start_pos >= 2;
+            if (elig && ps.st.valid_tokens > 4) any_v8_req = true;
+            step_descs.push_back({ ps.st.valid_tokens, ps.st.start_pos, elig });
+        }
+        const int eff_mega_seqs = any_v8_req
+            ? std::min(max_mega_seqs, engine.mb_mega_max_seqs(8))
+            : (env_rr == 4 ? std::min(max_mega_seqs, engine.mb_mega_max_seqs(4)) : max_mega_seqs);
+        const auto packed_groups = dsv41_pack_ready_step_groups(
+            step_descs, max_sb_grp_rows, eff_mega_seqs, sb_max_slots);
+        for (const auto & pg : packed_groups) {
             std::vector<dsv41_pending_step> grp;
-            int span_rows = 0;
-            while (gi < ready_steps.size()) {
-                const int act = ready_steps[gi].st.valid_tokens;
-                if (!grp.empty() && (span_rows + act > max_grp_rows || (int) grp.size() >= DSV41_MAX_SLOTS)) break;
-                grp.push_back(ready_steps[gi++]);
-                span_rows += act;
-            }
+            grp.reserve(pg.indices.size());
+            for (int idx : pg.indices) grp.push_back(ready_steps[(size_t) idx]);
             bool grp_has_out = false;
             if (need_logits) {
                 for (const auto & ps : grp) {
@@ -949,12 +1096,31 @@ struct dsv41_flash_model final : model {
                     if (grp_has_out) break;
                 }
             }
-            const int  bi = select_carry_bucket(span_rows, /*allow_t1_t6=*/true);
+            int grp_mega_b = 0;
+            if (pg.use_mega && grp.size() >= 2u) {
+                int max_vt = 0;
+                for (const auto & ps : grp) max_vt = std::max(max_vt, ps.st.valid_tokens);
+                if (env_rr == 8) {
+                    grp_mega_b = engine.select_mb_mega_batch((int) grp.size(), 8);
+                } else if (env_rr == 4) {
+                    if (max_vt <= 4) grp_mega_b = engine.select_mb_mega_batch((int) grp.size(), 4);
+                } else {
+                    if (max_vt <= 4) grp_mega_b = engine.select_mb_mega_batch((int) grp.size(), 4);
+                    if (grp_mega_b == 0 && max_vt <= 8) grp_mega_b = engine.select_mb_mega_batch((int) grp.size(), 8);
+                }
+            }
+            const int  bi         = (grp_mega_b > 0) ? 0 : select_carry_bucket(pg.span_rows, /*allow_t1_t6=*/true);
+            if (grp_mega_b == 0 && bi < 0) {
+                std::fprintf(stderr, "[dsv41] ERROR: no carry bucket for span_rows=%d (n_seq=%zu, max_sb=%d)\n",
+                             pg.span_rows, grp.size(), max_sb_grp_rows);
+                std::fflush(stderr);
+                return GGML_STATUS_FAILED;
+            }
             const bool is_prefill_chunk = (spans.size() == 1 && n_tok > 8);
-            const bool run_tails = grp_has_out ||
-                                   (is_prefill_chunk && engine.dspark_mtp_ready() && DSV41_BUCKET_ROWS[bi] <= 64);
-            if (bi < 0 || !run_batched_group(grp, bi, run_tails, need_logits && grp_has_out, staged_emb,
-                                             stage_rows, in_graph_comm, row_to_oi, is_prefill_chunk, pub_filled)) {
+            const bool run_tails        = grp_has_out ||
+                (is_prefill_chunk && engine.dspark_mtp_ready() && grp_mega_b == 0 && DSV41_BUCKET_ROWS[bi] <= 64);
+            if (!run_batched_group(grp, bi, run_tails, need_logits && grp_has_out, staged_emb,
+                                   stage_rows, in_graph_comm, row_to_oi, is_prefill_chunk, pub_filled)) {
                 return GGML_STATUS_FAILED;
             }
         }
@@ -1122,10 +1288,17 @@ struct dsv41_flash_model final : model {
                 if ((int) slot_tokens[(size_t) sl].size() > p0) slot_tokens[(size_t) sl].resize((size_t) p0);
                 slot_tx[(size_t) sl].committed_pos = std::min<int64_t>(old_pos, p0);
                 slot_tx[(size_t) sl].carry_pending = ((slot_tx[(size_t) sl].committed_pos & 1) != 0);
-                // Keep pending DSpark seed alive on speculative-verify tail trim (p0 > base_pos).
-                const bool is_spec_tail_trim = slot_seed[(size_t) sl].pending_commit && p0 > slot_seed[(size_t) sl].base_pos;
-                if (!is_spec_tail_trim) {
-                    slot_seed[(size_t) sl] = {};
+                // Keep pending DSpark seed alive on speculative-verify tail trim (p0 > base_pos),
+                // clamping commit rows so an LCP trim inside [base_pos+1, base_pos+n_rows) never
+                // commits positions >= p0.
+                auto &     sd                = slot_seed[(size_t) sl];
+                const bool is_spec_tail_trim = sd.pending_commit && p0 > sd.base_pos;
+                if (is_spec_tail_trim) {
+                    const int max_keep = p0 - sd.base_pos;
+                    if (sd.n_rows > max_keep) sd.n_rows = max_keep;
+                    if (sd.accepted_to_commit > max_keep) sd.accepted_to_commit = max_keep;
+                } else {
+                    sd = {};
                     if (ready) {
                         engine.reset_dspark_window_kv(sl, p0);
                         if (p0 < old_pos && (p0 & 1) != 0) engine.reset_slot_carry(sl);

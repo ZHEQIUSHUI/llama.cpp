@@ -15,6 +15,8 @@
 namespace axera {
 
 class dsv41_mp_coordinator;
+struct dsv41_mega_verify_state;
+struct dsv41_mega_prefill_state;
 
 struct dsv41_engine_config {
     int                                                          world            = 1;
@@ -25,6 +27,7 @@ struct dsv41_engine_config {
     bool                                                         prefer_axcl      = true;
     bool                                                         async_stream     = true;
     bool                                                         double_buf       = false;
+    int                                                          max_slots        = 8;
     int                                                          hidden           = DSV41_HIDDEN;
     int                                                          vocab_size       = 129280;
     dsv41_lm_head_fmt                                            lm_head_fmt      = dsv41_lm_head_fmt::AUTO;
@@ -35,6 +38,11 @@ struct dsv41_engine_config {
     bool                                                         has_neulink_fused = false;
     std::map<std::string, dsv41_neulink_patch_meta>              role_neulink_meta;
     std::vector<std::map<std::string, dsv41_neulink_patch_meta>> rank_role_neulink_meta;
+    // Mega-NVFP4 kernel templates (loaded only when MB_MEGA=1 / MEGA_PREFILL=1).
+    std::string                                                  mega_dir;
+    bool                                                         mega_rep_weights_2d = false;
+    std::vector<std::map<std::string, std::string>>              mega_rank_roles;
+    std::vector<std::map<std::string, dsv41_neulink_patch_meta>> mega_rank_neulink_meta;
 };
 
 dsv41_engine_config dsv41_engine_config_from_aot_manifest(const dsv41_aot_manifest & aot,
@@ -195,6 +203,7 @@ struct dsv41_layer_kv_entry {
     mc_buffer swa_scale_start;  // U32[2] CMM physical address descriptor base for swa_scale
     mc_buffer carry;
     mc_buffer carry_pool;
+    mc_buffer sb_carry_scratch;  // [compiled_sb_carry_slots, 2, 512] fp32 scratch when pool_slots > compiled 12-SB slots
     bool      owns_main = false;
     mc_buffer main;
     mc_buffer main_scale;
@@ -270,6 +279,13 @@ struct dsv41_mp_seed_stage_desc {
     int32_t n_rows      = 0;
 };
 
+struct dsv41_slot_carry_state {
+    int  base_pos      = -1;
+    int  n_rows        = 0;
+    int  committed_pos = -1;
+    bool valid         = false;
+};
+
 class dsv41_rank_engine {
   public:
     dsv41_rank_engine();
@@ -337,6 +353,8 @@ class dsv41_rank_engine {
                                    int                                         start_sb_group  = 0);
     bool upload_ced_dec_tail_slice(int bank, int slice_off, int bucket_rows);
     void reset_slot_carry(int slot_id);
+    bool slot_carry_valid(int slot_id) const;
+    int  compiled_sb_carry_slots(int rank = 0) const;
 
     int           kv_context_len() const;
     int           kv_max_bucket() const;
@@ -356,6 +374,7 @@ class dsv41_rank_engine {
     bool dspark_mtp_batched_ready() const;
     bool dspark_mtp_batched8_ready() const;
     void reset_dspark_window_kv(int slot_id, int pos_from = 0);
+    int  dspark_window_valid_count(int slot_id) const;
     bool dspark_proj_outputs_kv(int rank = 0) const;
     bool dspark_proj_has_rope(int rank = 0) const;
     bool stage_dspark_mtp_kv_local(int bank, int rows, int n_stages, const dsv41_mp_seed_stage_desc * stages);
@@ -437,14 +456,87 @@ class dsv41_rank_engine {
                                               bool                            use_t7_solo       = false,
                                               dsv41_mtp_beam_rank_slot        shm_beam[2][4][DSV41_MTP_BEAM_WIDTH] = nullptr,
                                               bool                            allow_t6          = true);
+    bool propose_dspark_draft_batch_2pass_mp_worker(int                             n_batch,
+                                                    const int *                     slot_ids,
+                                                    const dsv41_safetensors_index & idx,
+                                                    const int32_t *                 anchor_tokens,
+                                                    const int32_t *                 anchor_pos,
+                                                    const int *                     n_max_per_seq,
+                                                    comm_group &                    comm,
+                                                    multichip_scheduler &           sched,
+                                                    float                           shm_lb[DSV41_MAX_SLOTS][4],
+                                                    vocab_shard_top1                shm_best[DSV41_MAX_SLOTS][4],
+                                                    const std::function<void()> &   barrier,
+                                                    int32_t                         out_drafts[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS],
+                                                    int32_t *                       out_n_drafts);
 
     mc_device_runtime &       runtime() { return rt_; }
     const mc_device_runtime & runtime() const { return rt_; }
 
     bool macro_prefill_2048_ready() const;
     bool ced_macro_prefill_2048_ready() const;
+    int  macro_prefill_max_pos(bool ced_only) const;
     bool sp4_prefill_2048_ready() const;
     bool sp4_prefill_1024_ready() const;
+    // Per-rank tail outputs/staging descriptor for Mega-Verify (supports single-pass T<=64 & 2xT=64 chunked T=128).
+    struct mb_tail_io {
+        bool                             want_top1     = false;
+        bool                             want_topk     = false;
+        bool                             want_stage    = false;
+        int                              n_seed_stages = 0;
+        const dsv41_mp_seed_stage_desc * seed_stages   = nullptr;
+        vocab_shard_top1 *               out_top1      = nullptr;
+        uint16_t *                       out_topk_val  = nullptr;
+        int32_t *                        out_topk_idx  = nullptr;
+        uint8_t *                        out_topk_ok   = nullptr;
+        uint16_t (*                      out_staged_seed)[DSV41_DSPARK_MTP_ROWS][DSV41_HIDDEN] = nullptr;
+    };
+
+    // Mega-NVFP4 Verify (V4 & V8, B in {2,4,8,16}) & Unified Mega-Prefill queries/exec.
+    bool mb_mega_verify_ready(int batch_b, int req_rows = 4) const;
+    int  select_mb_mega_batch(int active_seqs, int req_rows = 4) const;
+    bool mb_mega_verify_any_ready(int req_rows = 0) const;
+    int  mb_mega_active_req_rows() const;
+    int  mb_mega_max_seqs(int req_rows = 0) const;
+    int  mb_mega_verify_max_rows() const;
+    bool mega_prefill_ready(bool ced_only) const;
+    bool mega_prefill_4096_ready(bool ced_only) const;
+    bool mega_prefill_8192_ready(bool ced_only) const;
+    bool mega_prefill_16384_ready(bool ced_only) const;
+    int  mega_prefill_max_pos(bool ced_only) const;
+    bool mega_prefill_uses_2d_rep_weights() const;
+    bool eager_prepare_prefill_plans();
+    bool run_mb_mega_verify_mp(int                                           bank,
+                               int                                           batch_b,
+                               int                                           req_rows,
+                               const uint16_t *                              req_major_emb_bf16,
+                               const std::vector<dsv41_batched_seq_item> &   items,
+                               int                                           context_len,
+                               bool                                          run_tails,
+                               bool                                          want_top1,
+                               const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
+                               std::vector<vocab_shard_top1> &               out_top1,
+                               bool                                          run_dspark_tail = true,
+                               std::vector<dsv41_row_topk> *                 out_topk        = nullptr);
+    bool run_mb_mega_verify_mp_worker(int                                         bank,
+                                      int                                         batch_b,
+                                      int                                         req_rows,
+                                      uint16_t *                                  shm_emb_bf16,
+                                      const std::vector<dsv41_batched_seq_item> & items,
+                                      int                                         context_len,
+                                      bool                                        run_tails,
+                                      bool                                        run_dspark_tail,
+                                      const std::function<void()> &               barrier,
+                                      int &                                       out_lm_rows,
+                                      int &                                       out_mp_rows,
+                                      const mb_tail_io *                          tail_io = nullptr);
+    bool run_mega_prefill_2048_mp_worker(int                           slot_id,
+                                         int                           start_pos,
+                                         uint16_t *                    shm_emb_2048,
+                                         int                           context_len,
+                                         bool                          ced_enc_only,
+                                         const std::function<void()> & barrier,
+                                         int                           sp4_flags = 3);
     bool run_macro_prefill_2048_all_ranks_slot(int                   slot_id,
                                                int                   start_pos,
                                                const uint16_t *      emb_2048_bf16,
@@ -558,12 +650,7 @@ class dsv41_rank_engine {
                                      std::vector<std::vector<uint16_t>> &  logits_host_vec,
                                      int                                   rps_override = DSV41_DSPARK_BLOCK_SIZE);
 
-    struct dsv41_slot_carry_state {
-        int  base_pos      = -1;
-        int  n_rows        = 0;
-        int  committed_pos = -1;
-        bool valid         = false;
-    };
+
 
     std::array<std::vector<dsv41_rank_buffers>, DSV41_SHARED_BANK + 1> bufs_;
     std::vector<dsv41_persistent_kv_pool>                              kv_all_;
@@ -600,8 +687,6 @@ class dsv41_rank_engine {
 
     struct macro_2048_rank_buffers {
         bool      allocated       = false;
-        void *    ar_pinned       = nullptr;
-        size_t    ar_pinned_bytes = 0;
         mc_buffer residual;
         mc_buffer residual_alt;
         mc_buffer attn_full;
@@ -667,6 +752,19 @@ class dsv41_rank_engine {
                                                           int base_layer,
                                                           std::map<std::string, mc_io_tensor> & in_s) const;
     bool                              ensure_sp4_2048_resources();
+    bool                              bind_sp4_layer_chunk_io(int l, int gr, int ci, int n_ci, size_t kLocal, size_t h_b,
+                                                              const dsv41_layer_spec & lspec, const mc_kernel_handle * k_kv,
+                                                              const mc_kernel_handle * k_at, bool pp_odd,
+                                                              dsv41_kernel_call & out_kv, dsv41_kernel_call & out_at);
+    bool                              stage_sp4_chunk_embeddings(const sp4_2048_rank_plan & plan, const uint16_t * shm_emb,
+                                                                 int gr, int kMacro, int kLocal, int n_valid, bool async_stream);
+    void                              stage_sp4_meta_slab(int sl, int start_pos, int n_ci, int gr, const int c_valid[2],
+                                                          int context_len, int kv_max_b, bool ced_enc_only, bool async_stream);
+    bool                              run_sp4_layer_kv_prepass(const sp4_2048_rank_plan & plan, uint8_t * sym_u8, int l,
+                                                               const dsv41_layer_spec & lspec, int gr, int last_gr, int sl,
+                                                               int start_pos, int n_valid, int kLocal, int n_ci,
+                                                               const int c_valid[2], int context_len, int kv_max_b,
+                                                               size_t h_b, bool use_t1024, bool ced_l20, bool async_stream);
     bool                              build_sp4_exec_plan_impl(int macro_rows, std::vector<sp4_2048_rank_plan> & plans);
     bool                              build_sp4_2048_exec_plan();
     bool                              build_sp4_1024_exec_plan();
@@ -676,6 +774,72 @@ class dsv41_rank_engine {
     std::vector<sp4_2048_rank_buffers> sp4_2048_bufs_;
     std::vector<sp4_2048_rank_plan>    sp4_2048_plans_;
     std::vector<sp4_2048_rank_plan>    sp4_1024_plans_;
+
+    // Mega-NVFP4 Verify & Prefill private lifecycle helpers and state.
+    bool load_mega_verify_kernels();
+    void release_mega_verify();
+    bool build_mb_mega_verify_plan(int mode_idx, int b_idx);
+    bool prepare_mb_mega_verify_step(int                                         mode_idx,
+                                     int                                         b_idx,
+                                     const uint16_t *                            req_major_emb_bf16,
+                                     const std::vector<dsv41_batched_seq_item> & items,
+                                     int                                         context_len);
+    bool run_mb_mega_lm_and_dspark_tails(int             mode_idx,
+                                         int             b_idx,
+                                         int             bank,
+                                         const uint8_t * shm_u8,
+                                         size_t          off_tap,
+                                         bool            run_dspark_tail,
+                                         int             lm_rows,
+                                         int             mp_rows);
+    void stage_mb_mega_dspark_seeds(int                              bank,
+                                    int                              mp_rows,
+                                    int                              n_stages,
+                                    const dsv41_mp_seed_stage_desc * stages,
+                                    const mb_tail_io *               tail_io);
+    bool run_mb_mega_dspark_tail_chunks(int                           mode_idx,
+                                        int                           b_idx,
+                                        int                           bank,
+                                        uint8_t *                     shm_u8,
+                                        int                           chunk_mp,
+                                        const std::function<void()> & barrier,
+                                        const mb_tail_io *            tail_io);
+    bool gather_and_run_mb_mega_tails(int                           mode_idx,
+                                      int                           b_idx,
+                                      int                           bank,
+                                      uint16_t *                    shm_scratch_bf16,
+                                      bool                          run_dspark_tail,
+                                      const std::function<void()> & barrier,
+                                      const mb_tail_io *            tail_io,
+                                      int &                         out_lm_rows,
+                                      int &                         out_mp_rows);
+    bool gather_and_run_mb_mega_tails_chunked(int                           mode_idx,
+                                              int                           b_idx,
+                                              int                           bank,
+                                              uint16_t *                    shm_scratch_bf16,
+                                              bool                          run_dspark_tail,
+                                              const std::function<void()> & barrier,
+                                              const mb_tail_io *            tail_io,
+                                              int &                         out_lm_rows,
+                                              int &                         out_mp_rows);
+    bool load_mega_prefill_kernels();
+    void release_mega_prefill();
+    bool build_mega_prefill_plan();
+    bool prepare_mega_prefill_chunk(int              slot_id,
+                                    int              start_pos,
+                                    const uint16_t * emb_bf16,
+                                    int              n_valid,
+                                    int              n_steps,
+                                    int              context_len,
+                                    bool             ced_enc_only);
+    bool stage_mega_prefill_ced_dec_tail(int                           gr,
+                                         int                           n_valid,
+                                         int                           dec_tail_req,
+                                         int                           n_steps,
+                                         uint8_t *                     shm_u8,
+                                         const std::function<void()> & barrier);
+    std::unique_ptr<dsv41_mega_verify_state>  mega_verify_;
+    std::unique_ptr<dsv41_mega_prefill_state> mega_prefill_;
 
     uint16_t *                           ensure_ar_host_ptr(int rank, size_t elems);
     uint16_t *                           ar_host_ptr(int rank);

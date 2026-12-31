@@ -67,9 +67,86 @@ void refresh_caps_from_engine(const dsv41_rank_engine & eng, dsv41_mp_caps & c) 
         c.batched_attn_ready[bi]       = eng.batched_attn_ready(bi) ? 1u : 0u;
         c.batched_attn_carry_ready[bi] = eng.batched_attn_carry_ready(bi) ? 1u : 0u;
     }
+    static constexpr int kMbModes[2]   = { 4, 8 };
+    static constexpr int kMbBatches[4] = { 2, 4, 8, 16 };
+    for (int mi = 0; mi < 2; ++mi) {
+        for (int bi = 0; bi < 4; ++bi) {
+            c.mb_mega_ready[mi][bi] = eng.mb_mega_verify_ready(kMbBatches[bi], kMbModes[mi]) ? 1u : 0u;
+        }
+    }
+    c.sb_carry_slots           = eng.compiled_sb_carry_slots(0);
+    c.mega_prefill_20l_ready      = eng.mega_prefill_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_40l_ready      = eng.mega_prefill_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_4096_20l_ready = eng.mega_prefill_4096_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_4096_40l_ready = eng.mega_prefill_4096_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_8192_20l_ready  = eng.mega_prefill_8192_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_8192_40l_ready  = eng.mega_prefill_8192_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_16384_20l_ready = eng.mega_prefill_16384_ready(/*ced_only=*/true) ? 1u : 0u;
+    c.mega_prefill_16384_40l_ready = eng.mega_prefill_16384_ready(/*ced_only=*/false) ? 1u : 0u;
+    c.mega_prefill_max_pos_ced     = eng.mega_prefill_max_pos(/*ced_only=*/true);
+    c.mega_prefill_max_pos_40l    = eng.mega_prefill_max_pos(/*ced_only=*/false);
+}
+
+void collect_mp_top1_and_topk(const dsv41_mp_shm *            shm,
+                              int                             world,
+                              int                             n_rows,
+                              std::vector<vocab_shard_top1> & out_top1,
+                              std::vector<dsv41_row_topk> *   out_topk) {
+    out_top1.resize((size_t) n_rows);
+    for (int row = 0; row < n_rows; ++row) {
+        vocab_shard_top1 best;
+        for (int r = 0; r < world; ++r) {
+            if (shm->top1[r][row].val > best.val) best = shm->top1[r][row];
+        }
+        out_top1[(size_t) row] = best;
+    }
+    if (!out_topk) return;
+    bool all_topk = (world > 0);
+    for (int r = 0; r < world; ++r) {
+        if (!shm->topk_valid[r]) { all_topk = false; break; }
+    }
+    out_topk->resize((size_t) n_rows);
+    if (!all_topk) {
+        for (int row = 0; row < n_rows; ++row) (*out_topk)[(size_t) row].valid = false;
+        return;
+    }
+    for (int row = 0; row < n_rows; ++row) {
+        auto & dst  = (*out_topk)[(size_t) row];
+        dst.valid   = true;
+        dst.n_ranks = world;
+        for (int r = 0; r < world; ++r) {
+            std::memcpy(dst.val[r], shm->topk_val[r][row], sizeof(dst.val[r]));
+            std::memcpy(dst.idx[r], shm->topk_idx[r][row], sizeof(dst.idx[r]));
+        }
+    }
 }
 
 #if defined(__linux__)
+bool reap_probe_workers(const std::vector<pid_t> & probe_pids, std::chrono::steady_clock::time_point tp0) {
+    bool                 all_ok = true;
+    std::vector<uint8_t> reaped(probe_pids.size(), 0u);
+    size_t               n_reaped = 0;
+    while (n_reaped < probe_pids.size()) {
+        for (size_t i = 0; i < probe_pids.size(); ++i) {
+            if (reaped[i]) continue;
+            int status = 0;
+            if (waitpid(probe_pids[i], &status, WNOHANG) <= 0) continue;
+            reaped[i] = 1u;
+            ++n_reaped;
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) all_ok = false;
+        }
+        if (n_reaped >= probe_pids.size()) break;
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count() > 60.0) {
+            for (size_t i = 0; i < probe_pids.size(); ++i) {
+                if (!reaped[i]) { kill(probe_pids[i], SIGKILL); int st = 0; waitpid(probe_pids[i], &st, 0); }
+            }
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return all_ok;
+}
+
 bool probe_1hop_ring(dsv41_mp_shm * shm, const char * exe_path, const std::string & shm_name, int world) {
     shm->probe_mode = 1u;
     std::vector<pid_t> probe_pids;
@@ -90,44 +167,36 @@ bool probe_1hop_ring(dsv41_mp_shm * shm, const char * exe_path, const std::strin
         probe_pids.push_back(pid);
     }
 
-    bool probe_ok = spawn_ok;
-    const auto tp0 = std::chrono::steady_clock::now();
-    std::vector<uint8_t> reaped(probe_pids.size(), 0u);
-    size_t n_reaped = 0;
-    while (n_reaped < probe_pids.size()) {
-        for (size_t i = 0; i < probe_pids.size(); ++i) {
-            if (reaped[i]) continue;
-            int status = 0;
-            if (waitpid(probe_pids[i], &status, WNOHANG) > 0) {
-                reaped[i] = 1u;
-                ++n_reaped;
-                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) probe_ok = false;
-            }
-        }
-        if (n_reaped < probe_pids.size()) {
-            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count() > 60.0) {
-                probe_ok = false;
-                for (size_t i = 0; i < probe_pids.size(); ++i) {
-                    if (!reaped[i]) { kill(probe_pids[i], SIGKILL); int st = 0; waitpid(probe_pids[i], &st, 0); }
-                }
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-    }
+    const auto tp0      = std::chrono::steady_clock::now();
+    const bool probe_ok = spawn_ok && reap_probe_workers(probe_pids, tp0);
     if (!probe_ok || shm->init_failed.load(std::memory_order_acquire) != 0u) return false;
 
     std::vector<uint8_t> adj((size_t) world * (size_t) world, 0u);
     for (int u = 0; u < world; ++u) {
         for (int v = 0; v < world; ++v) adj[(size_t) u * (size_t) world + (size_t) v] = shm->topo_1hop[u][v];
     }
-    std::vector<int32_t> ring;
-    if (!discover_1hop_c2c_ring(adj.data(), world, ring)) return false;
+    const double probe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    const mc_hw_health_report rep = evaluate_hw_health_and_topology(adj.data(), world, shm->hw_probe);
+    if (!rep.c2c_ring_ok) return false;
 
-    for (int r = 0; r < world; ++r) shm->ring_dev[r] = ring[(size_t) r];
-    std::fprintf(stderr, "[dsv41-mp] Auto-discovered physical 1-hop C2C ring:");
+    for (int r = 0; r < world; ++r) shm->ring_dev[r] = rep.ring_order[(size_t) r];
+    double max_hw_ms = 0.0;
+    for (int d = 0; d < world; ++d) max_hw_ms = std::max(max_hw_ms, shm->hw_probe[d].probe_ms);
+    std::fprintf(stderr, "[dsv41-mp] Startup HW probe (pcie+h2d=%.1f ms, ring_init=%.1f ms): 1-hop C2C ring", max_hw_ms, probe_ms);
     for (int r = 0; r < world; ++r) std::fprintf(stderr, " r%d=dev%d", r, shm->ring_dev[r]);
-    std::fprintf(stderr, "\n");
+    std::fprintf(stderr, " (sym=%d, H2D_mean=%.0f MB/s)\n", rep.c2c_adj_symmetric ? 1 : 0, rep.h2d_mean_mbps);
+    for (int d = 0; d < world; ++d) {
+        const auto & hw = shm->hw_probe[d];
+        if (!hw.pcie_info_ok && !hw.bw_probe_ok) continue;
+        std::fprintf(stderr, "[dsv41-mp]   dev%d (%04x:%02x:%02x.%x): PCIe %.1f/%.1f GT/s x%u/x%u  H2D=%.0f MB/s\n",
+                     d, hw.pcie_domain, hw.pcie_bus, hw.pcie_dev, hw.pcie_func,
+                     hw.pcie_cur_speed_mts / 1000.0, hw.pcie_max_speed_mts / 1000.0,
+                     hw.pcie_cur_width, hw.pcie_max_width, hw.h2d_mbps);
+    }
+    if (rep.pcie_degraded_any || !rep.c2c_adj_symmetric) {
+        std::fprintf(stderr, "[dsv41-mp] WARNING: hardware link asymmetry/degradation detected: %s\n",
+                     rep.warning_summary.c_str());
+    }
     std::fflush(stderr);
 
     shm->probe_mode = 0u;
@@ -178,15 +247,22 @@ bool dsv41_mp_coordinator::spawn_and_init(const dsv41_engine_config & cfg,
                   static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count() & 0xfffffffULL));
     shm_name_ = name_buf;
 
-    const int fd = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    const int    emb_cap_rows = dsv41_mega_prefill_t16384_env_enabled() ? DSV41_MP_MAX_EMB_ROWS_T16384
+                              : (dsv41_mega_prefill_t8192_env_enabled() ? DSV41_MP_MAX_EMB_ROWS_T8192 : DSV41_MP_MAX_EMB_ROWS);
+    const size_t shm_bytes    = dsv41_mp_shm_total_bytes(emb_cap_rows);
+    const int    fd           = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0) return false;
-    if (ftruncate(fd, (off_t) sizeof(dsv41_mp_shm)) != 0) { close(fd); shm_unlink(shm_name_.c_str()); return false; }
-    void * mem = mmap(nullptr, sizeof(dsv41_mp_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ftruncate(fd, (off_t) shm_bytes) != 0) { close(fd); shm_unlink(shm_name_.c_str()); return false; }
+    void * mem = mmap(nullptr, shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (mem == MAP_FAILED) { shm_unlink(shm_name_.c_str()); return false; }
 
-    shm_ = new (mem) dsv41_mp_shm();
-    shm_->world       = world_;
+    shm_bytes_            = shm_bytes;
+    shm_                  = new (mem) dsv41_mp_shm();
+    shm_->world           = world_;
+    shm_->max_slots       = std::clamp(cfg.max_slots, 1, DSV41_MAX_SLOTS);
+    shm_->emb_cap_rows    = emb_cap_rows;
+    shm_->shm_total_bytes = static_cast<uint64_t>(shm_bytes);
     shm_->double_buf  = cfg.double_buf ? 1u : 0u;
     shm_->prefer_axcl = cfg.prefer_axcl ? 1u : 0u;
     for (int r = 0; r < DSV41_MP_MAX_RANKS; ++r) shm_->ring_dev[r] = r;
@@ -263,7 +339,8 @@ void dsv41_mp_coordinator::shutdown() {
         for (int pid : pids_) {
             int status = 0;
             bool reaped = false;
-            for (int i = 0; i < 100 && !reaped; ++i) {
+            // Allow up to 25s for 4 workers to unload up to ~900 AXCL models (T=16384) and free AXSHMEM (ΔCMM = 0 B).
+            for (int i = 0; i < 500 && !reaped; ++i) {
                 if (waitpid((pid_t) pid, &status, WNOHANG) > 0) reaped = true;
                 else std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
@@ -278,7 +355,11 @@ void dsv41_mp_coordinator::shutdown() {
         }
     }
     pids_.clear();
-    if (shm_) { munmap(shm_, sizeof(dsv41_mp_shm)); shm_ = nullptr; }
+    if (shm_) {
+        munmap(shm_, shm_bytes_ > 0 ? shm_bytes_ : sizeof(dsv41_mp_shm));
+        shm_       = nullptr;
+        shm_bytes_ = 0;
+    }
     if (!shm_name_.empty()) {
         shm_unlink((shm_name_ + "_ar").c_str());
         shm_unlink(shm_name_.c_str());
@@ -342,12 +423,17 @@ bool dsv41_mp_coordinator::run_macro_prefill_2048_all_ranks_slot(int slot_id, in
                                                                  int context_len, bool in_graph_comm,
                                                                  bool ced_enc_only, int sp4_flags) {
     if (!shm_ || !emb_2048_bf16) return false;
-    const int raw_nv  = (sp4_flags >> 8) & 0xFFF;
-    const int n_valid = (raw_nv > 0) ? std::min(2048, raw_nv) : 2048;
-    std::memcpy(shm_->emb_bf16, emb_2048_bf16, (size_t) n_valid * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
-    if (n_valid < 2048) {
-        std::memset(shm_->emb_bf16 + (size_t) n_valid * (size_t) DSV41_HIDDEN, 0,
-                    (size_t) (2048 - n_valid) * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+    const int chunk_rows = ((sp4_flags & DSV41_SP4_FLAG_MEGA_T16384) != 0) ? 16384
+                         : (((sp4_flags & DSV41_SP4_FLAG_MEGA_T8192) != 0) ? 8192
+                         : (((sp4_flags & DSV41_SP4_FLAG_MEGA_T4096) != 0) ? 4096 : 2048));
+    if (chunk_rows > shm_->emb_cap_rows) return false;
+    const int  raw_nv  = (sp4_flags >> 8) & 0xFFF;
+    const int  n_valid = (raw_nv > 0) ? std::min(chunk_rows, raw_nv) : chunk_rows;
+    uint16_t * emb_dst = shm_->emb_bf16_data();
+    std::memcpy(emb_dst, emb_2048_bf16, (size_t) n_valid * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+    if (n_valid < chunk_rows) {
+        std::memset(emb_dst + (size_t) n_valid * (size_t) DSV41_HIDDEN, 0,
+                    (size_t) (chunk_rows - n_valid) * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
     }
     shm_->arg_i0 = slot_id; shm_->arg_i1 = start_pos; shm_->arg_i2 = context_len; shm_->arg_i3 = sp4_flags;
     shm_->arg_b0 = in_graph_comm ? 1u : 0u; shm_->arg_b1 = ced_enc_only ? 1u : 0u;
@@ -370,9 +456,9 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
                                             std::vector<dsv41_row_topk> * out_topk,
                                             int start_sb_group, int tail_slice_off) {
     if (!shm_ || items.empty() || (int) items.size() > DSV41_MAX_SLOTS ||
-        bucket_rows <= 0 || bucket_rows > DSV41_MP_MAX_EMB_ROWS) return false;
+        bucket_rows <= 0 || bucket_rows > shm_->emb_cap_rows) return false;
     if (emb_bf16) {
-        std::memcpy(shm_->emb_bf16, emb_bf16, (size_t) bucket_rows * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+        std::memcpy(shm_->emb_bf16_data(), emb_bf16, (size_t) bucket_rows * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
     }
     shm_->arg_i0 = bank;        shm_->arg_i1 = bucket_rows;
     shm_->arg_i2 = bucket_idx;  shm_->arg_i3 = context_len;
@@ -393,34 +479,42 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
 
     if (want_top1 && run_tails) {
         const int n_rows = std::min<int>(bucket_rows, DSV41_MP_MAX_TOP1_ROWS);
-        out_top1.resize((size_t) n_rows);
-        for (int row = 0; row < n_rows; ++row) {
-            vocab_shard_top1 best;
-            for (int r = 0; r < world_; ++r) {
-                if (shm_->top1[r][row].val > best.val) best = shm_->top1[r][row];
-            }
-            out_top1[(size_t) row] = best;
-        }
-        if (out_topk) {
-            bool all_topk = (world_ > 0);
-            for (int r = 0; r < world_; ++r) {
-                if (!shm_->topk_valid[r]) { all_topk = false; break; }
-            }
-            out_topk->resize((size_t) n_rows);
-            if (all_topk) {
-                for (int row = 0; row < n_rows; ++row) {
-                    auto & dst = (*out_topk)[(size_t) row];
-                    dst.valid   = true;
-                    dst.n_ranks = world_;
-                    for (int r = 0; r < world_; ++r) {
-                        std::memcpy(dst.val[r], shm_->topk_val[r][row], sizeof(dst.val[r]));
-                        std::memcpy(dst.idx[r], shm_->topk_idx[r][row], sizeof(dst.idx[r]));
-                    }
-                }
-            } else {
-                for (int row = 0; row < n_rows; ++row) (*out_topk)[(size_t) row].valid = false;
-            }
-        }
+        collect_mp_top1_and_topk(shm_, world_, n_rows, out_top1, out_topk);
+    }
+    return true;
+}
+
+bool dsv41_mp_coordinator::run_mb_mega_verify(int bank, int batch_b, int req_rows, const uint16_t * req_major_emb_bf16,
+                                              const std::vector<dsv41_batched_seq_item> & items, int context_len,
+                                              bool run_tails, bool want_top1,
+                                              const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
+                                              std::vector<vocab_shard_top1> & out_top1, bool run_dspark_tail,
+                                              std::vector<dsv41_row_topk> * out_topk) {
+    const int rr         = (req_rows == 8) ? 8 : 4;
+    const int total_rows = batch_b * rr;
+    if (!shm_ || items.empty() || (int) items.size() > batch_b || total_rows <= 0 || total_rows > shm_->emb_cap_rows) {
+        return false;
+    }
+    if (req_major_emb_bf16) {
+        std::memcpy(shm_->emb_bf16_data(), req_major_emb_bf16, (size_t) total_rows * (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+    }
+    shm_->arg_i0 = bank;
+    shm_->arg_i1 = batch_b;
+    shm_->arg_i2 = total_rows;
+    shm_->arg_i3 = context_len;
+    shm_->arg_i4 = rr;
+    shm_->arg_b1 = run_tails ? 1u : 0u;
+    shm_->arg_b3 = ((want_top1 && run_tails) ? 1u : 0u) | ((want_top1 && run_tails && out_topk != nullptr) ? 2u : 0u);
+    shm_->arg_b4 = (run_dspark_tail && run_tails) ? 1u : 0u;
+    shm_->n_items = (int32_t) items.size();
+    for (size_t i = 0; i < items.size(); ++i) shm_->items[i] = items[i];
+    shm_->n_seed_stages = run_tails ? std::min<int>((int) seed_stages.size(), DSV41_MAX_SLOTS) : 0;
+    for (int i = 0; i < shm_->n_seed_stages; ++i) shm_->seed_stages[i] = seed_stages[(size_t) i];
+
+    if (!dispatch_cmd(dsv41_mp_cmd::RUN_MB_MEGA_VERIFY)) return false;
+    if (want_top1 && run_tails) {
+        const int n_rows = std::min<int>(total_rows, DSV41_MP_MAX_TOP1_ROWS);
+        collect_mp_top1_and_topk(shm_, world_, n_rows, out_top1, out_topk);
     }
     return true;
 }
@@ -468,7 +562,7 @@ bool dsv41_mp_coordinator::dump_slot_kv_chunk(int slot_id, int swa_rows, const i
                                               size_t byte_off, void * dst, size_t nbytes,
                                               bool * out_carry_valid, int * out_carry_committed) {
     if (!shm_ || !dst) return false;
-    const size_t max_chunk = sizeof(shm_->emb_bf16);
+    const size_t max_chunk = shm_->emb_bf16_bytes();
     uint8_t *    out_p     = static_cast<uint8_t *>(dst);
     size_t done = 0;
     bool cv = false; int cc = -1;
@@ -479,7 +573,7 @@ bool dsv41_mp_coordinator::dump_slot_kv_chunk(int slot_id, int swa_rows, const i
         shm_->state_byte_off = (uint64_t) (byte_off + done);
         shm_->state_nbytes   = (uint64_t) cur;
         if (!dispatch_cmd(dsv41_mp_cmd::DUMP_SLOT_KV_CHUNK)) return false;
-        if (cur > 0) std::memcpy(out_p + done, shm_->emb_bf16, cur);
+        if (cur > 0) std::memcpy(out_p + done, shm_->emb_bf16_data(), cur);
         cv = (shm_->arg_i3 != 0); cc = shm_->arg_i4;
         done += cur;
         if (nbytes == 0) break;
@@ -493,12 +587,12 @@ bool dsv41_mp_coordinator::load_slot_kv_chunk(int slot_id, int swa_rows, const i
                                               size_t byte_off, const void * src, size_t nbytes,
                                               bool finalize, bool carry_valid, int carry_committed) {
     if (!shm_ || (!src && nbytes > 0)) return false;
-    const size_t max_chunk = sizeof(shm_->emb_bf16);
+    const size_t max_chunk = shm_->emb_bf16_bytes();
     const uint8_t * in_p = static_cast<const uint8_t *>(src);
     size_t done = 0;
     while (done < nbytes || (nbytes == 0 && done == 0)) {
         const size_t cur = std::min(max_chunk, nbytes - done);
-        if (cur > 0) std::memcpy(shm_->emb_bf16, in_p + done, cur);
+        if (cur > 0) std::memcpy(shm_->emb_bf16_data(), in_p + done, cur);
         shm_->arg_i0 = slot_id; shm_->arg_i1 = swa_rows;
         shm_->arg_i3 = carry_valid ? 1 : 0; shm_->arg_i4 = carry_committed;
         shm_->arg_b0 = (finalize && (done + cur >= nbytes)) ? 1u : 0u;
@@ -532,16 +626,22 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
 
     const int fd = shm_open(shm_name, O_RDWR, 0600);
     if (fd < 0) return 3;
-    void * mem = mmap(nullptr, sizeof(dsv41_mp_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS))) {
+        close(fd);
+        return 3;
+    }
+    const size_t shm_bytes = static_cast<size_t>(st.st_size);
+    void * mem = mmap(nullptr, shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (mem == MAP_FAILED) return 3;
     auto * shm = static_cast<dsv41_mp_shm *>(mem);
 
     if (shm->probe_mode != 0u) {
         auto pb = [&]() { dsv41_mp_worker_barrier(shm, world); };
-        const bool ok = mc_device_runtime::probe_shmem_1hop_peers(rank, world, shm->shmem_uid, pb, shm->topo_1hop[rank]);
+        const bool ok = mc_device_runtime::probe_shmem_1hop_peers(rank, world, shm->shmem_uid, pb, shm->topo_1hop[rank], &shm->hw_probe[rank]);
         if (!ok) shm->init_failed.store(1u, std::memory_order_release);
-        munmap(shm, sizeof(dsv41_mp_shm));
+        munmap(shm, shm_bytes);
         return ok ? 0 : 7;
     }
 
@@ -549,6 +649,10 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
     dsv41_aot_manifest  aot;
     const std::string aot_path(shm->aot_path), kdir(shm->kernel_dir), ckpt_dir(shm->ckpt_dir);
     if (!aot_path.empty() && dsv41_load_aot_manifest_file(aot_path, world, aot)) {
+        if (dsv41_mb_mega_env_enabled() || dsv41_mega_prefill_env_enabled()) {
+            const std::string mega_dir = dsv41_resolve_mega_dir(kdir);
+            if (!mega_dir.empty()) (void) dsv41_merge_mega_manifest_file(mega_dir, world, aot);
+        }
         cfg = dsv41_engine_config_from_aot_manifest(aot, kdir, world, shm->prefer_axcl != 0);
     } else {
         cfg.world = world; cfg.dir = kdir; cfg.prefer_axcl = (shm->prefer_axcl != 0);
@@ -559,14 +663,17 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
     };
     slice_rank(cfg.rank_role_files);
     slice_rank(cfg.rank_role_neulink_meta);
+    slice_rank(cfg.mega_rank_roles);
+    slice_rank(cfg.mega_rank_neulink_meta);
     slice_rank(cfg.rank_dirs);
     cfg.world = 1; cfg.global_world = world; cfg.global_rank = rank;
+    cfg.max_slots = std::clamp((int) shm->max_slots, 1, DSV41_MAX_SLOTS);
     cfg.device_ids = { shm->ring_dev[rank] }; cfg.double_buf = (shm->double_buf != 0);
 
     dsv41_safetensors_index ckpt_idx;
     if (!ckpt_dir.empty() && !ckpt_idx.load_dir(ckpt_dir)) {
         shm->init_failed.store(1u, std::memory_order_release);
-        munmap(shm, sizeof(dsv41_mp_shm)); return 4;
+        munmap(shm, shm_bytes); return 4;
     }
 
     dsv41_rank_engine eng;
@@ -577,7 +684,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
         std::fprintf(stderr, "[dsv41-mp-worker r=%d dev=%d] AXSHMEM-NeuLink init failed\n", rank, shm->ring_dev[rank]);
         eng.release();
         shm->init_failed.store(1u, std::memory_order_release);
-        munmap(shm, sizeof(dsv41_mp_shm));
+        munmap(shm, shm_bytes);
         return 5;
     }
 
@@ -605,7 +712,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
             eng.release();
             shm->cmd_ok_mask.fetch_or(1u << (uint32_t) rank, std::memory_order_release);
             shm->done_mask.fetch_or(1u << (uint32_t) rank, std::memory_order_release);
-            munmap(shm, sizeof(dsv41_mp_shm));
+            munmap(shm, shm_bytes);
             return 0;
         }
 
@@ -613,10 +720,12 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
         switch (cmd) {
             case dsv41_mp_cmd::INIT_KV_POOL:
                 ok = eng.init_persistent_kv_pool(shm->arg_i0, shm->arg_i1, shm->arg_i2);
+                if (ok) ok = eng.eager_prepare_prefill_plans();
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;
             case dsv41_mp_cmd::LOAD_WEIGHTS:
                 ok = ckpt_idx.loaded() ? eng.load_checkpoint_weights(ckpt_idx, false) : true;
+                if (ok) ok = eng.eager_prepare_prefill_plans();
                 dsv41_mp_worker_barrier(shm, world);
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;
@@ -625,12 +734,18 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;
             case dsv41_mp_cmd::MACRO_PREFILL_2048: {
-                if (!eng.sp4_prefill_2048_ready() || ((shm->arg_i1 & 1) != 0)) {
+                const bool ced_only = (shm->arg_b1 != 0);
+                const int  pf_flags = shm->arg_i3 ? shm->arg_i3 : 3;
+                if ((shm->arg_i1 & 1) != 0) {
                     ok = false;
-                } else {
+                } else if (eng.mega_prefill_ready(ced_only)) {
+                    ok = eng.run_mega_prefill_2048_mp_worker(
+                        shm->arg_i0, shm->arg_i1, shm->emb_bf16_data(), shm->arg_i2, ced_only, barrier_fn, pf_flags);
+                } else if (eng.sp4_prefill_2048_ready()) {
                     ok = eng.run_macro_prefill_2048_sp4_mp_worker(
-                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, shm->arg_b1 != 0, barrier_fn,
-                        shm->arg_i3 ? shm->arg_i3 : 3);
+                        shm->arg_i0, shm->arg_i1, shm->emb_bf16_data(), shm->arg_i2, ced_only, barrier_fn, pf_flags);
+                } else {
+                    ok = false;
                 }
                 break;
             }
@@ -653,7 +768,7 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 if (start_g > 0) {
                     ok = eng.upload_ced_dec_tail_slice(bank, slice_off, b_rows);
                 } else if (has_emb) {
-                    ok = eng.upload_input_bf16_slot(bank, shm->emb_bf16, b_rows, &local_sched);
+                    ok = eng.upload_input_bf16_slot(bank, shm->emb_bf16_data(), b_rows, &local_sched);
                 }
                 if (ok) ok = eng.prepare_batched_step_state(its, b_rows, ctx_len, &local_sched, carry);
                 const bool run_dspark = want_st && tails;
@@ -694,6 +809,30 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 }
                 break;
             }
+            case dsv41_mp_cmd::RUN_MB_MEGA_VERIFY: {
+                const int  bank    = shm->arg_i0, batch_b = shm->arg_i1, total_rows = shm->arg_i2, ctx_len = shm->arg_i3;
+                const int  req_r   = (shm->arg_i4 == 8) ? 8 : 4;
+                const bool tails   = (shm->arg_b1 != 0);
+                const bool want_t1 = (shm->arg_b3 & 1u) != 0, want_tk = (shm->arg_b3 & 2u) != 0;
+                const bool want_st = (shm->arg_b4 != 0);
+                std::vector<dsv41_batched_seq_item> its(shm->items, shm->items + shm->n_items);
+                dsv41_rank_engine::mb_tail_io tio{};
+                tio.want_top1       = want_t1 && tails;
+                tio.want_topk       = want_tk && tails;
+                tio.want_stage      = want_st && tails;
+                tio.n_seed_stages   = shm->n_seed_stages;
+                tio.seed_stages     = shm->seed_stages;
+                tio.out_top1        = shm->top1[rank];
+                tio.out_topk_val    = &shm->topk_val[rank][0][0];
+                tio.out_topk_idx    = &shm->topk_idx[rank][0][0];
+                tio.out_topk_ok     = &shm->topk_valid[rank];
+                tio.out_staged_seed = shm->staged_seed_bf16;
+                int lm_rows = total_rows, mp_rows = total_rows;
+                ok = eng.run_mb_mega_verify_mp_worker(
+                    bank, batch_b, req_r, shm->emb_bf16_data(), its, ctx_len, tails, want_st && tails,
+                    barrier_fn, lm_rows, mp_rows, &tio);
+                break;
+            }
             case dsv41_mp_cmd::COMMIT_AND_PROPOSE: {
                 if (shm->n_commits > 0) {
                     if (eng.dspark_proj_outputs_kv()) {
@@ -710,28 +849,28 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                         shm->mtp_beam_shm, shm->mtp_allow_t6 != 0);
                     if (rank == 0) shm->mtp_got[0] = got;
                 } else if (ok && shm->mtp_n_batch >= 2) {
-                    ok = eng.propose_dspark_draft_batch_mp_worker(
+                    ok = eng.propose_dspark_draft_batch_2pass_mp_worker(
                         shm->mtp_n_batch, shm->mtp_slots, ckpt_idx, shm->mtp_anchors, shm->mtp_pos, shm->mtp_nmax,
                         local_comm, local_sched, shm->mtp_lb, shm->mtp_best, barrier_fn, shm->mtp_drafts, shm->mtp_got);
                 }
                 break;
             }
             case dsv41_mp_cmd::RESET_SLOT:
-                eng.reset_dspark_window_kv(shm->arg_i0, shm->arg_i1);
+                if (shm->arg_i1 >= 0) eng.reset_dspark_window_kv(shm->arg_i0, shm->arg_i1);
                 if (shm->arg_b0 != 0) eng.reset_slot_carry(shm->arg_i0);
                 break;
             case dsv41_mp_cmd::DUMP_SLOT_KV_CHUNK:
                 if (rank == 0) {
                     bool cv = false; int cc = -1;
                     ok = eng.dump_slot_kv_chunk(shm->arg_i0, shm->arg_i1, shm->state_src_rows,
-                                                (size_t) shm->state_byte_off, shm->emb_bf16,
+                                                (size_t) shm->state_byte_off, shm->emb_bf16_data(),
                                                 (size_t) shm->state_nbytes, &cv, &cc);
                     shm->arg_i3 = cv ? 1 : 0; shm->arg_i4 = cc;
                 }
                 break;
             case dsv41_mp_cmd::LOAD_SLOT_KV_CHUNK:
                 ok = eng.load_slot_kv_chunk(shm->arg_i0, shm->arg_i1, shm->state_src_rows,
-                                            (size_t) shm->state_byte_off, shm->emb_bf16,
+                                            (size_t) shm->state_byte_off, shm->emb_bf16_data(),
                                             (size_t) shm->state_nbytes, shm->arg_b0 != 0,
                                             shm->arg_i3 != 0, shm->arg_i4, nullptr);
                 break;

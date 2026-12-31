@@ -3,6 +3,7 @@
 #include "../core/comm.h"
 #include "../core/multichip_sched.h"
 #include "../models/deepseek_v4_1_flash/dsv41_engine.h"
+#include "../models/deepseek_v4_1_flash/dsv41_mp.h"
 #include "../models/deepseek_v4_1_flash/dsv41_plan.h"
 
 #include <atomic>
@@ -469,5 +470,482 @@ int main() {
     test_p1_neulink_fused_manifest_patching_and_40l_exec();
     test_slot_kv_state_cache_and_d2d_copy();
     test_nvfp4_g16_fixed64_packers();
+
+    // Gate B regression: Full-40L CED=0 Mega-Prefill across pos_start=0 -> LCP seq_rm/shrink ->
+    // pos_start>0 -> <=1024 partial at 128K boundary (step=1 sub_valid=0) -> >128K clean fallback -> 20L CED=1 @ 256K.
+    {
+        setenv("GGML_AXERA_DSV41_MEGA_PREFILL", "1", 1);
+        dsv41_engine_config cfg;
+        cfg.world          = 1;
+        cfg.global_world   = 4;
+        cfg.global_rank    = 0;
+        cfg.prefer_axcl    = false;
+        cfg.mega_dir       = "/nonexistent_host_sim_mega";
+        cfg.mega_rep_weights_2d = true;
+        cfg.mega_rank_roles.resize(1);
+        cfg.mega_rank_neulink_meta.resize(1);
+        // Ensure default T8192=OFF & T16384=OFF keep T=4096 behavior even when manifest provides 8192/16384.
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384");
+        const char * kRoles[] = {
+            "mega_prefill_moe", "mega_prefill_moe_4096", "mega_prefill_moe_8192", "mega_prefill_moe_16384",
+            "mega_prefill_attn_swa", "mega_prefill_attn_swa_l0",
+            "mega_prefill_attn_full", "mega_prefill_attn_reuse_r2",
+            "mega_prefill_attn_publish", "mega_prefill_attn_publish_kv",
+            "mega_prefill_attn_reindex", "mega_prefill_attn_reuse_r1",
+        };
+        for (const char * rn : kRoles) {
+            cfg.mega_rank_roles[0][rn] = std::string(rn) + "_r0.axmodel";
+        }
+        dsv41_rank_engine eng;
+        assert(eng.init_runtime_only(cfg));
+        uint8_t uid[128] = {};
+        assert(eng.init_mp_shmem(uid, "", nullptr));
+        assert(eng.load_all_kernels());
+        assert(eng.mega_prefill_ready(/*ced_only=*/true));
+        assert(eng.mega_prefill_ready(/*ced_only=*/false));
+        assert(eng.mega_prefill_4096_ready(/*ced_only=*/true));
+        assert(eng.mega_prefill_4096_ready(/*ced_only=*/false));
+        assert(!eng.mega_prefill_8192_ready(/*ced_only=*/true));
+        assert(!eng.mega_prefill_8192_ready(/*ced_only=*/false));
+        assert(!eng.mega_prefill_16384_ready(/*ced_only=*/true));
+        assert(!eng.mega_prefill_16384_ready(/*ced_only=*/false));
+        assert(eng.runtime().shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytes);
+        assert(eng.mega_prefill_max_pos(/*ced_only=*/true) == 262144);
+        assert(eng.mega_prefill_max_pos(/*ced_only=*/false) == 131072);
+        assert(eng.init_persistent_kv_pool(4096, 32, 2));
+        assert(eng.eager_prepare_prefill_plans());
+
+        std::atomic<int> launches{ 0 };
+        std::atomic<int> pub_kv_launches{ 0 };
+        std::atomic<int> moe4096_launches{ 0 };
+        eng.runtime().set_sim_executor([&](const mc_kernel_handle & kh, uint32_t,
+                                           const std::vector<mc_io_tensor> &,
+                                           const std::vector<mc_io_tensor> &) {
+            launches.fetch_add(1, std::memory_order_relaxed);
+            if (kh.role.find("publish_kv") != std::string::npos) pub_kv_launches.fetch_add(1, std::memory_order_relaxed);
+            if (kh.role.find("mega_prefill_moe_4096_") != std::string::npos) moe4096_launches.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        });
+
+        std::vector<uint16_t> emb(4096u * 5120u, 0x3C00u);
+        auto run_pf = [&](int slot, int pos, int nv, bool ced, int flags_extra) {
+            launches.store(0, std::memory_order_relaxed);
+            moe4096_launches.store(0, std::memory_order_relaxed);
+            const int nv_enc = (nv == 4096) ? 0 : (nv & 0xFFF);
+            const int flags  = (nv_enc << 8) | flags_extra;
+            return eng.run_mega_prefill_2048_mp_worker(slot, pos, emb.data(), 262144, ced, nullptr, flags);
+        };
+        // (a) task 0: 2048 + 2048 + 1916 in Full-40L CED=0 (each chunk = 80 Attn + 40 MoE = 120 launches).
+        assert(run_pf(0, 0,    2048, false, 1 | 4) && launches.load() == 120);
+        assert(run_pf(0, 2048, 2048, false, 4)     && launches.load() == 120);
+        assert(run_pf(0, 4096, 1916, false, 2 | 4) && launches.load() == 120);
+        // (b) LCP seq_rm shrink (6012 -> 3226) + task 11 pos_start > 0 in Full-40L CED=0.
+        eng.reset_slot_carry(0);
+        assert(run_pf(0, 3226, 2048, false, 1 | 4) && launches.load() == 120);
+        // (c) Partial <=1024 right at 128K boundary (start_pos=130560, n_valid=512 -> step 1 sub_valid=0 must not OOB).
+        assert(run_pf(0, 130560, 512, false, 2 | 4) && launches.load() == 120);
+        // (d) >128K rejected cleanly in Full-40L CED=0 so caller falls back to 12-SB.
+        assert(!run_pf(0, 131072, 2048, false, 1 | 2 | 4));
+        // (e) Full 256K accepted in 20L CED=1 (40 Attn + 20 MoE + 2 L20 publish_kv = 62 launches).
+        pub_kv_launches.store(0, std::memory_order_relaxed);
+        assert(run_pf(0, 260096, 2048, true, 1 | 2 | 4) && launches.load() == 62 && pub_kv_launches.load() == 2);
+        // (f) T=4096 DDR-Accumulate MoE v2 in 20L CED=1 (80 Attn + 20 MoE_4096 + 4 L20 publish_kv = 104) & CED tail=128.
+        pub_kv_launches.store(0, std::memory_order_relaxed);
+        assert(run_pf(0, 0, 4096, true, 1 | 2 | 4 | (128 << 20) | DSV41_SP4_FLAG_MEGA_T4096) &&
+               launches.load() == 104 && pub_kv_launches.load() == 4 && moe4096_launches.load() == 20);
+        // (g) T=4096 DDR-Accumulate MoE v2 in 40L Full-Depth (160 Attn + 40 MoE_4096 = 200) followed by T=2048 tail (120).
+        assert(run_pf(0, 0,    4096, false, 1 | 4 | DSV41_SP4_FLAG_MEGA_T4096) &&
+               launches.load() == 200 && moe4096_launches.load() == 40);
+        assert(run_pf(0, 4096, 189,  false, 2 | 4) &&
+               launches.load() == 120 && moe4096_launches.load() == 0);
+        // (h) GGML_AXERA_DSV41_MEGA_PREFILL_T4096=0 disables T=4096 cleanly while preserving T=2048.
+        setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T4096", "0", 1);
+        dsv41_rank_engine eng_no4k;
+        assert(eng_no4k.init_runtime_only(cfg) && eng_no4k.init_mp_shmem(uid, "", nullptr) && eng_no4k.load_all_kernels());
+        assert(eng_no4k.mega_prefill_ready(true) && eng_no4k.mega_prefill_ready(false));
+        assert(!eng_no4k.mega_prefill_4096_ready(true) && !eng_no4k.mega_prefill_4096_ready(false));
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T4096");
+        // (i) T=8192 opt-in (GGML_AXERA_DSV41_MEGA_PREFILL_T8192=1): 224 MiB shmem, 80 MiB MP SHM staging,
+        //     4x emb_bcast4_512 slabs, 20L CED (188+4=192) & 40L Full-Depth (360+4=364), plus T=4096 & T=2048 handoff.
+        assert((dsv41_mp_shm_emb_offset_bytes() % 64u) == 0u);
+        assert(dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS_T8192) - dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS) ==
+               4096u * 5120u * sizeof(uint16_t));
+        assert(!run_pf(0, 0, 4096, true, 1 | 2 | 4 | DSV41_SP4_FLAG_MEGA_T8192));   // rejected when T8192=0
+        assert(!run_pf(0, 0, 4096, true, 1 | 2 | 4 | DSV41_SP4_FLAG_MEGA_T16384));  // rejected when T16384=0
+
+        setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192", "1", 1);
+        {
+            dsv41_engine_config cfg8k = cfg;
+            cfg8k.role_files["sp4_emb_bcast4_t512"] = "sp4_emb_bcast4_512.axmodel";
+            dsv41_rank_engine eng8k;
+            assert(eng8k.init_runtime_only(cfg8k));
+            assert(eng8k.init_mp_shmem(uid, "", nullptr));
+            assert(eng8k.runtime().shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytesT8192);
+            assert(eng8k.runtime().shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytesT8192);
+            assert(eng8k.runtime().shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytesT8192);
+            assert(eng8k.load_all_kernels());
+            assert(eng8k.mega_prefill_ready(true) && eng8k.mega_prefill_ready(false));
+            assert(eng8k.mega_prefill_4096_ready(true) && eng8k.mega_prefill_4096_ready(false));
+            assert(eng8k.mega_prefill_8192_ready(true) && eng8k.mega_prefill_8192_ready(false));
+            assert(!eng8k.mega_prefill_16384_ready(true) && !eng8k.mega_prefill_16384_ready(false));
+            assert(eng8k.init_persistent_kv_pool(4096, 32, 2));
+            assert(eng8k.eager_prepare_prefill_plans());
+
+            std::atomic<int> l8_all{ 0 }, l8_pub{ 0 }, l8_m8k{ 0 }, l8_m4k{ 0 }, l8_eb{ 0 };
+            eng8k.runtime().set_sim_executor([&](const mc_kernel_handle & kh, uint32_t,
+                                                 const std::vector<mc_io_tensor> &,
+                                                 const std::vector<mc_io_tensor> &) {
+                l8_all.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("publish_kv") != std::string::npos) l8_pub.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("mega_prefill_moe_8192_") != std::string::npos) l8_m8k.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("mega_prefill_moe_4096_") != std::string::npos) l8_m4k.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("sp4_emb_bcast4") != std::string::npos) l8_eb.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            });
+
+            std::vector<uint16_t> emb8k(8192u * 5120u, 0x3C00u);
+            auto run_pf8 = [&](int pos, int nv, bool ced, int flags_extra) {
+                l8_all = 0; l8_pub = 0; l8_m8k = 0; l8_m4k = 0; l8_eb = 0;
+                const int nv_enc = (nv == 8192 || nv == 4096) ? 0 : (nv & 0xFFF);
+                return eng8k.run_mega_prefill_2048_mp_worker(0, pos, emb8k.data(), 262144, ced, nullptr, (nv_enc << 8) | flags_extra);
+            };
+            // 20L CED T=8192: 4 emb_bcast4 + 160 Attn + 20 MoE_8192 + 8 L20 pub_kv = 192 (+ CED dec tail=128).
+            assert(run_pf8(0, 8192, true, 1 | 2 | 4 | (128 << 20) | DSV41_SP4_FLAG_MEGA_T8192));
+            assert(l8_eb == 4 && l8_pub == 8 && l8_m8k == 20 && l8_m4k == 0 && l8_all == 192);
+            // 40L Full-Depth T=8192: 4 emb_bcast4 + 320 Attn + 40 MoE_8192 = 364.
+            assert(run_pf8(0, 8192, false, 1 | 4 | DSV41_SP4_FLAG_MEGA_T8192));
+            assert(l8_eb == 4 && l8_m8k == 40 && l8_m4k == 0 && l8_all == 364);
+            // Same engine seamlessly runs T=4096 (2+160+40=202) and T=2048 tail (1+80+40=121).
+            assert(run_pf8(8192, 4096, false, 4 | DSV41_SP4_FLAG_MEGA_T4096));
+            assert(l8_eb == 2 && l8_m8k == 0 && l8_m4k == 40 && l8_all == 202);
+            assert(run_pf8(12288, 512, false, 2 | 4));
+            assert(l8_eb == 1 && l8_m8k == 0 && l8_m4k == 0 && l8_all == 121);
+            eng8k.release();
+        }
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T8192");
+        // (j) T=16384 opt-in (GGML_AXERA_DSV41_MEGA_PREFILL_T16384=1, T8192 unset): 384 MiB shmem,
+        //     ~164.39 MiB MP SHM staging, 8x emb_bcast4_512 slabs, 20L CED (364 launches, 1 watermark sync)
+        //     & 40L Full-Depth (688 launches, 2 symmetric watermark syncs at 240 & 480), plus 8K/4K/2K handoff.
+        assert(dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS_T16384) -
+               dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS_T8192) == 8192u * 5120u * sizeof(uint16_t));
+        assert(dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS_T16384) > 164u * 1024u * 1024u &&
+               dsv41_mp_shm_total_bytes(DSV41_MP_MAX_EMB_ROWS_T16384) < 165u * 1024u * 1024u);
+
+        setenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384", "1", 1);
+        {
+            dsv41_engine_config cfg16k = cfg;
+            cfg16k.role_files["sp4_emb_bcast4_t512"] = "sp4_emb_bcast4_512.axmodel";
+            dsv41_rank_engine eng16k;
+            assert(eng16k.init_runtime_only(cfg16k));
+            assert(eng16k.init_mp_shmem(uid, "", nullptr));
+            assert(eng16k.runtime().shmem_heap_bytes() == mc_device_runtime::kShmemHeapBytesT16384);
+            assert(eng16k.runtime().shmem_moe_partial_bytes() == mc_device_runtime::kShmemMoePartialBytesT16384);
+            assert(eng16k.runtime().shmem_mega_moe_pkt_bytes() == mc_device_runtime::kShmemMegaMoePktBytesT16384);
+            assert(eng16k.load_all_kernels());
+            assert(eng16k.mega_prefill_ready(true) && eng16k.mega_prefill_ready(false));
+            assert(eng16k.mega_prefill_4096_ready(true) && eng16k.mega_prefill_4096_ready(false));
+            assert(eng16k.mega_prefill_8192_ready(true) && eng16k.mega_prefill_8192_ready(false));
+            assert(eng16k.mega_prefill_16384_ready(true) && eng16k.mega_prefill_16384_ready(false));
+            assert(eng16k.init_persistent_kv_pool(4096, 32, 2));
+            assert(eng16k.eager_prepare_prefill_plans());
+
+            std::atomic<int> l16_all{ 0 }, l16_pub{ 0 }, l16_m16k{ 0 }, l16_m8k{ 0 }, l16_m4k{ 0 }, l16_eb{ 0 };
+            eng16k.runtime().set_sim_executor([&](const mc_kernel_handle & kh, uint32_t,
+                                                  const std::vector<mc_io_tensor> &,
+                                                  const std::vector<mc_io_tensor> &) {
+                l16_all.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("publish_kv") != std::string::npos) l16_pub.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("mega_prefill_moe_16384_") != std::string::npos) l16_m16k.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("mega_prefill_moe_8192_") != std::string::npos) l16_m8k.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("mega_prefill_moe_4096_") != std::string::npos) l16_m4k.fetch_add(1, std::memory_order_relaxed);
+                if (kh.role.find("sp4_emb_bcast4") != std::string::npos) l16_eb.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            });
+
+            std::vector<uint16_t> emb16k(16384u * 5120u, 0x3C00u);
+            auto run_pf16 = [&](int pos, int nv, bool ced, int flags_extra) {
+                l16_all = 0; l16_pub = 0; l16_m16k = 0; l16_m8k = 0; l16_m4k = 0; l16_eb = 0;
+                const int nv_enc = (nv == 16384 || nv == 8192 || nv == 4096) ? 0 : (nv & 0xFFF);
+                return eng16k.run_mega_prefill_2048_mp_worker(0, pos, emb16k.data(), 262144, ced, nullptr, (nv_enc << 8) | flags_extra);
+            };
+            // 20L CED T=16384: 8 emb_bcast4 + 320 Attn + 20 MoE_16384 + 16 L20 pub_kv = 364 (+ CED dec tail=128), 1 watermark sync at 240.
+            const uint64_t wm0 = eng16k.runtime().stats(0).watermark_syncs;
+            assert(run_pf16(0, 16384, true, 1 | 2 | 4 | (128 << 20) | DSV41_SP4_FLAG_MEGA_T16384));
+            const uint64_t wm1 = eng16k.runtime().stats(0).watermark_syncs;
+            assert(l16_eb == 8 && l16_pub == 16 && l16_m16k == 20 && l16_m8k == 0 && l16_m4k == 0 && l16_all == 364);
+            assert(wm1 - wm0 == 1u);
+            // 40L Full-Depth T=16384: 8 emb_bcast4 + 640 Attn + 40 MoE_16384 = 688, 2 symmetric watermark syncs at 240 & 480.
+            assert(run_pf16(0, 16384, false, 1 | 4 | DSV41_SP4_FLAG_MEGA_T16384));
+            const uint64_t wm2 = eng16k.runtime().stats(0).watermark_syncs;
+            assert(l16_eb == 8 && l16_m16k == 40 && l16_m8k == 0 && l16_m4k == 0 && l16_all == 688);
+            assert(wm2 - wm1 == 2u);
+            // Same engine seamlessly hands off to T=8192 (4+320+40=364), T=4096 (2+160+40=202), and T=2048 tail (1+80+40=121).
+            assert(run_pf16(16384, 8192, false, 4 | DSV41_SP4_FLAG_MEGA_T8192));
+            assert(l16_eb == 4 && l16_m16k == 0 && l16_m8k == 40 && l16_m4k == 0 && l16_all == 364);
+            assert(run_pf16(24576, 4096, false, 4 | DSV41_SP4_FLAG_MEGA_T4096));
+            assert(l16_eb == 2 && l16_m16k == 0 && l16_m8k == 0 && l16_m4k == 40 && l16_all == 202);
+            assert(run_pf16(28672, 512, false, 2 | 4));
+            assert(l16_eb == 1 && l16_m16k == 0 && l16_m8k == 0 && l16_m4k == 0 && l16_all == 121);
+            eng16k.release();
+            assert(!eng16k.runtime().shmem_active());
+        }
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL_T16384");
+        unsetenv("GGML_AXERA_DSV41_MEGA_PREFILL");
+        std::printf("[PASS] test_mega_prefill_full40_pos_gt0_and_seq_rm\n");
+    }
+
+    // Multibatch Mega-Verify B=2 carry handoff + reset_slot_carry isolation + N=5..8 want_dspark contract.
+    {
+        setenv("GGML_AXERA_DSV41_MB_MEGA", "1", 1);
+        dsv41_engine_config cfg;
+        cfg.world        = 1;
+        cfg.global_world = 4;
+        cfg.global_rank  = 0;
+        cfg.prefer_axcl  = false;
+        cfg.mega_dir     = "/nonexistent_host_sim_mega";
+        cfg.mega_rank_roles.resize(1);
+        cfg.mega_rank_neulink_meta.resize(1);
+        const char * kMbRoles[] = {
+            "mega_verify_swa_l0_b2", "mega_verify_swa_b2", "mega_verify_full_b2",
+            "mega_verify_reuse_r2_b2", "mega_verify_publish_b2",
+            "mega_verify_reindex_b2", "mega_verify_reuse_r1_b2",
+        };
+        for (const char * rn : kMbRoles) {
+            cfg.mega_rank_roles[0][rn] = std::string(rn) + "_r0.axmodel";
+        }
+        dsv41_rank_engine eng;
+        assert(eng.init_runtime_only(cfg));
+        uint8_t uid[128] = {};
+        assert(eng.init_mp_shmem(uid, "", nullptr));
+        assert(eng.load_all_kernels());
+        assert(eng.mb_mega_verify_ready(2));
+        assert(eng.init_persistent_kv_pool(4096, 32, 4));
+
+        std::atomic<int> launches{ 0 };
+        eng.runtime().set_sim_executor([&](const mc_kernel_handle &, uint32_t,
+                                           const std::vector<mc_io_tensor> &,
+                                           const std::vector<mc_io_tensor> &) {
+            launches.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        });
+
+        std::vector<uint16_t> emb(8u * 5120u, 0x3C00u);
+        std::vector<dsv41_batched_seq_item> items = {
+            { /*slot_id=*/0, /*start_pos=*/20, /*active_rows=*/4, /*dst_row_off=*/0 },
+            { /*slot_id=*/2, /*start_pos=*/21, /*active_rows=*/4, /*dst_row_off=*/4 },
+        };
+        int lm_rows = 0, mp_rows = 0;
+        assert(eng.run_mb_mega_verify_mp_worker(DSV41_SHARED_BANK, 2, 4, emb.data(), items, 4096,
+                                                /*run_tails=*/false, /*run_dspark_tail=*/false,
+                                                nullptr, lm_rows, mp_rows));
+        assert(launches.load() == 40);
+        assert(eng.slot_carry_valid(0));
+        assert(eng.slot_carry_valid(2));
+        assert(!eng.slot_carry_valid(1));
+
+        // Resetting slot 0 carry must NOT touch slot 2 carry or window KV state.
+        eng.reset_slot_carry(0);
+        assert(!eng.slot_carry_valid(0));
+        assert(eng.slot_carry_valid(2));
+        assert(eng.dspark_window_valid_count(0) == 0);
+        assert(eng.dspark_window_valid_count(2) == 0);
+
+        // N=5..8 multi-seq prefill with MB_MEGA=1 must stay > 0 so want_dspark populates MTP KV.
+        for (int n = 5; n <= 8; ++n) {
+            assert(dsv41_adaptive_draft_k(n, 5, /*mb_mega_enabled=*/true) == 3);
+        }
+        unsetenv("GGML_AXERA_DSV41_MB_MEGA");
+        std::printf("[PASS] test_dspark_reset_and_mb_mega_carry_handoff\n");
+    }
+
+    // V4 & V8 x B={2,4,8,16} lazy loading, B=16 V8 T=128 2-stage chunked tails, V8 pair_indices, and 12-SB carry scratch.
+    {
+        auto make_v4_v8_cfg = [](int max_slots) {
+            dsv41_engine_config cfg;
+            cfg.world        = 1;
+            cfg.global_world = 4;
+            cfg.global_rank  = 0;
+            cfg.max_slots    = max_slots;
+            cfg.prefer_axcl  = false;
+            cfg.dir          = "/nonexistent_host_sim_base";
+            cfg.mega_dir     = "/nonexistent_host_sim_mega";
+            cfg.rank_role_files.resize(1);
+            cfg.rank_role_files[0]["sb_swa2_t64"]          = "sb_swa2_t64_r0.axmodel";
+            cfg.rank_role_files[0]["lm_head_fused_t64"]    = "lm_head_fused_t64_r0.axmodel";
+            cfg.rank_role_files[0]["dspark_main_proj_t64"] = "dspark_main_proj_t64_r0.axmodel";
+            cfg.mega_rank_roles.resize(1);
+            cfg.mega_rank_neulink_meta.resize(1);
+            const char * kArchs[] = { "swa_l0", "swa", "full", "reuse_r2", "publish", "reindex", "reuse_r1" };
+            for (int rr : { 4, 8 }) {
+                for (int B : { 2, 4, 8, 16 }) {
+                    const std::string sfx = "_b" + std::to_string(B) + (rr == 8 ? "_v8" : "");
+                    for (const char * a : kArchs) {
+                        const std::string rn = std::string("mega_verify_") + a + sfx;
+                        cfg.mega_rank_roles[0][rn] = rn + "_r0.axmodel";
+                        dsv41_neulink_patch_meta nm;
+                        nm.neulink_fused = true;
+                        nm.slot_cap      = (std::string(a) == "publish" || std::string(a) == "reuse_r1") ? 131072 : 65536;
+                        cfg.mega_rank_neulink_meta[0][rn] = nm;
+                    }
+                }
+            }
+            return cfg;
+        };
+
+        setenv("GGML_AXERA_DSV41_MB_MEGA", "1", 1);
+
+        // (a) max_slots=8, REQ_ROWS unset -> loads V4 & V8 for B=2/4/8, skips B=16.
+        unsetenv("GGML_AXERA_DSV41_MB_REQ_ROWS");
+        {
+            dsv41_rank_engine eng;
+            uint8_t uid[128] = {};
+            assert(eng.init_runtime_only(make_v4_v8_cfg(8)));
+            assert(eng.init_mp_shmem(uid, "", nullptr));
+            assert(eng.load_all_kernels());
+            for (int B : { 2, 4, 8 }) {
+                assert(eng.mb_mega_verify_ready(B, 4));
+                assert(eng.mb_mega_verify_ready(B, 8));
+            }
+            assert(!eng.mb_mega_verify_ready(16, 4));
+            assert(!eng.mb_mega_verify_ready(16, 8));
+            assert(eng.mb_mega_max_seqs(0) == 8);
+        }
+
+        // (b) max_slots=16, REQ_ROWS=4 -> loads ONLY V4 (B=2/4/8/16), skips ALL V8.
+        setenv("GGML_AXERA_DSV41_MB_REQ_ROWS", "4", 1);
+        {
+            dsv41_rank_engine eng;
+            uint8_t uid[128] = {};
+            assert(eng.init_runtime_only(make_v4_v8_cfg(16)));
+            assert(eng.init_mp_shmem(uid, "", nullptr));
+            assert(eng.load_all_kernels());
+            for (int B : { 2, 4, 8, 16 }) {
+                assert(eng.mb_mega_verify_ready(B, 4));
+                assert(!eng.mb_mega_verify_ready(B, 8));
+            }
+            assert(eng.mb_mega_active_req_rows() == 4);
+            assert(eng.mb_mega_max_seqs(4) == 16);
+        }
+
+        // (c) max_slots=16, REQ_ROWS=8 -> loads ONLY V8 (B=2/4/8/16), runs B=16 V8 (T=128) 2-stage chunked tails!
+        setenv("GGML_AXERA_DSV41_MB_REQ_ROWS", "8", 1);
+        {
+            dsv41_rank_engine eng;
+            uint8_t uid[128] = {};
+            assert(eng.init_runtime_only(make_v4_v8_cfg(16)));
+            assert(eng.init_mp_shmem(uid, "", nullptr));
+            assert(eng.load_all_kernels());
+            for (int B : { 2, 4, 8, 16 }) {
+                assert(!eng.mb_mega_verify_ready(B, 4));
+                assert(eng.mb_mega_verify_ready(B, 8));
+            }
+            assert(eng.mb_mega_active_req_rows() == 8);
+            assert(eng.mb_mega_max_seqs(8) == 16);
+            assert(eng.init_persistent_kv_pool(65536, 64, 16));
+            // Verify 12-SB carry_pool scratch (8 slots = 32 KB) allocated alongside 16-slot canonical carry_pool (64 KB).
+            assert(eng.kv_pool_all(0).layers[2].carry_pool.bytes == 16u * DSV41_CARRY_ROW_BYTES);
+            assert(eng.kv_pool_all(0).layers[2].sb_carry_scratch.ptr != nullptr);
+            assert(eng.kv_pool_all(0).layers[2].sb_carry_scratch.bytes == 8u * DSV41_CARRY_ROW_BYTES);
+
+            std::atomic<int> mega_launches{ 0 };
+            std::atomic<int> lm_launches{ 0 };
+            std::atomic<int> mp_launches{ 0 };
+            eng.runtime().set_sim_executor([&](const mc_kernel_handle & kh, uint32_t,
+                                               const std::vector<mc_io_tensor> &,
+                                               const std::vector<mc_io_tensor> &) {
+                if (kh.role.rfind("mega_verify_", 0) == 0) mega_launches.fetch_add(1, std::memory_order_relaxed);
+                else if (kh.role.rfind("lm_head_", 0) == 0) lm_launches.fetch_add(1, std::memory_order_relaxed);
+                else if (kh.role.rfind("dspark_main_proj_", 0) == 0) mp_launches.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            });
+
+            // 20 MiB SHM scratch (same size as dsv41_mp_shm::emb_bf16 = 2048 * 5120 u16).
+            std::vector<uint16_t> shm_emb((size_t) 2048u * 5120u, 0x3C00u);
+            std::vector<dsv41_batched_seq_item> items;
+            std::vector<dsv41_mp_seed_stage_desc> stages;
+            for (int b = 0; b < 16; ++b) {
+                items.push_back({ /*slot_id=*/b, /*start_pos=*/20 + b, /*active_rows=*/8, /*dst_row_off=*/b * 8 });
+                stages.push_back({ /*slot_id=*/b, /*src_row_off=*/b * 8, /*n_rows=*/8 });
+            }
+            std::vector<vocab_shard_top1> top1(128);
+            uint8_t topk_ok = 99u;
+            dsv41_rank_engine::mb_tail_io tio{};
+            tio.want_top1     = true;
+            tio.want_topk     = false;
+            tio.want_stage    = true;
+            tio.n_seed_stages = (int) stages.size();
+            tio.seed_stages   = stages.data();
+            tio.out_top1      = top1.data();
+            tio.out_topk_ok   = &topk_ok;
+
+            int lm_rows = 0, mp_rows = 0;
+            assert(eng.run_mb_mega_verify_mp_worker(DSV41_SHARED_BANK, 16, 8, shm_emb.data(), items, 65536,
+                                                    /*run_tails=*/true, /*run_dspark_tail=*/true,
+                                                    nullptr, lm_rows, mp_rows, &tio));
+            assert(mega_launches.load() == 40);
+            assert(lm_launches.load() == 2);   // 2 x T=64 chunks for T=128
+            assert(mp_launches.load() == 2);   // 2 x T=64 chunks for T=128
+            assert(lm_rows == 64 && mp_rows == 64);
+            assert(topk_ok == 0u);
+            for (int b = 0; b < 16; ++b) {
+                assert(eng.slot_carry_valid(b));
+            }
+        }
+
+        // (d) 12-SB carry_pool scratch remap end-to-end in HOST_SIM with slots 11 & 14 (>= 8).
+        unsetenv("GGML_AXERA_DSV41_MB_REQ_ROWS");
+        {
+            dsv41_engine_config cfg;
+            cfg.world        = 1;
+            cfg.global_world = 4;
+            cfg.global_rank  = 0;
+            cfg.max_slots    = 16;
+            cfg.prefer_axcl  = false;
+            cfg.dir          = "/nonexistent_host_sim_sb";
+            cfg.rank_role_files.resize(1);
+            for (const char * rn : { "sb_swa2_t8", "sb_full_r2_t8", "sb_carry_full_r2_t8",
+                                     "sb_reuse3_r2_t8", "sb_pub_r3_t8", "sb_reidx_r3_t8",
+                                     "sb_reidx_r3_tap_t8", "lm_head_fused_t8",
+                                     "attn_batched_swa_t8", "attn_batched_full_t8", "attn_batched_carry_full_t8",
+                                     "attn_batched_reuse_r2_t8", "attn_batched_publish_t8",
+                                     "attn_batched_reindex_t8", "attn_batched_reuse_r1_t8", "moe_t8" }) {
+                cfg.rank_role_files[0][rn] = std::string(rn) + "_r0.axmodel";
+            }
+            dsv41_rank_engine eng;
+            uint8_t uid[128] = {};
+            assert(eng.init_runtime_only(cfg));
+            assert(eng.init_mp_shmem(uid, "", nullptr));
+            assert(eng.load_all_kernels());
+            assert(eng.compiled_sb_carry_slots(0) == 8);
+            assert(eng.init_persistent_kv_pool(4096, 8, 16));
+            assert(eng.kv_pool_all(0).layers[2].carry_pool.bytes >= 16u * DSV41_CARRY_ROW_BYTES);
+            assert(eng.kv_pool_all(0).layers[2].sb_carry_scratch.ptr != nullptr);
+            assert(eng.kv_pool_all(0).layers[2].sb_carry_scratch.bytes == 8u * DSV41_CARRY_ROW_BYTES);
+            assert(eng.build_batched_exec_plan(/*bucket_idx=*/0, /*enable_dspark=*/false, /*use_carry_pool=*/true));
+
+            // Write distinct sentinel into canonical carry_pool[11] & [14] to verify D2D copy into scratch[0] & [1].
+            uint8_t * cp2 = static_cast<uint8_t *>(eng.kv_pool_all(0).layers[2].carry_pool.ptr);
+            std::memset(cp2 + 11u * DSV41_CARRY_ROW_BYTES, 0xAB, DSV41_CARRY_ROW_BYTES);
+            std::memset(cp2 + 14u * DSV41_CARRY_ROW_BYTES, 0xCD, DSV41_CARRY_ROW_BYTES);
+
+            comm_group          comm(comm_options{ 1, comm_mode::NONE, 0 });
+            multichip_scheduler sched(sched_config{ 1, false, 0, false });
+            std::vector<dsv41_batched_seq_item> items = {
+                { /*slot_id=*/11, /*start_pos=*/21, /*active_rows=*/4, /*dst_row_off=*/0 },
+                { /*slot_id=*/14, /*start_pos=*/23, /*active_rows=*/4, /*dst_row_off=*/4 },
+            };
+            assert(eng.prepare_batched_step_state(items, 8, 4096, &sched, /*use_carry_pool=*/true));
+            assert(eng.run_batched_40l_all_ranks(items, /*bucket_idx=*/0, comm, sched,
+                                                 /*in_graph_comm=*/false, /*run_tails=*/false, /*use_carry_pool=*/true));
+            const uint8_t * sc2 = static_cast<const uint8_t *>(eng.kv_pool_all(0).layers[2].sb_carry_scratch.ptr);
+            assert(sc2[0] == 0xAB && sc2[DSV41_CARRY_ROW_BYTES - 1] == 0xAB);
+            assert(sc2[DSV41_CARRY_ROW_BYTES] == 0xCD && sc2[2u * DSV41_CARRY_ROW_BYTES - 1] == 0xCD);
+            assert(eng.slot_carry_valid(11) && eng.slot_carry_valid(14));
+        }
+
+        unsetenv("GGML_AXERA_DSV41_MB_MEGA");
+        std::printf("[PASS] test_v4_v8_b16_lazy_load_t128_chunked_tails_and_sb_carry_scratch\n");
+    }
     return 0;
 }

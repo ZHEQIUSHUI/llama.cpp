@@ -327,6 +327,15 @@ void dsv41_rank_engine::reset_dspark_window_kv(int slot_id, int pos_from) {
     }
 }
 
+int dsv41_rank_engine::dspark_window_valid_count(int slot_id) const {
+    const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    int cnt = 0;
+    for (uint8_t v : mtp_win_val_host_[(size_t) sl][0]) {
+        if (v != 0u) ++cnt;
+    }
+    return cnt;
+}
+
 vocab_shard_top1 dsv41_markov_shard_argmax_topk(const uint16_t * base_bf16,
                                                 const float *    head_f32,
                                                 const float *    prev_emb_f32,
@@ -442,7 +451,10 @@ static int run_mtp_beam_top256_solo(const uint16_t *              vals_bf16,
         dsv41_beam_step_reduce(state, di, DSV41_MTP_BEAM_WIDTH, world, vocab_size, shm_beam[slot_i]);
     }
 
-    const int final_k = dsv41_select_optimal_draft_k(state.beams[0].probs, n_steps, allow_t6);
+    const int fixed_k = dsv41_fixed_draft_k_env();
+    const int final_k = (fixed_k > 0)
+        ? std::min(fixed_k, n_steps)
+        : dsv41_select_optimal_draft_k(state.beams[0].probs, n_steps, allow_t6);
     if (out_early_stopped && final_k < n_steps) *out_early_stopped = true;
     if (rank == 0 && out_drafts) {
         for (int i = 0; i < final_k; ++i) out_drafts[i] = state.beams[0].toks[(size_t) i];
@@ -884,8 +896,9 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
     if (shard_rank(0) == 0 && n_out > 0) {
         std::memcpy(out_drafts, drafts_buf[0], (size_t) n_out * sizeof(int32_t));
     }
-    // Skip Pass 2 whenever Pass 1 triggered low-confidence early-exit (including di==3 or di==4).
-    if (n_max > DSV41_DSPARK_BLOCK_SIZE && n_out == pass1_lim && !early_p1) {
+    // Skip Pass 2 whenever Pass 1 triggered low-confidence early-exit (unless GGML_AXERA_DSV41_FIXED_DRAFT_K > 5).
+    const bool force_p2 = (dsv41_fixed_draft_k_env() > DSV41_DSPARK_BLOCK_SIZE);
+    if (n_max > DSV41_DSPARK_BLOCK_SIZE && n_out == pass1_lim && (!early_p1 || force_p2)) {
         // 2-pass 3L MTP (K=7 -> T=8): entered only when Pass 1 stayed high-confidence across all 5 steps.
         if (shard_rank(0) == 0) shm_best_row[0].id = drafts_buf[0][pass1_lim - 1];
         if (barrier) barrier();
@@ -907,6 +920,61 @@ int dsv41_rank_engine::propose_dspark_draft_mp_worker(int                       
         }
     }
     return n_out;
+}
+
+bool dsv41_rank_engine::propose_dspark_draft_batch_2pass_mp_worker(int                             n_batch,
+                                                                   const int *                     slot_ids,
+                                                                   const dsv41_safetensors_index & idx,
+                                                                   const int32_t *                 anchor_tokens,
+                                                                   const int32_t *                 anchor_pos,
+                                                                   const int *                     n_max_per_seq,
+                                                                   comm_group &                    comm,
+                                                                   multichip_scheduler &           sched,
+                                                                   float                           shm_lb[DSV41_MAX_SLOTS][4],
+                                                                   vocab_shard_top1                shm_best[DSV41_MAX_SLOTS][4],
+                                                                   const std::function<void()> &   barrier,
+                                                                   int32_t                         out_drafts[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS],
+                                                                   int32_t *                       out_n_drafts) {
+    if (n_batch <= 0 || n_batch > DSV41_MAX_SLOTS || !slot_ids || !anchor_tokens || !anchor_pos || !n_max_per_seq) {
+        return false;
+    }
+    // Pass 1: draft up to 5 tokens/seq on existing mtp_3l_super_t20/t40 kernels.
+    std::array<int, DSV41_MAX_SLOTS> p1_lim{};
+    const bool need_p2 = dsv41_mtp_2pass_plan_p1(n_batch, n_max_per_seq, p1_lim.data());
+    if (!propose_dspark_draft_batch_mp_worker(n_batch, slot_ids, idx, anchor_tokens, anchor_pos, p1_lim.data(),
+                                              comm, sched, shm_lb, shm_best, barrier, out_drafts, out_n_drafts)) {
+        return false;
+    }
+    if (!need_p2) return true;
+
+    // Broadcast rank-0 Pass-1 last draft token via shm_best[bi][0].id so all 4 workers share identical Pass-2 anchors.
+    const int gr = shard_rank(0);
+    if (gr == 0) {
+        for (int bi = 0; bi < n_batch; ++bi) {
+            const int n1 = (out_n_drafts && out_n_drafts[bi] > 0) ? out_n_drafts[bi] : 0;
+            shm_best[bi][0].id = (n1 == p1_lim[(size_t) bi]) ? out_drafts[bi][n1 - 1] : -1;
+        }
+    }
+    if (barrier) barrier();
+
+    std::array<int32_t, DSV41_MAX_SLOTS> p1_last{};
+    for (int bi = 0; bi < n_batch; ++bi) p1_last[(size_t) bi] = shm_best[bi][0].id;
+    const dsv41_mtp_2pass_batch_plan pl =
+        dsv41_mtp_2pass_plan_p2(n_batch, slot_ids, anchor_pos, n_max_per_seq, p1_lim.data(), p1_last.data());
+    if (barrier) barrier();
+    if (pl.p2_cnt == 0) return true;
+
+    int32_t p2_drafts[DSV41_MAX_SLOTS][DSV41_DSPARK_MTP_ROWS]{};
+    int32_t p2_got[DSV41_MAX_SLOTS]{};
+    if (!propose_dspark_draft_batch_mp_worker(pl.p2_cnt, pl.p2_slots.data(), idx, pl.p2_anch.data(), pl.p2_pos.data(),
+                                              pl.p2_lim.data(), comm, sched, /*shm_lb=*/nullptr, shm_best, barrier,
+                                              p2_drafts, p2_got)) {
+        return true;  // Keep valid Pass-1 drafts if Pass 2 unavailable.
+    }
+    if (gr == 0 && out_n_drafts) {
+        dsv41_mtp_2pass_merge<DSV41_DSPARK_MTP_ROWS>(pl, p2_drafts, p2_got, out_drafts, out_n_drafts);
+    }
+    return true;
 }
 
 bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                             n_batch,
@@ -1054,11 +1122,20 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
     const float * head_w    = mtp_aux_.markov_head_shard_f32[0].data();
     const int     topk_rank = std::max(32, (1024 + sh_w - 1) / std::max(1, sh_w));
 
+    static const bool spec_trace = []() {
+        const char * v = std::getenv("GGML_AXERA_DSV41_SPEC_TRACE");
+        return v && v[0] && std::atoi(v) != 0;
+    }();
     if (n_batch == 1 && mb.uses_top256 && shm_beam != nullptr && barrier) {
         out_n_drafts[0] = run_mtp_beam_top256_solo(
             mtp_top256_val_host_.data(), mtp_top256_idx_host_.data(), block_sizes[0], anchor_tokens[0],
             gr, sh_w, mtp_aux_.vocab_size, v_sh, mrank, emb_tb, head_w,
             allow_t6, shm_beam, barrier, out_drafts[0], out_early_stopped);
+        if (spec_trace && gr == 0) {
+            std::fprintf(stderr, "[dsv41-spec] mtp_solo sl=%d use_t7=%d pos=%d anch=%d bsz=%d got=%d win_val=%d\n",
+                         slots[0], use_t7 ? 1 : 0, anchor_pos[0], anchor_tokens[0], block_sizes[0],
+                         out_n_drafts[0], dspark_window_valid_count(slots[0]));
+        }
         return true;
     }
     const float conf_exit = (n_batch == 1 && mb.uses_top256 && shm_lb != nullptr)
@@ -1123,7 +1200,14 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
         }
         if (di + 1 < max_bsz) barrier();
     }
-    for (int bi = 0; bi < n_batch; ++bi) out_n_drafts[bi] = emitted[(size_t) bi];
+    for (int bi = 0; bi < n_batch; ++bi) {
+        out_n_drafts[bi] = emitted[(size_t) bi];
+        if (spec_trace && gr == 0) {
+            std::fprintf(stderr, "[dsv41-spec] mtp_bat  sl=%d n_batch=%d bi=%d pos=%d anch=%d bsz=%d got=%d win_val=%d\n",
+                         slots[(size_t) bi], n_batch, bi, anchor_pos[bi], anchor_tokens[bi],
+                         block_sizes[(size_t) bi], out_n_drafts[bi], dspark_window_valid_count(slots[(size_t) bi]));
+        }
+    }
     return true;
 }
 

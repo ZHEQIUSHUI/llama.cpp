@@ -1,4 +1,6 @@
 #include "dsv41_internal.h"
+#include "dsv41_mega_verify.h"
+#include "dsv41_mega_prefill.h"
 
 namespace axera {
 
@@ -17,12 +19,22 @@ dsv41_engine_config dsv41_engine_config_from_aot_manifest(const dsv41_aot_manife
     cfg.role_neulink_meta = aot.shared_neulink_meta;
     cfg.rank_role_files.resize((size_t) cfg.world);
     cfg.rank_role_neulink_meta.resize((size_t) cfg.world);
+    cfg.mega_dir            = aot.mega_dir;
+    cfg.mega_rep_weights_2d = aot.mega_rep_weights_2d;
+    cfg.mega_rank_roles.resize((size_t) cfg.world);
+    cfg.mega_rank_neulink_meta.resize((size_t) cfg.world);
     for (int r = 0; r < cfg.world; ++r) {
         if (r < (int) aot.rank_roles.size()) {
             cfg.rank_role_files[(size_t) r] = aot.rank_roles[(size_t) r];
         }
         if (r < (int) aot.rank_neulink_meta.size()) {
             cfg.rank_role_neulink_meta[(size_t) r] = aot.rank_neulink_meta[(size_t) r];
+        }
+        if (r < (int) aot.mega_rank_roles.size()) {
+            cfg.mega_rank_roles[(size_t) r] = aot.mega_rank_roles[(size_t) r];
+        }
+        if (r < (int) aot.mega_rank_neulink_meta.size()) {
+            cfg.mega_rank_neulink_meta[(size_t) r] = aot.mega_rank_neulink_meta[(size_t) r];
         }
     }
     return cfg;
@@ -138,8 +150,12 @@ bool dsv41_rank_engine::load_all_kernels() {
                 }
                 std::ostringstream toss;
                 toss << tf.rdbuf();
-                const int exp_sites = (role.rfind("sp4_c2c_", 0) == 0) ? 0 : 36;
-                const int exp_both  = (role == "moe_sp4_t2048" || role == "moe_sp4_t1024") ? 0 : 56;
+                const int exp_sites = (nl_meta->patch_sites >= 0)
+                    ? nl_meta->patch_sites
+                    : ((role.rfind("sp4_c2c_", 0) == 0) ? 0 : 36);
+                const int exp_both  = (nl_meta->patch_sites >= 0)
+                    ? nl_meta->patch_sites
+                    : ((role == "moe_sp4_t2048" || role == "moe_sp4_t1024") ? 0 : 56);
                 const bool patch_ok = is_both_slot
                     ? patch_neulink_axmodel_blob(blob, toss.str(), shard_rank(r),
                                                  rt_.shmem_patch_addrs(false), exp_both, &rt_.shmem_patch_addrs(true))
@@ -186,6 +202,8 @@ bool dsv41_rank_engine::load_all_kernels() {
         }
     }
 
+    if (!load_mega_verify_kernels()) return false;
+    if (!load_mega_prefill_kernels()) return false;
     rebuild_dispatch_table();
     ready_ = true;
     return true;
@@ -230,6 +248,29 @@ bool dsv41_rank_engine::neulink_fused_active() const {
 int dsv41_rank_engine::kv_pool_slots() const {
     if (mp_active()) return mp_->caps().kv_pool_slots;
     return max_kv_slots_;
+}
+
+int dsv41_rank_engine::compiled_sb_carry_slots(int rank) const {
+    if (mp_active()) {
+        return mp_->caps().sb_carry_slots > 0 ? mp_->caps().sb_carry_slots : 8;
+    }
+    if (resolved_.empty()) return 8;
+    const int    r   = std::clamp(rank, 0, (int) resolved_.size() - 1);
+    const auto & tab = resolved_[(size_t) r];
+    auto check_kh = [](const mc_kernel_handle * kh) -> int {
+        if (!kh) return 0;
+        for (size_t i = 0; i < kh->input_names.size() && i < kh->input_bytes.size(); ++i) {
+            if (kh->input_names[i] == "carry_pool" && kh->input_bytes[i] >= DSV41_CARRY_ROW_BYTES) {
+                return (int) (kh->input_bytes[i] / DSV41_CARRY_ROW_BYTES);
+            }
+        }
+        return 0;
+    };
+    for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
+        if (const int n = check_kh(tab.sb_bucket[(size_t) bi][2]); n > 0) return n;
+        if (const int n = check_kh(tab.attn_batched_carry_full[(size_t) bi]); n > 0) return n;
+    }
+    return 8;
 }
 
 void dsv41_rank_engine::rebuild_dispatch_table() {
@@ -325,9 +366,12 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
             else        attn_need_rep_ = true;
             if (DSV41_BUCKET_ROWS[bi] >= 128 && !is_tp4) prefill_any_rep = true;
         }
-        if (resolved_[0].sp4_attn_rep[0] != nullptr) {
+        if (resolved_[0].sp4_attn_rep[0] != nullptr || mega_prefill_ready(/*ced_only=*/true)) {
             attn_need_rep_  = true;
             prefill_any_rep = true;
+        }
+        if (mb_mega_verify_any_ready()) {
+            attn_need_tp4_ = true;
         }
         macro_attn_tp4_ = bucket_attn_tp4_[5];
     }
@@ -351,6 +395,8 @@ void dsv41_rank_engine::release() {
         return;
     }
     if (!ready_ && !rt_.initialized()) return;
+    release_mega_verify();
+    release_mega_prefill();
     for (int r = 0; r < (int) kernels_.size(); ++r) {
         for (auto & [role, h] : kernels_[r]) rt_.unload_kernel(h);
     }
@@ -429,7 +475,6 @@ void dsv41_rank_engine::release() {
         rt_.free(mb.mhc_pre_b);  rt_.free(mb.mhc_pre_a);
         rt_.free(mb.tmp_q); rt_.free(mb.tmp_x);
         rt_.free(mb.ar_recv); rt_.free(mb.moe_partial); rt_.free(mb.attn_full);
-        if (mb.ar_pinned) { rt_.free_pinned_host(mb.ar_pinned); mb.ar_pinned = nullptr; mb.ar_pinned_bytes = 0; }
         rt_.free(mb.residual_alt); rt_.free(mb.residual);
         mb.allocated = false;
     }
@@ -457,8 +502,7 @@ void dsv41_rank_engine::release() {
             rt_.free(b.meta_slab);
             for (int fi = 2; fi >= 0; --fi) rt_.free(b.verify_carry[(size_t) fi]);
             rt_.free(b.lm_topk_idx); rt_.free(b.lm_topk_val);
-            rt_.free(b.lm_topk_idx); rt_.free(b.lm_topk_val);
-        rt_.free(b.lm_argmax); rt_.free(b.lm_max_val);
+            rt_.free(b.lm_argmax); rt_.free(b.lm_max_val);
             rt_.free(b.dspark_mtp_kv); rt_.free(b.dspark_seed); rt_.free(b.dspark_taps);
             rt_.free(b.valid_mask); rt_.free(b.blocks); rt_.free(b.selected);
             for (int ri = 2; ri >= 0; --ri) {
@@ -508,6 +552,7 @@ void dsv41_rank_engine::release() {
                 rt_.free(e.index);
                 rt_.free(e.main_scale);
                 rt_.free(e.main);
+                rt_.free(e.sb_carry_scratch);
                 rt_.free(e.carry_pool);
             } else {
                 e.index_scale_start = {};
@@ -518,6 +563,7 @@ void dsv41_rank_engine::release() {
                 e.index             = {};
                 e.main_scale        = {};
                 e.main              = {};
+                e.sb_carry_scratch  = {};
                 e.carry_pool        = {};
             }
             rt_.free(e.carry);
@@ -635,6 +681,7 @@ void dsv41_rank_engine::ensure_buffers_for_bank(int bank, int rows) {
         rt_.free(b.init_comb); rt_.free(b.init_post); rt_.free(b.init_pre); rt_.free(b.init_branch);
         rt_.free(b.meta_slab);
         for (int fi = 2; fi >= 0; --fi) rt_.free(b.verify_carry[(size_t) fi]);
+        rt_.free(b.lm_topk_idx); rt_.free(b.lm_topk_val);
         rt_.free(b.lm_argmax); rt_.free(b.lm_max_val);
         rt_.free(b.dspark_mtp_kv); rt_.free(b.dspark_seed); rt_.free(b.dspark_taps);
         rt_.free(b.valid_mask); rt_.free(b.blocks); rt_.free(b.selected);
@@ -1196,30 +1243,32 @@ bool dsv41_rank_engine::alloc_layer_main_pool(int rank, int layer, int eff_cap_c
     }
     if (rt_.kind() == mc_backend_kind::HOST_SIM) {
         std::memset(e.main.ptr, 0, main_rows * 256u);
-        std::memset(e.main_scale.ptr, 127, main_rows * 32u);
+        // FP8_E4M3: 0x00 = 0.0f; 0x7F (127) is NaN -> +inf in AX8860 NVFP4 dequantize.
+        std::memset(e.main_scale.ptr, 0, main_rows * 32u);
         std::memset(e.index.ptr, 0, main_rows * 64u);
-        std::memset(e.index_scale.ptr, 127, main_rows * 4u);
+        std::memset(e.index_scale.ptr, 127, main_rows * 4u);  // E8M0: 127 = 1.0f
     } else if (use_trash) {
         const size_t               trash = main_rows - 1u;
         const std::vector<uint8_t> z256(256u, 0u);
-        const std::vector<uint8_t> s32(32u, 127u);
+        const std::vector<uint8_t> s_e8m0(4u, 127u);  // E8M0 1.0f for MXFP4 index_scale only
         rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main.ptr) + trash * 256u, z256.data(), 256u);
-        rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main_scale.ptr) + trash * 32u, s32.data(), 32u);
+        rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main_scale.ptr) + trash * 32u, z256.data(), 32u);
         rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index.ptr) + trash * 64u, z256.data(), 64u);
-        rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index_scale.ptr) + trash * 4u, s32.data(), 4u);
+        rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index_scale.ptr) + trash * 4u, s_e8m0.data(), 4u);
         if (spec.mode == dsv41_layer_mode::FULL && spec.ratio == 2) {
             for (int sl = 0; sl < pool_slots; ++sl) {
                 const size_t r0 = (size_t) sl * cap;
                 rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main.ptr) + r0 * 256u, z256.data(), 256u);
-                rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main_scale.ptr) + r0 * 32u, s32.data(), 32u);
+                rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.main_scale.ptr) + r0 * 32u, z256.data(), 32u);
                 rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index.ptr) + r0 * 64u, z256.data(), 64u);
-                rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index_scale.ptr) + r0 * 4u, s32.data(), 4u);
+                rt_.memcpy_h2d(rank, static_cast<uint8_t *>(e.index_scale.ptr) + r0 * 4u, s_e8m0.data(), 4u);
             }
         }
     }
     if (spec.mode == dsv41_layer_mode::FULL && use_trash) {
-        // Keep >= 8-slot carry_pool floor (32 KB) so dynamic pool_slots < 8 fits compiled carry_pool input.
-        const int    carry_slots = std::max(pool_slots, 8);
+        // Keep >= compiled 12-SB carry_pool floor (typically 8 slots = 32 KB) so dynamic pool_slots < 8 fits.
+        const int    sb_cp_slots = compiled_sb_carry_slots(rank);
+        const int    carry_slots = std::max(pool_slots, sb_cp_slots);
         const size_t cp_bytes    = (size_t) carry_slots * DSV41_CARRY_ROW_BYTES;
         e.carry_pool             = rt_.alloc(rank, cp_bytes);
         if (!e.carry_pool.ptr) return false;
@@ -1228,6 +1277,19 @@ bool dsv41_rank_engine::alloc_layer_main_pool(int rank, int layer, int eff_cap_c
         } else {
             const std::vector<uint8_t> zcp(cp_bytes, 0u);
             rt_.memcpy_h2d(rank, e.carry_pool.ptr, zcp.data(), zcp.size());
+        }
+        // When pool_slots > compiled 12-SB carry_pool slots (e.g. -np 16 on 8-slot 12-SB), allocate an
+        // 8-slot scratch view so 12-SB prefill & solo tail bind exact compiled byte size without recompiling 12-SB.
+        if (carry_slots > sb_cp_slots) {
+            const size_t sc_bytes = (size_t) sb_cp_slots * DSV41_CARRY_ROW_BYTES;
+            e.sb_carry_scratch    = rt_.alloc(rank, sc_bytes);
+            if (!e.sb_carry_scratch.ptr) return false;
+            if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+                std::memset(e.sb_carry_scratch.ptr, 0, sc_bytes);
+            } else {
+                const std::vector<uint8_t> zsc(sc_bytes, 0u);
+                rt_.memcpy_h2d(rank, e.sb_carry_scratch.ptr, zsc.data(), zsc.size());
+            }
         }
     }
     return true;
@@ -1288,6 +1350,10 @@ bool dsv41_rank_engine::init_persistent_kv_pool(int context_len, int max_bucket,
                 has_batched_attn = true;
             }
         }
+    }
+    if (mb_mega_verify_any_ready() || mega_prefill_ready(/*ced_only=*/true)) {
+        has_batched_attn = true;
+        uses_kv_desc     = true;
     }
 
     const int n_slots     = std::clamp(max_slots, 1, DSV41_MAX_SLOTS);
@@ -1613,7 +1679,9 @@ bool dsv41_rank_engine::build_batched_exec_plan(int bucket_idx, bool enable_dspa
                 }
                 const int fi = (l == 2) ? 0 : (l == 8 ? 1 : (l == 14 ? 2 : -1));
                 if (is_cf && fi >= 0 && ka_p.layers[l].carry_pool.ptr && b.verify_carry[(size_t) fi].ptr) {
-                    in_s["carry_pool"]   = { ka_p.layers[l].carry_pool.ptr, ka_p.layers[l].carry_pool.bytes };
+                    const mc_buffer & cp_b = ka_p.layers[l].sb_carry_scratch.ptr
+                        ? ka_p.layers[l].sb_carry_scratch : ka_p.layers[l].carry_pool;
+                    in_s["carry_pool"]   = { cp_b.ptr, cp_b.bytes };
                     in_s["verify_carry"] = { b.verify_carry[(size_t) fi].ptr, (size_t) rows * DSV41_CARRY_ROW_BYTES };
                 }
                 for (const auto & [bk, wb] : rw->sb_banks[(size_t) g]) {
@@ -1718,7 +1786,9 @@ bool dsv41_rank_engine::build_batched_exec_plan(int bucket_idx, bool enable_dspa
             }
             const int fi = (l == 2) ? 0 : (l == 8 ? 1 : (l == 14 ? 2 : -1));
             if (is_cf && fi >= 0 && ka_p.layers[l].carry_pool.ptr && b.verify_carry[(size_t) fi].ptr) {
-                in_a["carry_pool"]   = { ka_p.layers[l].carry_pool.ptr, ka_p.layers[l].carry_pool.bytes };
+                const mc_buffer & cp_b = ka_p.layers[l].sb_carry_scratch.ptr
+                    ? ka_p.layers[l].sb_carry_scratch : ka_p.layers[l].carry_pool;
+                in_a["carry_pool"]   = { cp_b.ptr, cp_b.bytes };
                 in_a["verify_carry"] = { b.verify_carry[(size_t) fi].ptr, (size_t) rows * DSV41_CARRY_ROW_BYTES };
             }
             if (rw) {
@@ -1957,7 +2027,8 @@ bool dsv41_rank_engine::prepare_batched_step_state(const std::vector<dsv41_batch
 
     const int kv_max_b = (!kv_all_.empty() && kv_all_[0].max_bucket > 0) ? kv_all_[0].max_bucket : 32;
     const dsv41_batched_attn_meta meta =
-        dsv41_build_batched_attn_meta(items, bucket_rows, context_len, kv_max_b, use_carry_pool, kv_all_[0].total_slots);
+        dsv41_build_batched_attn_meta(items, bucket_rows, context_len, kv_max_b, use_carry_pool,
+                                      kv_all_[0].total_slots, compiled_sb_carry_slots(0));
 
     int max_p = context_len + bucket_rows + 64;
     for (int32_t p : meta.positions) {
@@ -2031,9 +2102,15 @@ bool dsv41_rank_engine::prepare_batched_step_state(const std::vector<dsv41_batch
 }
 
 void dsv41_rank_engine::reset_slot_carry(int slot_id) {
-    if (mp_active()) { mp_->reset_slot(slot_id, 0, true); return; }
+    // Pass pos_from=-1 so MP workers reset ONLY carry state without wiping mtp_win_kv_host_.
+    if (mp_active()) { mp_->reset_slot(slot_id, -1, true); return; }
     const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
     slot_carry_state_[(size_t) sl] = {};
+}
+
+bool dsv41_rank_engine::slot_carry_valid(int slot_id) const {
+    const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    return slot_carry_state_[(size_t) sl].valid;
 }
 
 namespace {
@@ -2353,23 +2430,29 @@ bool dsv41_rank_engine::run_batched_40l_all_ranks(const std::vector<dsv41_batche
 
     // Precompute any transactional odd-start carry commits (0 extra host syncs: queued inline on the step stream!).
     struct carry_commit_op {
-        int slot_id = 0;
-        int src_off = 0;
-        int pos     = 0;
+        int  item_idx   = 0;
+        int  slot_id    = 0;
+        int  src_off    = -1;  // >= 0: stage from slot_verify_carry_[sl][src_off]; -1: read canonical carry_pool[sl]
+        int  pos        = 0;
+        bool to_scratch = false;
     };
     std::vector<carry_commit_op> pre_commits;
-    const bool dec_only = (start_sb_group > 0);
-    if (use_carry_pool && !dec_only && !slot_verify_carry_.empty()) {
-        for (const auto & it : items) {
+    const bool dec_only    = (start_sb_group > 0);
+    const bool use_scratch = !kv_all_.empty() && kv_all_[0].layers[DSV41_FULL_LAYERS[0]].sb_carry_scratch.ptr != nullptr;
+    const int  sb_cp_slots = compiled_sb_carry_slots(0);
+    if (use_carry_pool && !dec_only) {
+        for (size_t ii = 0; ii < items.size(); ++ii) {
+            const auto & it = items[ii];
             if ((it.start_pos & 1) == 0) continue;
-            const int sl  = std::clamp(it.slot_id, 0, DSV41_MAX_SLOTS - 1);
-            const auto & st = slot_carry_state_[(size_t) sl];
-            const int pos = it.start_pos - 1;
-            if (st.valid && st.committed_pos != pos) {
-                const int off = pos - st.base_pos;
-                if (off >= 0 && off < st.n_rows) {
-                    pre_commits.push_back({ sl, off, pos });
-                }
+            const int    sl          = std::clamp(it.slot_id, 0, DSV41_MAX_SLOTS - 1);
+            const auto & st          = slot_carry_state_[(size_t) sl];
+            const int    pos         = it.start_pos - 1;
+            const int    off         = pos - st.base_pos;
+            const bool   from_staged = !slot_verify_carry_.empty() && st.valid && st.committed_pos != pos &&
+                                       off >= 0 && off < st.n_rows;
+            const bool   need_sc     = use_scratch && (int) ii < sb_cp_slots;
+            if (from_staged || need_sc) {
+                pre_commits.push_back({ (int) ii, sl, from_staged ? off : -1, pos, need_sc });
             }
         }
     }
@@ -2381,18 +2464,31 @@ bool dsv41_rank_engine::run_batched_40l_all_ranks(const std::vector<dsv41_batche
         const auto & plan = batched_plans_[(size_t) rank][(size_t) bucket_idx];
         uint16_t *   ar_h = ar_host_ptr(rank);
 
-        // 1. Batched async D2D transactional carry_pool commits for odd-start slots + single fence before L00.
+        // 1. Batched async D2D transactional carry_pool (+ sb_carry_scratch remap when >8 slots) + single fence before L00.
         if (!pre_commits.empty()) {
             for (const auto & cc : pre_commits) {
                 for (int fi = 0; fi < 3; ++fi) {
-                    const int l = DSV41_FULL_LAYERS[fi];
-                    uint8_t * dst = static_cast<uint8_t *>(kv_all_[(size_t) rank].layers[l].carry_pool.ptr) +
-                                    (size_t) cc.slot_id * DSV41_CARRY_ROW_BYTES;
-                    const uint8_t * src = static_cast<const uint8_t *>(slot_verify_carry_[(size_t) rank][(size_t) cc.slot_id][(size_t) fi].ptr) +
-                                          (size_t) cc.src_off * DSV41_CARRY_ROW_BYTES;
-                    if (!rt_.memcpy_d2d(rank, dst, src, DSV41_CARRY_ROW_BYTES, cfg_.async_stream)) {
-                        all_ok.store(false, std::memory_order_relaxed);
-                        return;
+                    const int    l   = DSV41_FULL_LAYERS[fi];
+                    const auto & le  = kv_all_[(size_t) rank].layers[l];
+                    const uint8_t * src = (cc.src_off >= 0)
+                        ? static_cast<const uint8_t *>(slot_verify_carry_[(size_t) rank][(size_t) cc.slot_id][(size_t) fi].ptr) +
+                          (size_t) cc.src_off * DSV41_CARRY_ROW_BYTES
+                        : static_cast<const uint8_t *>(le.carry_pool.ptr) + (size_t) cc.slot_id * DSV41_CARRY_ROW_BYTES;
+                    if (cc.src_off >= 0 && le.carry_pool.ptr) {
+                        uint8_t * dst_p = static_cast<uint8_t *>(le.carry_pool.ptr) +
+                                          (size_t) cc.slot_id * DSV41_CARRY_ROW_BYTES;
+                        if (!rt_.memcpy_d2d(rank, dst_p, src, DSV41_CARRY_ROW_BYTES, cfg_.async_stream)) {
+                            all_ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    if (cc.to_scratch && le.sb_carry_scratch.ptr) {
+                        uint8_t * dst_s = static_cast<uint8_t *>(le.sb_carry_scratch.ptr) +
+                                          (size_t) cc.item_idx * DSV41_CARRY_ROW_BYTES;
+                        if (!rt_.memcpy_d2d(rank, dst_s, src, DSV41_CARRY_ROW_BYTES, cfg_.async_stream)) {
+                            all_ok.store(false, std::memory_order_relaxed);
+                            return;
+                        }
                     }
                 }
             }
@@ -2618,6 +2714,23 @@ bool dsv41_rank_engine::run_batched_mega_mp(int                                 
     return mp_->run_batched_mega(bank, emb_bf16, bucket_rows, items, bucket_idx, context_len,
                                  in_graph_comm, run_tails, use_carry_pool, want_top1, seed_stages,
                                  out_top1, run_dspark_tail, out_topk, start_sb_group, tail_slice_off);
+}
+
+bool dsv41_rank_engine::run_mb_mega_verify_mp(int                                           bank,
+                                              int                                           batch_b,
+                                              int                                           req_rows,
+                                              const uint16_t *                              req_major_emb_bf16,
+                                              const std::vector<dsv41_batched_seq_item> &   items,
+                                              int                                           context_len,
+                                              bool                                          run_tails,
+                                              bool                                          want_top1,
+                                              const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
+                                              std::vector<vocab_shard_top1> &               out_top1,
+                                              bool                                          run_dspark_tail,
+                                              std::vector<dsv41_row_topk> *                 out_topk) {
+    if (!mp_active()) return false;
+    return mp_->run_mb_mega_verify(bank, batch_b, req_rows, req_major_emb_bf16, items, context_len,
+                                   run_tails, want_top1, seed_stages, out_top1, run_dspark_tail, out_topk);
 }
 
 

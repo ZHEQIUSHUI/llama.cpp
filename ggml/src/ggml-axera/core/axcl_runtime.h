@@ -48,24 +48,67 @@ struct mc_kernel_handle {
     bool                     neulink_fused = false;
 };
 
-// Runtime address table used for in-RAM SET_IMM patching of NeuLink-fused .axmodel templates.
+// 18 NeuLink hardware signal slots: 0..7 legacy even/odd, 8..13 Verify/MoE v2_*, 14..17 Prefill pf_ag1_*.
+static constexpr int kNeulinkNumSignals = 18;
+
+// Runtime address table used for in-RAM SET_IMM + SIG_IMM patching of NeuLink-fused .axmodel templates.
 struct neulink_patch_addrs {
-    uint64_t buf_pa_div32[4] = {};   // [peer]: localWindowPa >> 5
-    uint64_t sig_val[8][4]   = {};   // [sig_idx][peer]: hwSlot (peer == rank) or localWindowPa (remote peer)
+    uint64_t buf_pa_div32[4]                = {};  // [peer]: legacy attn/moe partial PA >> 5
+    uint64_t sig_val[kNeulinkNumSignals][4] = {};  // [sig_idx][peer]: hwSlot (self) or localWindowPa (peer)
+    uint64_t mega_attn_pkt_pa_div32[4]      = {};  // [peer]: sym_mega_attn_pkt_ PA >> 5 (attn_u8/bf16/fp32/i32)
+    uint64_t mega_moe_pkt_pa_div32[4]       = {};  // [peer]: sym_mega_moe_pkt_  PA >> 5 (moe_x/moe_i32)
+    uint64_t mega_sync_buf_pa_div32[4]      = {};  // [peer]: sym_mega_sync_buf_ PA >> 5 (sync_buf)
 };
 
-// Pure-C++ in-RAM SET_IMM patcher for NeuLink-fused .axmodel templates (SDK-free, host-testable).
-// Parses `<offset> <hex> # <res_name> peer=<p> gpr=<g> hi=<0|1>` lines and validates `expected_sites`.
+// Pure-C++ in-RAM SET_IMM + SIG_IMM patcher for NeuLink-fused .axmodel templates (SDK-free, host-testable).
+// SET_IMM: `<offset_bytes> <hex> # <res_name> peer=<0..3> gpr=<g> hi=<0|1>` -> writes 32-bit LE imm.
+// SIG_IMM: `SIG_IMM <offset_bytes> <delta>` [# comment] -> writes 16-bit LE uint16_t(sig_base + delta)
+//          into bits 48:63 (bytes +6..+7) of Instruction_fields_sync_neulink.
 bool patch_neulink_axmodel_blob(std::vector<uint8_t> &      blob,
                                 const std::string &         patch_table_text,
                                 int                         rank,
                                 const neulink_patch_addrs & addrs,
                                 int                         expected_sites = 36,
-                                const neulink_patch_addrs * addrs_moe      = nullptr);
+                                const neulink_patch_addrs * addrs_moe      = nullptr,
+                                uint16_t                    sig_base       = 0);
 
 // Pure-C++ 1-hop C2C ring discovery from a symmetric world x world 1-hop adjacency matrix.
 // Finds a Hamiltonian cycle `out_ring` starting at device 0 (prefers identity {0..world-1} if valid).
 bool discover_1hop_c2c_ring(const uint8_t * adj_matrix, int world, std::vector<int32_t> & out_ring);
+
+// Per-device startup PCIe link & H2D bandwidth probe record (zero hot-path cost, ΔCMM = 0 B).
+struct mc_hw_probe_info {
+    int32_t  dev_id             = -1;
+    uint32_t pcie_domain        = 0;
+    uint32_t pcie_bus           = 0;
+    uint32_t pcie_dev           = 0;
+    uint32_t pcie_func          = 0;
+    uint32_t pcie_cur_speed_mts = 0;  // MT/s (e.g., 16000 = 16.0 GT/s)
+    uint32_t pcie_max_speed_mts = 0;
+    uint32_t pcie_cur_width     = 0;  // lanes (e.g., 4 = x4)
+    uint32_t pcie_max_width     = 0;
+    double   h2d_mbps           = 0.0;
+    uint8_t  pcie_info_ok       = 0;
+    uint8_t  bw_probe_ok        = 0;
+    double   probe_ms           = 0.0;
+};
+
+struct mc_hw_health_report {
+    bool                 c2c_ring_ok       = false;
+    bool                 c2c_adj_symmetric = true;
+    bool                 pcie_degraded_any = false;
+    double               h2d_mean_mbps     = 0.0;
+    double               h2d_min_mbps      = 0.0;
+    double               h2d_max_mbps      = 0.0;
+    std::vector<int32_t> ring_order;
+    std::vector<int32_t> degraded_devs;
+    std::string          warning_summary;
+};
+
+// Pure SDK-free evaluator for 1-hop C2C ring symmetry + per-slot PCIe health (<50% peer mean or link downgrade).
+mc_hw_health_report evaluate_hw_health_and_topology(const uint8_t *          adj_matrix,
+                                                    int                      world,
+                                                    const mc_hw_probe_info * dev_info);
 
 using mc_sim_exec_fn = std::function<bool(
     const mc_kernel_handle &               k,
@@ -175,21 +218,45 @@ class mc_device_runtime {
     // 4-process AXSHMEM symmetric heap + NeuLink signal domain (strictly mutually exclusive with libaxccl.so).
     // Dynamically dlopens libaxshmem.so (0 link-time dependency). Also attaches POSIX SHM AllReduce fallback
     // for unfused / odd-parity ops without ever loading libaxccl.so.
-    static constexpr size_t kShmemPartialBytes = 24u * 1024u * 1024u;
+    static constexpr size_t kShmemHeapBytes             = 144ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kShmemHeapBytesT8192        = 224ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kShmemHeapBytesT16384       = 384ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kShmemPartialBytes          = 24u * 1024u * 1024u;
+    static constexpr size_t kShmemMoePartialBytes       = 44u * 1024u * 1024u;
+    static constexpr size_t kShmemMoePartialBytesT8192  = 84u * 1024u * 1024u;
+    static constexpr size_t kShmemMoePartialBytesT16384 = 164ULL * 1024ULL * 1024ULL;
     static bool probe_shmem_1hop_peers(int32_t                       dev_id,
                                        int                           world,
                                        uint8_t                       uid_buf[128],
                                        const std::function<void()> & barrier,
-                                       uint8_t                       out_row[4]);
+                                       uint8_t                       out_row[4],
+                                       mc_hw_probe_info *            out_hw = nullptr);
     bool init_shmem_mp_from_uid(int                           global_rank,
                                 int                           global_world,
                                 uint8_t                       uid_buf[128],
                                 const std::string &           shm_ar_name,
                                 const std::function<void()> & barrier);
+    static constexpr size_t   kShmemMegaAttnPktBytes      = 4ULL * 1024ULL * 1024ULL;
+    static constexpr size_t   kShmemMegaMoePktBytes       = 44ULL * 1024ULL * 1024ULL;
+    static constexpr size_t   kShmemMegaMoePktBytesT8192  = 84ULL * 1024ULL * 1024ULL;
+    static constexpr size_t   kShmemMegaMoePktBytesT16384 = 164ULL * 1024ULL * 1024ULL;
+    static constexpr size_t   kShmemMegaSyncBufBytes      = 4ULL * 1024ULL;
+    static constexpr uint32_t kShmemTotalSignals     = 24u;
+    static constexpr uint32_t kShmemMegaSigBase      = 8u;
+    static constexpr uint32_t kShmemMegaSigCount     = 10u;
+
     bool   shmem_active() const { return shmem_active_; }
     void * shmem_attn_partial() const { return sym_attn_partial_; }
     void * shmem_moe_partial() const { return sym_moe_partial_; }
+    size_t shmem_heap_bytes() const { return shmem_active_ ? sym_heap_bytes_ : 0; }
     size_t shmem_partial_bytes() const { return sym_partial_bytes_; }
+    size_t shmem_moe_partial_bytes() const { return sym_moe_partial_ ? sym_moe_partial_bytes_ : 0; }
+    void * shmem_mega_attn_pkt() const { return sym_mega_attn_pkt_; }
+    void * shmem_mega_moe_pkt() const { return sym_mega_moe_pkt_; }
+    void * shmem_mega_sync_buf() const { return sym_mega_sync_buf_; }
+    size_t shmem_mega_attn_pkt_bytes() const { return sym_mega_attn_pkt_ ? kShmemMegaAttnPktBytes : 0; }
+    size_t shmem_mega_moe_pkt_bytes() const { return sym_mega_moe_pkt_ ? sym_mega_moe_pkt_bytes_ : 0; }
+    size_t shmem_mega_sync_buf_bytes() const { return sym_mega_sync_buf_ ? kShmemMegaSyncBufBytes : 0; }
     bool   is_shmem_ptr(const void * ptr) const;
     const neulink_patch_addrs & shmem_patch_addrs(bool is_moe_slot) const {
         return is_moe_slot ? shmem_moe_addrs_ : shmem_attn_addrs_;
@@ -198,6 +265,7 @@ class mc_device_runtime {
     bool shmem_comm_overlap_ready() const;
     bool shmem_sp4_allgather_half_on_comm(int rank, int global_rank, int layer_idx, int half_idx, bool reset_odd_npu_sigs);
     bool shmem_clear_all_signals();
+    bool clear_neulink_mega_signals();
     void shmem_dump_signals(int global_rank, const char * tag) const;
 
     void   set_ccl_min_elems(size_t n) { ccl_min_elems_ = n; }
@@ -325,7 +393,13 @@ class mc_device_runtime {
     void *                      shmem_sig_         = nullptr;
     void *                      sym_attn_partial_  = nullptr;
     void *                      sym_moe_partial_   = nullptr;
-    size_t                      sym_partial_bytes_ = 0;
+    void *                      sym_mega_attn_pkt_ = nullptr;
+    void *                      sym_mega_moe_pkt_  = nullptr;
+    void *                      sym_mega_sync_buf_      = nullptr;
+    size_t                      sym_heap_bytes_         = 0;
+    size_t                      sym_partial_bytes_      = 0;
+    size_t                      sym_moe_partial_bytes_  = 0;
+    size_t                      sym_mega_moe_pkt_bytes_ = 0;
     neulink_patch_addrs         shmem_attn_addrs_{};
     neulink_patch_addrs         shmem_moe_addrs_{};
     std::vector<std::unique_ptr<rank_ctx>> ranks_;
